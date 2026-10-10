@@ -63,7 +63,6 @@ import {
   shouldRenderLearnerLLFlow,
 } from "@/lib/learner-service";
 import { supabase } from "@/lib/supabaseClient";
-import { useMyLLApplication } from "@/queries/llCustomer";
 // useUpdateScheduleStatus removed — lesson status changes are handled by instructor OTP flow only
 import {
   useLearner,
@@ -74,6 +73,7 @@ import {
   useLessonSchedule,
   useUpcomingLesson,
 } from "@/queries/learner";
+import { useMyLLApplication } from "@/queries/llCustomer";
 import { usePaymentsByLearner } from "@/queries/payment";
 import {
   useLearnerRescheduleRequests,
@@ -123,10 +123,8 @@ export default function Home() {
     isFetching: isServiceEnrollmentFetching,
     isLoading: isServiceEnrollmentLoading,
   } = useLearnerServiceEnrollment({ learnerId: learner?.id });
-  const {
-    data: myLLApplication,
-    isLoading: isLLApplicationLoading,
-  } = useMyLLApplication(learner?.id);
+  const { data: myLLApplication, isLoading: isLLApplicationLoading } =
+    useMyLLApplication(learner?.id);
 
   const [showPolicyModal, setShowPolicyModal] = useState(false);
   const { data: scheduleRequests, isLoading: scheduleRequestsLoading } =
@@ -226,21 +224,21 @@ export default function Home() {
 
   const selectedCaseType = serviceEnrollment?.case_type;
   const homeExperience = learnerHomeExperience(selectedCaseType);
-  
-  // IMPORTANT: If learner has an LL application that's approved but doesn't have 
+
+  // IMPORTANT: If learner has an LL application that's approved but doesn't have
   // an ll_number yet, they should stay in the LL flow UNLESS they have completed
-  // setup (preferences set) or have scheduled lessons. This handles cases where 
+  // setup (preferences set) or have scheduled lessons. This handles cases where
   // LL_received was set prematurely (before ll_number was issued).
   // Check this FIRST before other routing logic.
-  const hasLLApplicationInProgress = 
-    myLLApplication?.application && 
+  const hasLLApplicationInProgress =
+    myLLApplication?.application &&
     !myLLApplication?.application?.ll_number &&
     learner?.LL_application_approved &&
     // Don't show LL flow if they've already set preferences OR have scheduled lessons OR have an upcoming lesson
     (schedulePreferences?.length ?? 0) === 0 &&
     !(Array.isArray(scheduledLessons) && scheduledLessons.length > 0) &&
     !LessonData?.upcomingLesson;
-  
+
   if (hasLLApplicationInProgress) {
     return (
       <div className="flex min-h-screen flex-col">
@@ -254,16 +252,26 @@ export default function Home() {
       </div>
     );
   }
-  
+
   const shouldRenderLLFlow =
     shouldRenderLearnerLLFlow(selectedCaseType, learner?.LL_received, isDemo) &&
     !(selectedCaseType === "lessons_with_rto" && learner?.LL_received);
+  // Funnel-booked learners' schedule rows are held as "tentative" until Ops
+  // approves (review-booking). As real reserved lessons they must not count as
+  // "has scheduled lessons" for the setup route — otherwise the learner would
+  // be sent straight to the home page and never see the onboarding form. Only
+  // rows in this state are excluded; hold/booked rows (manual sales bookings)
+  // keep suppressing the route exactly as before.
+  const hasFunnelTentativeLessons =
+    Array.isArray(scheduledLessons) &&
+    scheduledLessons.some((s) => s.status === "tentative");
   const nextSetupRoute = learner
     ? nextLearnerScheduleSetupRoute(learner, {
         isDemo,
         hasPreferences: (schedulePreferences?.length ?? 0) > 0,
         hasScheduledLessons:
-          Array.isArray(scheduledLessons) && scheduledLessons.length > 0,
+          Array.isArray(scheduledLessons) &&
+          scheduledLessons.some((s) => s.status !== "tentative"),
       })
     : null;
   const needsScheduleOnboarding = !!nextSetupRoute || shouldRenderLLFlow;
@@ -276,7 +284,7 @@ export default function Home() {
   // setup once their LL is received instead of being trapped in the RTO home.
   // FIX: Don't show RTO LL flow if learner has scheduled lessons or upcoming lesson
   const shouldShowRTOLLFlow = shouldRenderLLFlow && !LessonData?.upcomingLesson;
-  
+
   if (
     homeExperience === "rto" &&
     (shouldShowRTOLLFlow || (returnedFromSetup && !!nextSetupRoute))
@@ -370,6 +378,42 @@ export default function Home() {
             </Button>
           </div>
         </div>
+      </div>
+    );
+  }
+
+  // Funnel-booked learners must complete the onboarding form before using the
+  // portal: their lessons are held as "tentative" pending Ops approval, so
+  // those rows must not count as scheduled lessons (see nextSetupRoute above,
+  // which excludes them). This block is independent of shouldRenderLLFlow,
+  // because funnel learners land here with a "legacy" experience (course_rto
+  // is not a service case type) and LL_received=false, which would otherwise
+  // make shouldRenderLLFlow true and skip the setup-card block below.
+  // An explicit Back from the setup flow is a real exit: show the card then,
+  // so the learner can browse home first and continue when ready.
+  if (
+    hasFunnelTentativeLessons &&
+    nextSetupRoute &&
+    !hasLLApplicationInProgress
+  ) {
+    if (!returnedFromSetup) {
+      return <Navigate to={nextSetupRoute} replace />;
+    }
+    return (
+      <div className="flex min-h-screen flex-col">
+        <LearnerHomeHeader learnerName={learner?.name} />
+        <Card className="m-4">
+          <CardContent className="space-y-4 p-6 text-center">
+            <h2 className="text-xl font-semibold">Set up your lessons</h2>
+            <p className="text-muted-foreground">
+              Your setup is not submitted yet. Continue when you are ready to
+              share your pickup location and availability.
+            </p>
+            <Button asChild className="w-full">
+              <Link to={nextSetupRoute}>Continue setup</Link>
+            </Button>
+          </CardContent>
+        </Card>
       </div>
     );
   }

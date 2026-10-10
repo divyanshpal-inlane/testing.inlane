@@ -2918,7 +2918,9 @@ export default function SalesDashboard() {
       const timeLabel = `${minutesToTime(minute)}–${minutesToTime(minute + (config?.gridMinutes ?? 30))}`;
 
       const unavail = (instr?.unavailability ?? null) as
-        unknown[] | null | undefined;
+        | unknown[]
+        | null
+        | undefined;
       const weekday = dateToWeekdayLower(date);
       const blockedByUnavail =
         unavail != null && isTimeUnavailable(unavail, date, weekday, minute);
@@ -3309,6 +3311,37 @@ export default function SalesDashboard() {
                 ? "Payment due"
                 : "Paused",
             ),
+          };
+        }
+        // Funnel direct-booking holds use status="tentative" with no
+        // tentative_details (and isTentative false, so the sales-tentative
+        // branch above never matches them). Payment completed at booking
+        // time; ops approval moves them booked/cancelled via review-booking.
+        if (cover.status === "tentative") {
+          const detail = [blockTime, `Instructor: ${name}`];
+          if (cover.learnerName) detail.push(`Learner: ${cover.learnerName}`);
+          if (cover.area) detail.push(`${ADDRESS_DETAIL_PREFIX}${cover.area}`);
+          if (cover.courseName) detail.push(`Course: ${cover.courseName}`);
+          detail.push("Funnel booking — awaiting ops approval.");
+          return {
+            title: "Funnel booking (Tentative)",
+            detail,
+            kind: "tentative",
+            deleteAction: null,
+            card: buildSlotCard({
+              startMinute: cover.startMinute,
+              endMinute: cover.endMinute,
+              instructor: name,
+              learner: cover.learnerName,
+              lessonNumber: cover.lessonNumber,
+              phone: cover.learnerPhone,
+              location: cover.area,
+              course: cover.courseName,
+              description: "",
+              lead: "",
+              payment: "Paid via funnel",
+            }),
+            scheduleBlock: scheduleBlock("Tentative"),
           };
         }
         return {

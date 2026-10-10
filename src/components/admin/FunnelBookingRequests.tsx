@@ -1,0 +1,484 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { format } from "date-fns";
+import {
+  CheckCircle2,
+  ClipboardList,
+  Loader2,
+  RotateCw,
+  XCircle,
+} from "lucide-react";
+import { useState } from "react";
+
+import { LearnerLLDisplay } from "@/components/admin/LLDisplay";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { useToast } from "@/components/ui/use-toast";
+import { supabase } from "@/lib/supabaseClient";
+import { LLDocument, llDocumentUrl } from "@/queries/llApplications";
+import { useMyLLApplication } from "@/queries/llCustomer";
+
+type FunnelSlot = {
+  scheduleId: number | string;
+  date: string;
+  start_time: string;
+  end_time: string;
+  instructorId: string | null;
+  instructorName: string | null;
+};
+
+type FunnelRequest = {
+  bookingId: string;
+  caseType: string;
+  totalAmount: number | null;
+  installment1Amount: number | null;
+  createdAt: string;
+  learner: {
+    id: string;
+    name: string | null;
+    phone: string | null;
+    email: string | null;
+  } | null;
+  course: { id: string; name: string | null } | null;
+  slots: FunnelSlot[];
+};
+
+const CASE_TYPE_LABEL: Record<string, string> = {
+  course_rto: "Course + RTO",
+  classes_only: "Classes only",
+  rto_only: "RTO only",
+};
+
+function formatDate(date: string): string {
+  const parts = date.split("-");
+  if (parts.length === 3) {
+    const iso = `${parts[0]}-${parts[1].padStart(2, "0")}-${parts[2].padStart(2, "0")}`;
+    const parsed = new Date(`${iso}T00:00:00`);
+    if (!Number.isNaN(parsed.getTime())) return format(parsed, "dd MMM yyyy");
+  }
+  return date;
+}
+
+function trimTime(value: string): string {
+  return value.slice(0, 5);
+}
+
+function RequestDocuments({
+  learnerId,
+  learnerPhone,
+}: {
+  learnerId: string | null;
+  learnerPhone: string | null;
+}) {
+  const { data, isLoading, isError } = useMyLLApplication(learnerId ?? null);
+
+  const documents: LLDocument[] = data?.documents ?? [];
+
+  if (!learnerId) {
+    return (
+      <div className="mt-4 rounded-lg border bg-gray-50 p-3">
+        <h4 className="mb-2 text-sm font-semibold text-gray-700">
+          Learner documents
+        </h4>
+        <p className="text-sm text-gray-500">
+          No linked learner for this booking.
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="mt-4 rounded-lg border bg-gray-50 p-3">
+      <h4 className="mb-2 text-sm font-semibold text-gray-700">
+        Learner documents
+      </h4>
+
+      {isLoading ? (
+        <div className="flex items-center gap-2 text-sm text-gray-500">
+          <Loader2 className="h-4 w-4 animate-spin" /> Loading documents…
+        </div>
+      ) : null}
+
+      {isError || (!isLoading && data && !data.application) ? (
+        <p className="text-sm text-gray-500">
+          No active LL application found for this learner.
+        </p>
+      ) : null}
+
+      {!isLoading && data?.application ? (
+        <div className="mb-2 text-sm text-gray-600">
+          <span className="font-medium">Application:</span>{" "}
+          {data.application.status}
+          {data.application.application_number
+            ? ` · ${data.application.application_number}`
+            : ""}
+        </div>
+      ) : null}
+
+      {documents.length > 0 ? (
+        <ul className="space-y-1">
+          {documents.map((doc) => (
+            <li
+              key={doc.id}
+              className="flex items-center justify-between gap-2"
+            >
+              <span className="truncate text-sm text-gray-700">
+                {doc.doc_type}
+                {doc.doc_subtype ? ` · ${doc.doc_subtype}` : ""}
+                {doc.doc_slot ? ` (${doc.doc_slot})` : ""}
+              </span>
+              <Badge
+                variant="outline"
+                className={
+                  doc.status === "approved"
+                    ? "bg-green-50 text-green-700"
+                    : doc.status === "rejected"
+                      ? "bg-red-50 text-red-700"
+                      : "bg-amber-50 text-amber-700"
+                }
+              >
+                {doc.status}
+              </Badge>
+              <a
+                className="text-sm font-medium text-primary hover:underline"
+                href={llDocumentUrl(doc)}
+                target="_blank"
+                rel="noreferrer"
+              >
+                Open
+              </a>
+            </li>
+          ))}
+        </ul>
+      ) : !isLoading && !isError ? (
+        <p className="text-sm text-gray-500">No documents uploaded yet.</p>
+      ) : null}
+
+      {learnerPhone ? (
+        <div className="mt-3">
+          <LearnerLLDisplay learnerPhone={learnerPhone} />
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function RequestCard({
+  request,
+  onAction,
+}: {
+  request: FunnelRequest;
+  onAction: (bookingId: string, action: "approve" | "reject") => void;
+}) {
+  const [docsOpen, setDocsOpen] = useState(false);
+  const amount =
+    numberOrNull(request.totalAmount) ??
+    numberOrNull(request.installment1Amount);
+
+  return (
+    <Card className="bg-white">
+      <CardHeader className="pb-2">
+        <CardTitle className="flex items-center justify-between gap-2 text-base">
+          <span className="truncate">
+            {request.learner?.name || "Unnamed learner"}
+          </span>
+          <Badge className="bg-amber-100 text-amber-800 hover:bg-amber-100">
+            Tentative
+          </Badge>
+        </CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-3 text-sm">
+        <div className="grid grid-cols-1 gap-2 text-gray-700 sm:grid-cols-2">
+          <div>
+            <span className="font-medium">Phone:</span>{" "}
+            {request.learner?.phone || "—"}
+          </div>
+          <div>
+            <span className="font-medium">Email:</span>{" "}
+            {request.learner?.email || "—"}
+          </div>
+          <div>
+            <span className="font-medium">Case:</span>{" "}
+            {CASE_TYPE_LABEL[request.caseType] ?? request.caseType}
+          </div>
+          <div>
+            <span className="font-medium">Amount:</span>{" "}
+            {amount != null ? formatINR(amount) : "—"}
+          </div>
+          <div>
+            <span className="font-medium">Course:</span>{" "}
+            {request.course?.name || "—"}
+          </div>
+          <div>
+            <span className="font-medium">Booked:</span>{" "}
+            {format(new Date(request.createdAt), "dd MMM yyyy, HH:mm")}
+          </div>
+        </div>
+
+        {request.slots.length > 0 ? (
+          <div className="rounded-lg border bg-gray-50 p-3">
+            <h4 className="mb-2 text-sm font-semibold text-gray-700">
+              Lesson slots ({request.slots.length})
+            </h4>
+            <ul className="max-h-40 space-y-1 overflow-y-auto pr-1">
+              {request.slots.map((slot) => (
+                <li
+                  key={slot.scheduleId}
+                  className="flex items-center justify-between gap-2 text-sm text-gray-700"
+                >
+                  <span>
+                    {formatDate(slot.date)} · {trimTime(slot.start_time)}–
+                    {trimTime(slot.end_time)}
+                  </span>
+                  <span className="truncate text-gray-500">
+                    {slot.instructorName || "No instructor"}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : (
+          <p className="text-sm text-gray-500">
+            No slots held for this booking.
+          </p>
+        )}
+
+        <Button
+          variant="outline"
+          size="sm"
+          className="w-full"
+          onClick={() => setDocsOpen(true)}
+        >
+          <ClipboardList className="mr-1 h-4 w-4" /> Review documents
+        </Button>
+
+        <div className="grid grid-cols-2 gap-2">
+          <Button
+            variant="default"
+            onClick={() => onAction(request.bookingId, "approve")}
+          >
+            <CheckCircle2 className="mr-1 h-4 w-4" /> Approve
+          </Button>
+          <Button
+            variant="outline"
+            className="text-red-600 hover:text-red-700"
+            onClick={() => onAction(request.bookingId, "reject")}
+          >
+            <XCircle className="mr-1 h-4 w-4" /> Reject
+          </Button>
+        </div>
+
+        <Dialog open={docsOpen} onOpenChange={setDocsOpen}>
+          <DialogContent className="max-h-[85vh] overflow-y-auto">
+            <DialogHeader>
+              <DialogTitle>
+                Documents — {request.learner?.name || "Learner"}
+              </DialogTitle>
+              <DialogDescription>
+                Phone: {request.learner?.phone || "—"}
+              </DialogDescription>
+            </DialogHeader>
+            <RequestDocuments
+              learnerId={request.learner?.id ?? null}
+              learnerPhone={request.learner?.phone ?? null}
+            />
+          </DialogContent>
+        </Dialog>
+      </CardContent>
+    </Card>
+  );
+}
+
+function numberOrNull(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function formatINR(amount: number): string {
+  return new Intl.NumberFormat("en-IN", {
+    style: "currency",
+    currency: "INR",
+    maximumFractionDigits: 0,
+  }).format(amount);
+}
+
+export function FunnelBookingRequests() {
+  const queryClient = useQueryClient();
+  const { toast } = useToast();
+  const [confirming, setConfirming] = useState<{
+    bookingId: string;
+    action: "approve" | "reject";
+    learnerName: string | null;
+  } | null>(null);
+
+  const { data, isLoading, isError, refetch, isFetching } = useQuery({
+    queryKey: ["funnel-booking-requests"],
+    queryFn: async (): Promise<FunnelRequest[]> => {
+      const { data: result, error } = await supabase.functions.invoke(
+        "review-booking",
+        { body: { action: "list" } },
+      );
+      if (error) throw error;
+      return (result?.requests ?? []) as FunnelRequest[];
+    },
+  });
+
+  const actionMutation = useMutation({
+    mutationFn: async ({
+      bookingId,
+      action,
+    }: {
+      bookingId: string;
+      action: "approve" | "reject";
+    }) => {
+      const { data: result, error } = await supabase.functions.invoke(
+        "review-booking",
+        { body: { action, bookingId } },
+      );
+      if (error) throw error;
+      return result as {
+        ok?: boolean;
+        alreadyApplied?: boolean;
+        flipped?: number;
+        emailSent?: boolean;
+      };
+    },
+    onSuccess: async (result, variables) => {
+      const label = variables.action === "approve" ? "approved" : "rejected";
+      const flipped = result?.flipped ?? 0;
+      toast({
+        title: result?.alreadyApplied ? `Already ${label}` : `Booking ${label}`,
+        description:
+          flipped > 0
+            ? `${flipped} lesson${flipped === 1 ? "" : "s"} updated.`
+            : "Nothing to update.",
+      });
+      await queryClient.invalidateQueries({
+        queryKey: ["funnel-booking-requests"],
+      });
+    },
+    onError: (err) => {
+      toast({
+        title: "Action failed",
+        description: err instanceof Error ? err.message : String(err),
+        variant: "destructive",
+      });
+    },
+    onSettled: () => setConfirming(null),
+  });
+
+  return (
+    <Card className="border-amber-200 bg-white">
+      <CardHeader className="pb-2">
+        <CardTitle className="flex items-center justify-between gap-2 text-base">
+          <span className="flex items-center gap-2">
+            <span>Learner Requests from Funnel</span>
+            {data && data.length > 0 ? (
+              <Badge className="bg-amber-100 text-amber-800 hover:bg-amber-100">
+                {data.length}
+              </Badge>
+            ) : null}
+          </span>
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={isFetching}
+            onClick={() => refetch()}
+          >
+            <RotateCw
+              className={`mr-1 h-4 w-4 ${isFetching ? "animate-spin" : ""}`}
+            />
+            Refresh
+          </Button>
+        </CardTitle>
+      </CardHeader>
+      <CardContent>
+        {isLoading ? (
+          <div className="flex items-center gap-2 py-8 text-sm text-gray-500">
+            <Loader2 className="h-5 w-5 animate-spin" /> Loading requests…
+          </div>
+        ) : isError ? (
+          <p className="py-6 text-sm text-red-600">
+            Could not load funnel requests. Check that review-booking is
+            deployed and try again.
+          </p>
+        ) : !data || data.length === 0 ? (
+          <p className="py-6 text-sm text-gray-500">
+            No funnel bookings awaiting approval right now.
+          </p>
+        ) : (
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 xl:grid-cols-3">
+            {data.map((request) => (
+              <RequestCard
+                key={request.bookingId}
+                request={request}
+                onAction={(bookingId, action) =>
+                  setConfirming({
+                    bookingId,
+                    action,
+                    learnerName: request.learner?.name ?? null,
+                  })
+                }
+              />
+            ))}
+          </div>
+        )}
+      </CardContent>
+
+      <Dialog
+        open={confirming !== null}
+        onOpenChange={(open) => {
+          if (!open) setConfirming(null);
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>
+              {confirming?.action === "approve"
+                ? "Approve these lessons?"
+                : "Reject these lessons?"}
+            </DialogTitle>
+            <DialogDescription>
+              {confirming?.learnerName
+                ? `Learner: ${confirming.learnerName}. `
+                : ""}
+              {confirming?.action === "approve"
+                ? "The tentative lessons will be moved to Booked and go live on the roster."
+                : "The tentative lessons will be cancelled and the learner will be emailed to review their documents. The payment stays recorded as confirmed."}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" onClick={() => setConfirming(null)}>
+              Cancel
+            </Button>
+            <Button
+              variant={
+                confirming?.action === "approve" ? "default" : "destructive"
+              }
+              disabled={actionMutation.isPending}
+              onClick={() =>
+                confirming &&
+                actionMutation.mutate({
+                  bookingId: confirming.bookingId,
+                  action: confirming.action,
+                })
+              }
+            >
+              {actionMutation.isPending
+                ? "Working…"
+                : confirming?.action === "approve"
+                  ? "Approve"
+                  : "Reject"}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+    </Card>
+  );
+}

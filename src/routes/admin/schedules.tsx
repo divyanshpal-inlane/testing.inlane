@@ -18,6 +18,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
+import { FunnelBookingRequests } from "@/components/admin/FunnelBookingRequests";
 import InstructorAnalytics from "@/components/admin/InstructorAnalytics";
 import {
   LearnerInfo,
@@ -1160,6 +1161,7 @@ export default function AdminSchedules() {
               Completed Learners{" "}
               {activeTab === "completed" ? totalLearnersCount : ""}
             </TabsTrigger>
+            <TabsTrigger value="funnel">Funnel Conversions</TabsTrigger>
           </TabsList>
         </div>
 
@@ -1900,6 +1902,13 @@ export default function AdminSchedules() {
                   </Card>
                 )}
               </div>
+            </div>
+          </TabsContent>
+
+          {/* Funnel Conversions Tab */}
+          <TabsContent value="funnel" className="h-full space-y-2">
+            <div className="h-full overflow-y-auto p-4">
+              <FunnelBookingRequests />
             </div>
           </TabsContent>
         </div>
