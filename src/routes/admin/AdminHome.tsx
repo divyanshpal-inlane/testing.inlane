@@ -1,4 +1,5 @@
 import {
+  BarChart3,
   BookOpenCheck,
   Bug,
   Calendar,
@@ -78,6 +79,14 @@ const featureConfig: Record<
     icon: Gauge,
     link: "/admin/game-analytics",
     color: "text-violet-500",
+  },
+  platform_analytics: {
+    title: "Analytics",
+    description:
+      "Bookings, revenue and licence applications by funnel source, product and area",
+    icon: BarChart3,
+    link: "/admin/platform-analytics",
+    color: "text-indigo-600",
   },
   learner_management: {
     title: "Learner Management",

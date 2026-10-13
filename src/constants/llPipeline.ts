@@ -834,6 +834,47 @@ export function classifyLLStatusTransition(
 }
 
 /**
+ * Ordered statuses to apply (excluding `from`) to walk the pipeline from `from`
+ * to `target` using only LEGAL single-step edges (advance + failure-recovery).
+ *
+ * The DB trigger `trg_ll_enforce_status_transition` permits exactly one legal
+ * step per UPDATE, so callers that must land on a later stage (e.g. a
+ * funnel-created application at `payment_received` auto-advancing to
+ * `docs_under_review`) have to apply these one at a time.
+ *
+ * Returns [] when already at `target`, or when no forward/recover path exists —
+ * callers must not fall back to a direct multi-step jump.
+ */
+export function llPathToStatus(from: string, target: string): string[] {
+  if (from === target) return [];
+
+  const nextOf = (s: string): string[] => {
+    const out = new Set<string>(getLLAdvanceTargets(s, null));
+    const rec = LL_FAILURE_STAGES[s]?.recoverTo;
+    if (rec) out.add(rec);
+    return [...out];
+  };
+
+  const queue: string[][] = [[from]];
+  const seen = new Set<string>([from]);
+  while (queue.length > 0) {
+    const path = queue.shift();
+    if (!path) break;
+    const last = path[path.length - 1];
+    for (const nxt of nextOf(last)) {
+      if (seen.has(nxt)) continue;
+      const candidate = [...path, nxt];
+      if (nxt === target) return candidate.slice(1);
+      if (candidate.length < 12) {
+        seen.add(nxt);
+        queue.push(candidate);
+      }
+    }
+  }
+  return [];
+}
+
+/**
  * Fields that become relevant only at/after certain stages. When Ops reverts
  * past those stages, clear the values so the customer homepage doesn't show
  * stale RTO/DL data for a stage the application is no longer in.

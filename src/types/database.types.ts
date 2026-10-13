@@ -500,6 +500,7 @@ export type Database = {
       };
       enrollment: {
         Row: {
+          acquired_via_funnel: boolean;
           amount: number | null;
           case_type: string | null;
           course_id: string | null;
@@ -522,6 +523,7 @@ export type Database = {
           vehicle_type: string | null;
         };
         Insert: {
+          acquired_via_funnel?: boolean;
           amount?: number | null;
           case_type?: string | null;
           course_id?: string | null;
@@ -544,6 +546,7 @@ export type Database = {
           vehicle_type?: string | null;
         };
         Update: {
+          acquired_via_funnel?: boolean;
           amount?: number | null;
           case_type?: string | null;
           course_id?: string | null;
@@ -1302,6 +1305,10 @@ export type Database = {
       [_ in never]: never;
     };
     Functions: {
+      get_admin_analytics: {
+        Args: { p_from?: string | null; p_to?: string | null };
+        Returns: Json;
+      };
       get_payment_tracker_page: {
         Args: {
           p_tab: string;

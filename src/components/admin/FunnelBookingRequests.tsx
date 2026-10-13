@@ -20,10 +20,19 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
 import { useToast } from "@/components/ui/use-toast";
+import { LL_DOC_TYPE_MAP, llDocSlotLabel } from "@/constants/llPipeline";
+import { useLicencePresence } from "@/hooks/useLicencePresence";
+import { missingRequiredLLDocs } from "@/lib/learner-documents";
 import { supabase } from "@/lib/supabaseClient";
-import { LLDocument, llDocumentUrl } from "@/queries/llApplications";
+import {
+  LLDocument,
+  llDocumentUrl,
+  useReviewLLDocument,
+} from "@/queries/llApplications";
 import { useMyLLApplication } from "@/queries/llCustomer";
+import { useCurrentUser } from "@/queries/userManagement";
 
 type FunnelSlot = {
   scheduleId: number | string;
@@ -70,16 +79,57 @@ function trimTime(value: string): string {
   return value.slice(0, 5);
 }
 
+function docLabel(doc: LLDocument): string {
+  const def = LL_DOC_TYPE_MAP[doc.doc_type];
+  const subtype = def?.subtypes.find((s) => s.key === doc.doc_subtype)?.label;
+  const slot = llDocSlotLabel(def, doc.doc_slot || "primary", doc.doc_subtype);
+  const parts = [def?.label ?? doc.doc_type];
+  if (subtype) parts.push(subtype);
+  if (slot) parts.push(slot);
+  return parts.join(" · ");
+}
+
 function RequestDocuments({
   learnerId,
   learnerPhone,
+  actorName,
 }: {
   learnerId: string | null;
   learnerPhone: string | null;
+  actorName: string | null;
 }) {
+  const queryClient = useQueryClient();
+  const { toast } = useToast();
   const { data, isLoading, isError } = useMyLLApplication(learnerId ?? null);
+  const review = useReviewLLDocument();
+  const [rejectingId, setRejectingId] = useState<string | null>(null);
+  const [reason, setReason] = useState("");
 
   const documents: LLDocument[] = data?.documents ?? [];
+
+  const verdict = (
+    doc: LLDocument,
+    status: "approved" | "rejected",
+    rejectionReason?: string,
+  ) =>
+    review.mutate(
+      { doc, status, rejectionReason, actorName, docLabel: docLabel(doc) },
+      {
+        onSuccess: () => {
+          setRejectingId(null);
+          setReason("");
+          queryClient.invalidateQueries({
+            queryKey: ["my-ll-application", learnerId],
+          });
+        },
+        onError: (e: Error) =>
+          toast({
+            title: "Error",
+            description: e.message,
+            variant: "destructive",
+          }),
+      },
+    );
 
   if (!learnerId) {
     return (
@@ -127,33 +177,80 @@ function RequestDocuments({
           {documents.map((doc) => (
             <li
               key={doc.id}
-              className="flex items-center justify-between gap-2"
+              className="rounded-md border border-transparent px-1 py-0.5"
             >
-              <span className="truncate text-sm text-gray-700">
-                {doc.doc_type}
-                {doc.doc_subtype ? ` · ${doc.doc_subtype}` : ""}
-                {doc.doc_slot ? ` (${doc.doc_slot})` : ""}
-              </span>
-              <Badge
-                variant="outline"
-                className={
-                  doc.status === "approved"
-                    ? "bg-green-50 text-green-700"
-                    : doc.status === "rejected"
-                      ? "bg-red-50 text-red-700"
-                      : "bg-amber-50 text-amber-700"
-                }
-              >
-                {doc.status}
-              </Badge>
-              <a
-                className="text-sm font-medium text-primary hover:underline"
-                href={llDocumentUrl(doc)}
-                target="_blank"
-                rel="noreferrer"
-              >
-                Open
-              </a>
+              <div className="flex items-center justify-between gap-2">
+                <a
+                  className="truncate text-sm text-gray-700 hover:underline"
+                  href={llDocumentUrl(doc)}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  {docLabel(doc)}
+                </a>
+                <div className="flex shrink-0 items-center gap-2">
+                  <Badge
+                    variant="outline"
+                    className={
+                      doc.status === "approved"
+                        ? "bg-green-50 text-green-700"
+                        : doc.status === "rejected"
+                          ? "bg-red-50 text-red-700"
+                          : "bg-amber-50 text-amber-700"
+                    }
+                  >
+                    {doc.status}
+                  </Badge>
+                  {doc.status !== "approved" ? (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-7 border-green-400 px-2 text-green-700 hover:bg-green-50"
+                      disabled={review.isPending}
+                      onClick={() => verdict(doc, "approved")}
+                    >
+                      <CheckCircle2 className="mr-1 h-3.5 w-3.5" /> Approve
+                    </Button>
+                  ) : null}
+                  {doc.status !== "rejected" ? (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-7 border-red-300 px-2 text-red-600 hover:bg-red-50"
+                      disabled={review.isPending}
+                      onClick={() =>
+                        setRejectingId(rejectingId === doc.id ? null : doc.id)
+                      }
+                    >
+                      <XCircle className="mr-1 h-3.5 w-3.5" /> Reject
+                    </Button>
+                  ) : null}
+                </div>
+              </div>
+              {doc.status === "rejected" && doc.rejection_reason ? (
+                <p className="mt-0.5 text-xs text-red-600">
+                  Reason: {doc.rejection_reason}
+                </p>
+              ) : null}
+              {rejectingId === doc.id ? (
+                <div className="mt-2 flex gap-2">
+                  <Input
+                    className="h-8 text-sm"
+                    placeholder="Rejection reason (shown to the customer)"
+                    value={reason}
+                    onChange={(e) => setReason(e.target.value)}
+                  />
+                  <Button
+                    size="sm"
+                    variant="destructive"
+                    className="h-8"
+                    disabled={review.isPending || !reason.trim()}
+                    onClick={() => verdict(doc, "rejected", reason.trim())}
+                  >
+                    Confirm
+                  </Button>
+                </div>
+              ) : null}
             </li>
           ))}
         </ul>
@@ -172,15 +269,33 @@ function RequestDocuments({
 
 function RequestCard({
   request,
+  actorName,
   onAction,
 }: {
   request: FunnelRequest;
-  onAction: (bookingId: string, action: "approve" | "reject") => void;
+  actorName: string | null;
+  onAction: (
+    bookingId: string,
+    action: "approve" | "reject",
+    docsIncomplete: boolean,
+  ) => void;
 }) {
   const [docsOpen, setDocsOpen] = useState(false);
   const amount =
     numberOrNull(request.totalAmount) ??
     numberOrNull(request.installment1Amount);
+
+  const isClassesOnly = request.caseType === "classes_only";
+  const { data: llData } = useMyLLApplication(request.learner?.id ?? null);
+  const { hasLicence } = useLicencePresence(
+    isClassesOnly ? (request.learner?.phone ?? null) : null,
+  );
+  const missingDocs = missingRequiredLLDocs(llData?.documents);
+  const docsIncomplete = isClassesOnly
+    ? hasLicence === false
+    : Boolean(request.learner?.id) &&
+      Boolean(llData) &&
+      (!llData?.application || missingDocs.length > 0);
 
   return (
     <Card className="bg-white">
@@ -262,14 +377,18 @@ function RequestCard({
         <div className="grid grid-cols-2 gap-2">
           <Button
             variant="default"
-            onClick={() => onAction(request.bookingId, "approve")}
+            onClick={() =>
+              onAction(request.bookingId, "approve", docsIncomplete)
+            }
           >
             <CheckCircle2 className="mr-1 h-4 w-4" /> Approve
           </Button>
           <Button
             variant="outline"
             className="text-red-600 hover:text-red-700"
-            onClick={() => onAction(request.bookingId, "reject")}
+            onClick={() =>
+              onAction(request.bookingId, "reject", docsIncomplete)
+            }
           >
             <XCircle className="mr-1 h-4 w-4" /> Reject
           </Button>
@@ -288,6 +407,7 @@ function RequestCard({
             <RequestDocuments
               learnerId={request.learner?.id ?? null}
               learnerPhone={request.learner?.phone ?? null}
+              actorName={actorName}
             />
           </DialogContent>
         </Dialog>
@@ -311,10 +431,13 @@ function formatINR(amount: number): string {
 export function FunnelBookingRequests() {
   const queryClient = useQueryClient();
   const { toast } = useToast();
+  const { data: currentUser } = useCurrentUser();
+  const actorName = currentUser?.name ?? null;
   const [confirming, setConfirming] = useState<{
     bookingId: string;
     action: "approve" | "reject";
     learnerName: string | null;
+    docsIncomplete: boolean;
   } | null>(null);
 
   const { data, isLoading, isError, refetch, isFetching } = useQuery({
@@ -418,11 +541,13 @@ export function FunnelBookingRequests() {
               <RequestCard
                 key={request.bookingId}
                 request={request}
-                onAction={(bookingId, action) =>
+                actorName={actorName}
+                onAction={(bookingId, action, docsIncomplete) =>
                   setConfirming({
                     bookingId,
                     action,
                     learnerName: request.learner?.name ?? null,
+                    docsIncomplete,
                   })
                 }
               />
@@ -452,6 +577,13 @@ export function FunnelBookingRequests() {
                 ? "The tentative lessons will be moved to Booked and go live on the roster."
                 : "The tentative lessons will be cancelled and the learner will be emailed to review their documents. The payment stays recorded as confirmed."}
             </DialogDescription>
+            {confirming?.action === "approve" && confirming.docsIncomplete ? (
+              <p className="mt-2 rounded-md border border-amber-300 bg-amber-50 p-2 text-sm text-amber-800">
+                Heads up: this learner&apos;s required documents are not fully
+                uploaded or verified. You can still approve — the lessons will
+                go live — but please collect the documents when possible.
+              </p>
+            ) : null}
           </DialogHeader>
           <div className="flex justify-end gap-2">
             <Button variant="outline" onClick={() => setConfirming(null)}>

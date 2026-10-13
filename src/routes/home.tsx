@@ -28,6 +28,7 @@ import React, { useEffect, useState } from "react";
 import { Link, Navigate, useLocation, useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 
+import DocumentUploadCta from "@/components/learner/DocumentUploadCta";
 import LLFlow from "@/components/ll_flow";
 import { PostLLHomeCard } from "@/components/ll_flow/DLJourney";
 import PaymentStatusCard from "@/components/payment/PaymentStatusCard";
@@ -1153,6 +1154,16 @@ export default function Home() {
         {/* Post-LL journey surface: DL-test states for learners who moved on
             to classes, or the 30-day LL-expiry warning. */}
         {learner?.LL_received && <PostLLHomeCard />}
+
+        {learner && (
+          <DocumentUploadCta
+            className="mb-6"
+            learnerPhone={learner.phone}
+            caseType={selectedCaseType}
+            fromFunnel={serviceEnrollment?.acquired_via_funnel ?? false}
+            myLLApplication={myLLApplication}
+          />
+        )}
 
         {renderCourseProgressCard()}
 

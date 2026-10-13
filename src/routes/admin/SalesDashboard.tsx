@@ -3395,7 +3395,6 @@ export default function SalesDashboard() {
               instructor: name,
               learner: cover.learnerName,
               lessonNumber: cover.lessonNumber,
-              phone: cover.learnerPhone,
               location: cover.area,
               course: cover.courseName,
               description: "",

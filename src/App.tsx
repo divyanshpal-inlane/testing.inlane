@@ -95,6 +95,7 @@ import LeaveManagement from "./routes/admin/LeaveManagement";
 import NoShowManagement from "./routes/admin/NoShowManagement";
 import NotificationManagement from "./routes/admin/NotificationManagement";
 import PaymentTracker from "./routes/admin/PaymentTracker";
+import PlatformAnalytics from "./routes/admin/PlatformAnalytics";
 import SafetyMonitoring from "./routes/admin/SafetyMonitoring";
 import SupportTickets from "./routes/admin/SupportTickets";
 import TentativeSchedules2 from "./routes/admin/TentativeManagement";
@@ -339,6 +340,10 @@ export default function App() {
                 >
                   <Route index element={<AdminHome />} />
                   <Route path="game-analytics" element={<GameAnalytics />} />
+                  <Route
+                    path="platform-analytics"
+                    element={<PlatformAnalytics />}
+                  />
                   <Route
                     path="compliance-forms"
                     element={<ComplianceForms />}

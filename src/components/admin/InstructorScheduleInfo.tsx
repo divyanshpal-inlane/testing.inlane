@@ -1,11 +1,11 @@
 import { useQuery } from "@tanstack/react-query";
-import { addHours, formatDistanceToNow, parseISO } from "date-fns";
-import { format } from "date-fns";
-import { ArrowLeft, Filter, Search, X } from "lucide-react";
-import { useEffect, useState } from "react";
+import { formatDistanceToNow, parseISO } from "date-fns";
+import { Filter, Search } from "lucide-react";
+import { useState } from "react";
 import { useNavigate } from "react-router-dom";
 
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -17,24 +17,34 @@ import {
 import { Input } from "@/components/ui/input";
 import { fetchInstructorModuleSchedules } from "@/lib/admin-schedules";
 
-import { Badge } from "../ui/badge";
+type TentativeDetails = {
+  name?: string;
+  phone?: string;
+  description?: string;
+  paid_info?: string;
+  leadName?: string;
+  pickup_location?: string;
+};
 
 type ScheduleInfoData = {
-  date: Date;
-  hour: number;
-  instructorId: string;
-  lessonId: string;
-  lessonNumber: number;
+  id: number;
+  date: string;
   start_time: string;
   end_time: string;
-  isTentative: boolean;
-  tentative_details?: {
-    name?: string;
-    description?: string;
-    paid_info?: string;
-    leadName?: string;
-    pickup_location?: string;
-  };
+  status: string | null;
+  isTentative: boolean | null;
+  learner_id: string | null;
+  paid_status?: string | null;
+  payment_status?: string | null;
+  tentative_details?: TentativeDetails | null;
+  learner?: {
+    id: string;
+    name: string | null;
+    phone: string | null;
+    pick_up_location: string | null;
+  } | null;
+  Lesson?: { id: number; number: number | null } | null;
+  Courses?: { id: string; name: string | null } | null;
 };
 
 interface SearchInstructorScheduleInfoProps {
@@ -45,19 +55,15 @@ interface SearchInstructorScheduleInfoProps {
 
 export const SearchInstructorScheduleInfo: React.FC<
   SearchInstructorScheduleInfoProps
-> = ({ instructorId, openFlag, closeAction }) => {
+> = ({ instructorId, closeAction }) => {
   const navigate = useNavigate();
   const [searchQuery, setSearchQuery] = useState("");
-  const [schedulesList, setSchedulesList] = useState<any>(null);
-  const [dialogOpen, setDialogOpen] = useState(false);
-  // const queryClient = useQueryClient();
 
-  useEffect(() => {
-    console.log("Component called with ", instructorId, openFlag);
-  }, [instructorId]);
-  // Call useQuery to fetch the schedules of the instructor
-  // Fetch all tentative schedule whose instructor_id matches the provided instructorId
-  // in ascending order of schedule data
+  // Join the learner (plus lesson/course) so funnel direct bookings --
+  // isTentative=true with a real learner_id but no tentative_details JSON --
+  // render the customer's name/phone/area instead of blank fields. Mirrors the
+  // InstructorSchedulePage timetable and the Sales Dashboard, which hold the
+  // customer in tentative_details only for sales holds.
   const { data: scheduleData, isLoading } = useQuery({
     queryKey: ["Schedule", instructorId],
     queryFn: async () => {
@@ -66,52 +72,55 @@ export const SearchInstructorScheduleInfo: React.FC<
       const rows = await fetchInstructorModuleSchedules(instructorId);
       return rows as unknown as ScheduleInfoData[];
     },
-    // onSuccess: () => {
-    //   queryClient.invalidateQueries({ queryKey: ["Schedule", instructorId] });
-
-    // }
   });
 
-  // useEffect(() => {
-  //   console.log(scheduleData);
-  //   console.log('%c[] -> scheduleData : ', 'color: #ec51fb', scheduleData);
-  // }, [scheduleData]);
+  const customerName = (schedule: ScheduleInfoData) =>
+    schedule.tentative_details?.name || schedule.learner?.name || "";
+  const customerPhone = (schedule: ScheduleInfoData) =>
+    schedule.tentative_details?.phone || schedule.learner?.phone || "";
+  const customerArea = (schedule: ScheduleInfoData) =>
+    schedule.tentative_details?.pickup_location ||
+    schedule.learner?.pick_up_location ||
+    "";
+  const paidStatus = (schedule: ScheduleInfoData) =>
+    schedule.tentative_details?.paid_info ||
+    schedule.paid_status ||
+    schedule.payment_status ||
+    "";
+  const courseLabel = (schedule: ScheduleInfoData) =>
+    schedule.tentative_details?.description || schedule.Courses?.name || "";
 
   // Filter schedules based on search query
-  const filteredScheduleData = scheduleData?.filter(
-    (schedule) =>
-      schedule.tentative_details?.name
-        ?.toLowerCase()
-        .includes(searchQuery.toLowerCase()) ||
-      schedule.tentative_details?.description
-        ?.toLowerCase()
-        .includes(searchQuery.toLowerCase()) ||
-      schedule.tentative_details?.leadName
-        ?.toLowerCase()
-        .includes(searchQuery.toLowerCase()) ||
-      schedule.tentative_details?.paid_info
-        ?.toLowerCase()
-        .includes(searchQuery.toLowerCase()) ||
-      schedule.tentative_details?.pickup_location
-        ?.toLowerCase()
-        .includes(searchQuery.toLowerCase()) ||
-      format(schedule.date, "yyyy-MM-dd").includes(searchQuery.toLowerCase()),
-  );
-
-  // useEffect(() => {
-  //   console.log(filteredScheduleData);
-  //   console.log('%c[] -> scheduleData : ', 'color: #ec51fb', scheduleData);
-  // }, [filteredScheduleData]);
+  const filteredScheduleData = scheduleData?.filter((schedule) => {
+    const q = searchQuery.toLowerCase();
+    return (
+      customerName(schedule).toLowerCase().includes(q) ||
+      courseLabel(schedule).toLowerCase().includes(q) ||
+      (schedule.tentative_details?.leadName || "").toLowerCase().includes(q) ||
+      paidStatus(schedule).toLowerCase().includes(q) ||
+      customerPhone(schedule).includes(searchQuery) ||
+      customerArea(schedule).toLowerCase().includes(q) ||
+      String(schedule.date || "")
+        .slice(0, 10)
+        .includes(q)
+    );
+  });
 
   const getTimeAgo = (day?: string, start_time?: string) => {
     if (!day || !start_time) return "N/A";
-    const combinedDateTimeString = `${day}T${start_time}`;
+    const combinedDateTimeString = `${String(day).slice(0, 10)}T${start_time}`;
     const parsedDate = parseISO(combinedDateTimeString);
     return formatDistanceToNow(new Date(parsedDate), {
       addSuffix: true,
       addSeconds: true,
     });
   };
+
+  const handleScheduleSelect = () => {
+    closeAction();
+    navigate(`/admin/instructors/${instructorId}`);
+  };
+
   // render the component
   return (
     <div>
@@ -123,7 +132,7 @@ export const SearchInstructorScheduleInfo: React.FC<
             <div className="relative flex-1">
               <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-500" />
               <Input
-                placeholder="Search by name, description, lead name, paid status or description..."
+                placeholder="Search by name, phone, area, course or paid status..."
                 className="pl-10"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
@@ -142,7 +151,7 @@ export const SearchInstructorScheduleInfo: React.FC<
           <CardHeader className="pb-3">
             <div className="flex items-center justify-between">
               <div>
-                <CardTitle>Tentative schedules</CardTitle>
+                <CardTitle>Schedules</CardTitle>
                 <CardDescription>
                   {filteredScheduleData?.length || 0} schedules found
                 </CardDescription>
@@ -163,23 +172,30 @@ export const SearchInstructorScheduleInfo: React.FC<
                 {filteredScheduleData?.map((schedule) => (
                   <div
                     key={schedule.id}
+                    role="button"
+                    tabIndex={0}
                     className="cursor-pointer rounded-lg border p-4 transition-colors hover:bg-gray-50"
-                    onClick={() => handleScheduleSelect(schedule)}
+                    onClick={handleScheduleSelect}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        handleScheduleSelect();
+                      }
+                    }}
                   >
                     <div className="flex items-start gap-4">
                       <Avatar className="h-12 w-12">
                         <AvatarFallback className="bg-primary/10 text-primary">
-                          {schedule.tentative_details?.name}
+                          {customerName(schedule)}
                         </AvatarFallback>
                       </Avatar>
                       <div className="grid flex-1 grid-cols-1 gap-2 md:grid-cols-3">
                         <div>
                           <h3 className="text-lg font-medium">
-                            {schedule.tentative_details?.name}
+                            {customerName(schedule)}
                           </h3>
                           <p className="text-sm text-muted-foreground">
-                            {schedule.tentative_details?.pickup_location ||
-                              "No area specified"}
+                            {customerArea(schedule) || "No area specified"}
                           </p>
                         </div>
                         <div>
@@ -188,13 +204,12 @@ export const SearchInstructorScheduleInfo: React.FC<
                             {schedule.tentative_details?.leadName || "N/A"}
                           </p>
                           <p className="text-sm">
-                            {/* <span className="font-medium">Paid status:</span>{" "} */}
-                            {schedule.tentative_details?.paid_info || "N/A"}
+                            {paidStatus(schedule) || "N/A"}
                           </p>
                         </div>
                         <div className="text-right">
                           <p className="text-sm text-muted-foreground">
-                            {schedule.tentative_details?.description}
+                            {courseLabel(schedule) || "N/A"}
                           </p>
                           <p className="text-sm text-muted-foreground">
                             Scheduled{" "}

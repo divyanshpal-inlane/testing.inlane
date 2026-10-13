@@ -3478,11 +3478,21 @@ function WeeklyScheduleView({
                 .includes(searchQuery.toLowerCase()) ||
               tentativeDetails?.leadName
                 ?.toLowerCase()
+                .includes(searchQuery.toLowerCase()) ||
+              schedule?.learner?.name
+                ?.toLowerCase()
+                .includes(searchQuery.toLowerCase());
+            const phoneMatch =
+              tentativeDetails?.phone
+                ?.toLowerCase()
+                .includes(searchQuery.toLowerCase()) ||
+              schedule?.learner?.phone
+                ?.toLowerCase()
                 .includes(searchQuery.toLowerCase());
             const descriptionMatch = tentativeDetails?.description
               ?.toLowerCase()
               .includes(searchQuery.toLowerCase());
-            return nameMatch || descriptionMatch;
+            return nameMatch || phoneMatch || descriptionMatch;
           }
           return false;
         });
@@ -3807,15 +3817,15 @@ function WeeklyScheduleView({
                                 // drag, which still opens the popup with the
                                 // 60-min default. We therefore only handle
                                 // occupied / tentative cells here.
-                                if (schedule && !schedule.isTentative) {
-                                  handleOccupiedSlotClick(schedule);
-                                } else if (schedule && schedule.isTentative) {
+                                if (schedule && schedule.tentative_details) {
                                   handleTentativeSlotClick(
                                     schedule,
                                     day,
                                     hour,
                                     minute,
                                   );
+                                } else if (schedule) {
+                                  handleOccupiedSlotClick(schedule);
                                 }
                               }}
                             >
@@ -3837,7 +3847,7 @@ function WeeklyScheduleView({
                               {/* Primary Slot Content (Always Visible) */}
                               {schedule ? (
                                 <div className="flex w-full flex-grow flex-col items-start justify-center overflow-hidden leading-tight">
-                                  {schedule.isTentative ? (
+                                  {schedule.tentative_details ? (
                                     // Tentative Details - Conditional Display Logic
                                     <>
                                       {/* Line 1: Name */}
@@ -3958,7 +3968,7 @@ function WeeklyScheduleView({
 
                               {/* Action Buttons (Bottom - Only for Tentative Slots) - Removed if very zoomed out to save space */}
                               {schedule &&
-                                schedule.isTentative &&
+                                schedule.tentative_details &&
                                 !isVeryZoomedOut && (
                                   <div className="mt-1 flex w-full items-center justify-around">
                                     <Button
@@ -4000,7 +4010,7 @@ function WeeklyScheduleView({
                                 <div className="absolute left-full top-0 z-50 ml-1 hidden w-64 rounded-md border border-gray-300 bg-white p-3 text-left text-black shadow-xl group-hover:block">
                                   {/* NOTE: Removed buttons from this section as they are now in the main view */}
 
-                                  {schedule.isTentative ? (
+                                  {schedule.tentative_details ? (
                                     <div className="flex flex-col gap-1">
                                       <div className="mb-1 border-b pb-1 text-xs font-bold">
                                         Tentative Booking
@@ -6454,9 +6464,13 @@ export const InstructorSchedulePage = () => {
     if (!instructor?.schedules) return [];
     const q = searchQuery.toLowerCase();
     return instructor.schedules.filter((s) => {
-      const name =
-        (s.isTentative ? s.tentative_details?.name : s.learner?.name) || "";
-      return !searchQuery.trim() || name.toLowerCase().includes(q);
+      const name = s.tentative_details?.name || s.learner?.name || "";
+      const phone = s.tentative_details?.phone || s.learner?.phone || "";
+      return (
+        !searchQuery.trim() ||
+        name.toLowerCase().includes(q) ||
+        phone.includes(q)
+      );
     });
   }, [instructor, searchQuery]);
 
@@ -6472,7 +6486,7 @@ export const InstructorSchedulePage = () => {
     if (!instructor?.schedules) return {};
     const mapping: Record<string, number> = {};
     instructor.schedules.forEach((schedule) => {
-      if (schedule.isTentative || !schedule.learner_id) return;
+      if (schedule.isTentative && !schedule.learner_id) return;
       const lessonNumber = schedule.lesson?.number;
       if (typeof lessonNumber === "number" && lessonNumber > 0) {
         mapping[schedule.id] = lessonNumber;
@@ -6736,7 +6750,11 @@ export const InstructorSchedulePage = () => {
 
                     {selectedSlot.schedules?.map((schedule) => {
                       const details = schedule.tentative_details || {};
-                      const isTentative = schedule.isTentative;
+                      // Sales holds carry the customer in tentative_details;
+                      // funnel direct bookings have isTentative=true but no
+                      // tentative_details, so their learner/phone come from the
+                      // joined Learner row (mirrors the Sales Dashboard).
+                      const isSalesHold = !!schedule.tentative_details;
 
                       // Helper to ensure N/A is shown
                       const display = (val) =>
@@ -6756,17 +6774,17 @@ export const InstructorSchedulePage = () => {
                         }
                       };
 
-                      const paidInfoValue = isTentative
+                      const paidInfoValue = isSalesHold
                         ? details.paid_info
                         : schedule.paid_status || schedule.payment_status;
-                      const pickupLocation = isTentative
+                      const pickupLocation = isSalesHold
                         ? display(details.pickup_location)
                         : display(schedule.learner?.pick_up_location);
 
-                      const lat = isTentative
+                      const lat = isSalesHold
                         ? details.lat
                         : schedule.learner?.address_lat;
-                      const lng = isTentative
+                      const lng = isSalesHold
                         ? details.lng
                         : schedule.learner?.address_lng;
 
@@ -6791,7 +6809,7 @@ export const InstructorSchedulePage = () => {
                           {/* 1. TITLE & ICONS */}
                           <div className="flex items-center justify-between gap-4">
                             <div className="flex-1 truncate text-base font-bold text-slate-900">
-                              {isTentative ? (
+                              {isSalesHold ? (
                                 display(details.name)
                               ) : (
                                 <>
@@ -6806,7 +6824,7 @@ export const InstructorSchedulePage = () => {
                               )}
                             </div>
                             <div className="flex shrink-0 items-center gap-1">
-                              {isTentative && (
+                              {isSalesHold && (
                                 <Button
                                   variant="ghost"
                                   size="icon"
@@ -6867,7 +6885,7 @@ export const InstructorSchedulePage = () => {
                               Description
                             </p>
                             <span className="block italic leading-relaxed">
-                              {isTentative
+                              {isSalesHold
                                 ? display(details.description)
                                 : "N/A"}
                             </span>
@@ -6893,7 +6911,7 @@ export const InstructorSchedulePage = () => {
                               Lead:
                             </span>
                             <span className="text-[11px] font-semibold text-slate-600">
-                              {isTentative ? display(details.leadName) : "N/A"}
+                              {isSalesHold ? display(details.leadName) : "N/A"}
                             </span>
                           </div>
 
@@ -7278,28 +7296,29 @@ export const InstructorSchedulePage = () => {
                                 }}
                               >
                                 {/* GRID DELETE BUTTON */}
-                                {schedule.isTentative && (
-                                  <button
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      setDeleteConfirmId(schedule.id);
-                                    }}
-                                    className="absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center rounded-sm bg-black/10 transition-colors hover:bg-black/20"
-                                    title="Delete tentative schedule"
-                                  >
-                                    <Trash2 className="h-2.5 w-2.5 text-amber-950" />
-                                  </button>
-                                )}
+                                {schedule.isTentative &&
+                                  !schedule.learner_id && (
+                                    <button
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setDeleteConfirmId(schedule.id);
+                                      }}
+                                      className="absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center rounded-sm bg-black/10 transition-colors hover:bg-black/20"
+                                      title="Delete tentative schedule"
+                                    >
+                                      <Trash2 className="h-2.5 w-2.5 text-amber-950" />
+                                    </button>
+                                  )}
 
                                 <div className="mb-0.5 flex items-center gap-1 truncate pr-4 text-[8px] font-bold leading-none">
                                   <span>
-                                    {schedule.isTentative
-                                      ? schedule.tentative_details?.name
-                                      : schedule.learner?.name}
+                                    {schedule.tentative_details?.name ||
+                                      schedule.learner?.name}
                                   </span>
 
                                   {/* Show chronological Lesson Number for confirmed schedules only */}
-                                  {!schedule.isTentative &&
+                                  {(!schedule.isTentative ||
+                                    !!schedule.learner_id) &&
                                     scheduleToLessonNumber[schedule.id] && (
                                       <span className="shrink-0 rounded-[2px] bg-black/10 px-1 py-0.5 font-black opacity-80">
                                         ({scheduleToLessonNumber[schedule.id]})

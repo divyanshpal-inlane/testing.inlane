@@ -1,6 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
-import { isDLSlotVisibleToCustomer } from "@/constants/llPipeline";
+import {
+  isDLSlotVisibleToCustomer,
+  llPathToStatus,
+} from "@/constants/llPipeline";
 import { useUser } from "@/context/auth-context";
 import { supabase } from "@/lib/supabaseClient";
 
@@ -319,6 +322,7 @@ export function useSubmitLLApplication() {
       if (findError) throw findError;
 
       let applicationId: string = existing?.id;
+      let currentStatus: string = existing?.status ?? "docs_submitted";
       if (!applicationId) {
         const { data: created, error: createError } = await sb
           .from("ll_applications")
@@ -331,6 +335,7 @@ export function useSubmitLLApplication() {
           .single();
         if (createError) throw createError;
         applicationId = created.id;
+        currentStatus = created.status ?? "docs_submitted";
         await sb.from("ll_pipeline_events").insert({
           application_id: applicationId,
           learner_id: learnerId,
@@ -395,35 +400,52 @@ export function useSubmitLLApplication() {
           .eq("doc_slot", "secondary");
       }
 
-      // 3. Save the answers and auto-advance to "Documents under review".
-      const fromStatus = existing?.status ?? "docs_submitted";
-      const { error: updateError } = await sb
+      // 3. Save the answers.
+      const { error: saveError } = await sb
         .from("ll_applications")
         .update({
           form_data: formData,
           date_of_birth: formData.date_of_birth || null,
           form_submitted_at: new Date().toISOString(),
-          status: "docs_under_review",
           updated_at: new Date().toISOString(),
         })
         .eq("id", applicationId);
-      if (updateError) throw updateError;
+      if (saveError) throw saveError;
 
-      await sb.from("ll_pipeline_events").insert({
-        application_id: applicationId,
-        learner_id: learnerId,
-        event_type: "status_change",
-        from_status: fromStatus,
-        to_status: "docs_under_review",
-        actor_name: learnerName,
-        note:
-          fromStatus === "docs_rejected"
-            ? "Customer resubmitted the LL form after rejection"
-            : "Customer submitted the LL form — documents under review",
-        changes: [],
-      });
+      // 4. Auto-advance to "Documents under review" (LL-DL_Flow_Feedback item 1
+      //    — no manual ops action). The DB trigger `trg_ll_enforce_status_transition`
+      //    allows only ONE legal step per UPDATE, and funnel-created applications
+      //    start at `payment_received` (whose only advance is `docs_link_sent`), so
+      //    walk the pipeline one legal step at a time instead of jumping straight
+      //    to `docs_under_review` (which raised an illegal-transition error).
+      const fromStatus = currentStatus;
+      for (const next of llPathToStatus(fromStatus, "docs_under_review")) {
+        const { error: stepError } = await sb
+          .from("ll_applications")
+          .update({ status: next, updated_at: new Date().toISOString() })
+          .eq("id", applicationId)
+          .eq("status", currentStatus);
+        if (stepError) throw stepError;
 
-      // 4. Keep the existing booking gate working.
+        await sb.from("ll_pipeline_events").insert({
+          application_id: applicationId,
+          learner_id: learnerId,
+          event_type: "status_change",
+          from_status: currentStatus,
+          to_status: next,
+          actor_name: learnerName,
+          note:
+            next === "docs_under_review"
+              ? fromStatus === "docs_rejected"
+                ? "Customer resubmitted the LL form after rejection"
+                : "Customer submitted the LL form — documents under review"
+              : "Customer submitted the LL form — application advanced",
+          changes: [],
+        });
+        currentStatus = next;
+      }
+
+      // 5. Keep the existing booking gate working.
       const { error: learnerError } = await sb
         .from("Learner")
         .update({ is_LL_form_filled: true })

@@ -10,6 +10,13 @@ export const ADMIN_PERMISSIONS = {
     description: "View learner game launches and activity history",
     route: "/admin/game-analytics",
   },
+  platform_analytics: {
+    key: "platform_analytics",
+    label: "Analytics",
+    description:
+      "Bookings, revenue and licence applications by funnel source, product and area",
+    route: "/admin/platform-analytics",
+  },
   learner_management: {
     key: "learner_management",
     label: "Learner Management",
