@@ -29,6 +29,7 @@ import type {
 } from "@/components/admin/sales-dashboard/TentativeBookingModal";
 import {
   DEFAULT_CUSTOMER_FORM,
+  NO_COURSE,
   TentativeBookingModal,
 } from "@/components/admin/sales-dashboard/TentativeBookingModal";
 import { LoadingSpinner } from "@/components/ui/loading-spinner";
@@ -724,7 +725,6 @@ function buildSlotCard(row: {
   instructor: string;
   learner: string;
   lessonNumber: number | null;
-  phone: string;
   location: string;
   course: string;
   description: string;
@@ -742,7 +742,6 @@ function buildSlotCard(row: {
     },
     { label: "Instructor", value: row.instructor || "N/A" },
     { label: "Learner", value: learnerWithClass || "N/A" },
-    { label: "Phone", value: row.phone || "N/A" },
     { label: "Location", value: row.location || "N/A" },
     { label: "Course", value: row.course || "N/A" },
     { label: "Description", value: row.description || "N/A" },
@@ -1516,6 +1515,17 @@ export default function SalesDashboard() {
         : { ...prev, salesAgent: currentUserName },
     );
   }, [currentUserName]);
+  // Asked before anything that would throw away an in-progress multi-class
+  // booking (more than one class picked): starting a new booking by clicking
+  // another free slot, opening a different booking to edit, or closing the
+  // form. `run` is the action to perform if Sales chooses to discard.
+  const [discardPrompt, setDiscardPrompt] = useState<{
+    count: number;
+    title: string;
+    message: string;
+    confirmLabel: string;
+    run: () => void;
+  } | null>(null);
   // True while Sales has clicked "+ Add another class" and is picking
   // the next slot for the SAME in-progress batch.
   const [addingSlotMode, setAddingSlotMode] = useState(false);
@@ -1607,7 +1617,7 @@ export default function SalesDashboard() {
     setPendingSlots((prev) => prev.filter((_, i) => i !== index));
   }, []);
 
-  const handleCloseTentativeModal = useCallback(() => {
+  const discardAndCloseTentativeModal = useCallback(() => {
     setTentativeModalOpen(false);
     setPendingSlots([]);
     setCustomerFormData(DEFAULT_CUSTOMER_FORM(currentUserName));
@@ -1617,6 +1627,23 @@ export default function SalesDashboard() {
     // stale slot's details on screen after its booking form is dismissed.
     setSelectedSlot(null);
   }, [currentUserName]);
+
+  // Closing (X / Cancel / Esc / click-away) throws the whole batch away, so
+  // ask first when more than one class has been picked. Editing an existing
+  // booking is exempt: nothing there is lost, it is already saved.
+  const handleCloseTentativeModal = useCallback(() => {
+    if (pendingSlots.length > 1 && !editContext) {
+      setDiscardPrompt({
+        count: pendingSlots.length,
+        title: "Discard these classes?",
+        message: `You have ${pendingSlots.length} classes selected for this customer. Closing the form will remove all of them.`,
+        confirmLabel: "Discard classes",
+        run: discardAndCloseTentativeModal,
+      });
+      return;
+    }
+    discardAndCloseTentativeModal();
+  }, [pendingSlots.length, editContext, discardAndCloseTentativeModal]);
 
   const handleTentativeSuccess = useCallback(() => {
     const message = editContext
@@ -2652,13 +2679,29 @@ export default function SalesDashboard() {
       // instructor and its schedule expands in the same commit below, and the
       // layout effect keyed on `preserveScrollRef` restores this offset before
       // paint so the page doesn't jump.
-      preserveScrollRef.current = window.scrollY;
-      setEditContext(null);
-      setPendingSlots([newSlot]);
-      setCustomerFormData(
-        DEFAULT_CUSTOMER_FORM(currentUserName, locSearch?.label ?? ""),
-      );
-      setTentativeModalOpen(true);
+      const startFreshBooking = () => {
+        preserveScrollRef.current = window.scrollY;
+        setEditContext(null);
+        setPendingSlots([newSlot]);
+        setCustomerFormData(
+          DEFAULT_CUSTOMER_FORM(currentUserName, locSearch?.label ?? ""),
+        );
+        setTentativeModalOpen(true);
+      };
+      // This replaces the whole in-progress batch and blanks the customer
+      // form, so confirm first when more than one class was already picked
+      // (a stray click on a free slot used to wipe the set silently).
+      if (pendingSlots.length > 1 && !editContext) {
+        setDiscardPrompt({
+          count: pendingSlots.length,
+          title: "Start a new booking?",
+          message: `You have ${pendingSlots.length} classes selected for this customer. Starting a new booking from this slot will remove all of them and clear the form.`,
+          confirmLabel: "Remove & start new",
+          run: startFreshBooking,
+        });
+        return;
+      }
+      startFreshBooking();
     },
     [
       config?.instructor_gap_minutes,
@@ -2668,6 +2711,7 @@ export default function SalesDashboard() {
       addingSlotMode,
       replacingSlotIndex,
       pendingSlots,
+      editContext,
       currentUserName,
       customerFormData.customerPhone,
       data?.freeGrid,
@@ -2787,7 +2831,7 @@ export default function SalesDashboard() {
   // phone+name (bookings made before batch_id existed). Who may edit is
   // decided in resolveInfo: the creator for any payment status, anyone for an
   // unpaid slot.
-  const handleEditBooking = useCallback(
+  const startEditBooking = useCallback(
     (action: NonNullable<SlotInfo["editAction"]>) => {
       const td = action.tentativeDetails ?? {};
       const batchId =
@@ -2859,12 +2903,32 @@ export default function SalesDashboard() {
             ? td.payment_status
             : "unpaid",
         customerAddress: typeof td.address === "string" ? td.address : "",
-        course: typeof td.course === "string" && td.course ? td.course : "demo",
+        course:
+          typeof td.course === "string" && td.course ? td.course : NO_COURSE,
       });
       setSelectedSlot(null);
       setTentativeModalOpen(true);
     },
     [currentUserName, data?.blocks, instructorsById],
+  );
+
+  // Opening a different booking to edit replaces the in-progress batch, so
+  // ask first when more than one class is picked.
+  const handleEditBooking = useCallback(
+    (action: NonNullable<SlotInfo["editAction"]>) => {
+      if (pendingSlots.length > 1 && !editContext) {
+        setDiscardPrompt({
+          count: pendingSlots.length,
+          title: "Open another booking?",
+          message: `You have ${pendingSlots.length} classes selected for a new booking. Opening another booking to edit will remove all of them.`,
+          confirmLabel: "Remove & open",
+          run: () => startEditBooking(action),
+        });
+        return;
+      }
+      startEditBooking(action);
+    },
+    [pendingSlots.length, editContext, startEditBooking],
   );
 
   // Lets Sales fix a wrong entry (e.g. a typo'd name/phone or a slot picked
@@ -3110,7 +3174,6 @@ export default function SalesDashboard() {
                   instructor: name,
                   learner: cover.learnerName,
                   lessonNumber: cover.lessonNumber,
-                  phone: cover.learnerPhone,
                   location: cover.area,
                   course: cover.courseName,
                   // Real classes carry no tentative-only fields — Instructor
@@ -3160,7 +3223,6 @@ export default function SalesDashboard() {
                     instructor: name,
                     learner: cover.learnerName,
                     lessonNumber: cover.lessonNumber,
-                    phone: cover.learnerPhone,
                     location: cover.area,
                     course: cover.courseName,
                     description: "",
@@ -3254,7 +3316,6 @@ export default function SalesDashboard() {
               instructor: name,
               learner: cover.learnerName,
               lessonNumber: cover.lessonNumber,
-              phone: cover.learnerPhone,
               location: cover.area,
               // Instructor Management's tentative card shows the hold's
               // description (not a course) plus its lead and payment info.
@@ -3366,6 +3427,40 @@ export default function SalesDashboard() {
           kind: "unavailable",
           deleteAction: null,
         };
+      }
+
+      // Nothing real (class, buffer, leave) explains this cell, so it is not
+      // "busy" -- it simply is not a valid class start. Say why instead of
+      // showing a generic "Busy" that reads like a conflict: a class starting
+      // here would not fit inside the configured booking hours.
+      if (config?.slotStart && config?.slotEnd) {
+        const openMin = timeToMinutes(config.slotStart);
+        const closeMin = timeToMinutes(config.slotEnd);
+        const classMin = config.slotDurationMinutes ?? 60;
+        if (minute < openMin || minute >= closeMin) {
+          return {
+            title: "Outside business hours",
+            detail: [
+              timeLabel,
+              `Instructor: ${name}`,
+              `Bookable hours are ${config.slotStart}–${config.slotEnd}.`,
+            ],
+            kind: "default",
+            deleteAction: null,
+          };
+        }
+        if (minute + classMin > closeMin) {
+          return {
+            title: `Closes at ${config.slotEnd}`,
+            detail: [
+              timeLabel,
+              `Instructor: ${name}`,
+              `A ${classMin}-minute class can't start here — it would end after ${config.slotEnd}.`,
+            ],
+            kind: "default",
+            deleteAction: null,
+          };
+        }
       }
 
       return {
@@ -4343,6 +4438,56 @@ export default function SalesDashboard() {
           </div>
         </div>
       </main>
+
+      {/* Warns before an in-progress multi-class booking is thrown away.
+          "Keep my classes" changes nothing (the selection and form stay as
+          they were); the other button performs the discard. */}
+      {discardPrompt && (
+        // eslint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/no-static-element-interactions -- standard click-outside-to-dismiss backdrop; the dialog itself has role="alertdialog" and a visible close button
+        <div className="modal-backdrop" onClick={() => setDiscardPrompt(null)}>
+          {/* eslint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/no-static-element-interactions, jsx-a11y/no-noninteractive-element-interactions -- stops the backdrop's dismiss click from bubbling; the dialog itself has role="alertdialog" and a visible close button */}
+          <div
+            className="modal modal-sm"
+            role="alertdialog"
+            aria-modal="true"
+            aria-label={discardPrompt.title}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
+              <h2>{discardPrompt.title}</h2>
+              <button
+                type="button"
+                className="modal-close"
+                onClick={() => setDiscardPrompt(null)}
+                aria-label="Keep my classes"
+              >
+                ×
+              </button>
+            </div>
+            <p className="confirm-message">{discardPrompt.message}</p>
+            <div className="confirm-actions">
+              <button
+                type="button"
+                className="expand"
+                onClick={() => setDiscardPrompt(null)}
+              >
+                Keep my classes
+              </button>
+              <button
+                type="button"
+                className="reset-dash"
+                onClick={() => {
+                  const run = discardPrompt.run;
+                  setDiscardPrompt(null);
+                  run();
+                }}
+              >
+                {discardPrompt.confirmLabel}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* In-app confirm dialog for deleting a tentative slot — replaces
           window.confirm() so it matches the rest of the dashboard and can
