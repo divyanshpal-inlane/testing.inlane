@@ -2,6 +2,18 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import ts from "typescript";
+const helper = { exports: {} };
+new Function(
+  "module",
+  "exports",
+  ts.transpileModule(readFileSync("src/lib/scheduling-requests.ts", "utf8"), {
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+    },
+  }).outputText,
+)(helper, helper.exports);
+const { filterUnfulfilledSchedulingRequests } = helper.exports;
 const source = ts.createSourceFile(
   "preferences.ts",
   readFileSync("src/queries/preferences.ts", "utf8"),
@@ -44,6 +56,7 @@ const request = {
 const scheduled = {
   learner_id: "learner",
   enrollment_id: "actual",
+  lesson_id: null,
   status: "completed",
   isTentative: false,
   created_at: "2035-06-02T01:00:00Z",
@@ -73,9 +86,18 @@ function client(req, rows) {
   };
 }
 for (const name of ["useSchedulingRequests", "useInfiniteSchedulingRequests"]) {
-  const factory = new Function("supabase", "console", `return ${query(name)}`);
+  const factory = new Function(
+    "supabase",
+    "console",
+    "filterUnfulfilledSchedulingRequests",
+    `return ${query(name)}`,
+  );
   async function run(req, rows) {
-    const result = await factory(client(req, rows), { error() {} })({
+    const result = await factory(
+      client(req, rows),
+      { error() {} },
+      filterUnfulfilledSchedulingRequests,
+    )({
       pageParam: 0,
     });
     return Array.isArray(result) ? result : result.data;

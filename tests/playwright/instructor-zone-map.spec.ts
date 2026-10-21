@@ -94,7 +94,7 @@ test.describe("Instructor Zone Map — layout", () => {
   test("sidebar chrome renders", async ({ page }) => {
     await expect(filterBox(page)).toBeVisible();
     await expect(page.getByLabel("Search an address")).toBeVisible();
-    await expect(page.getByLabel("Service areas")).toBeVisible();
+    await expect(page.getByLabel("Instructor areas")).toBeVisible();
     await expect(page.getByLabel("Instructor markers")).toBeVisible();
     await expect(
       page.getByRole("button", { name: "Fit all zones" }),
@@ -129,7 +129,7 @@ test.describe("Instructor Zone Map — layout", () => {
   });
 
   test("layer switches toggle", async ({ page }) => {
-    const polygons = page.getByRole("switch", { name: "Service areas" });
+    const polygons = page.getByRole("switch", { name: "Instructor areas" });
     await expect(polygons).toHaveAttribute("aria-checked", "true");
     await polygons.click();
     await expect(polygons).toHaveAttribute("aria-checked", "false");
@@ -266,6 +266,12 @@ test.describe("Instructor Zone Map — location matching", () => {
     await expect(
       matches.getByText(/instructor[s]? serve this location|No polygon covers/),
     ).toBeVisible();
+
+    // The header search only MARKS the pin. It is "Filter by location" that
+    // narrows the list, so the filter must still be off after a header search.
+    await expect(page.getByTestId("location-filter-toggle")).toContainText(
+      "Filter by location",
+    );
   });
 });
 
@@ -355,6 +361,55 @@ test.describe("Instructor Zone Map — location filter", () => {
     await expect(page.locator(".pac-container")).toBeAttached({
       timeout: 20_000,
     });
+  });
+
+  // The three suggestion bugs, each asserted on REAL suggestion rows (a bare
+  // `.pac-container` can exist from an earlier widget and proves nothing):
+  //   1. the header "Search an address" box was never wired to Places;
+  //   2. the filter's input is a brand-new element every time the filter opens,
+  //      and the widget was never re-attached to it;
+  //   3. Places only started loading on first focus, so quick typing beat it.
+  const googleLoaded = (page: import("@playwright/test").Page) =>
+    page.evaluate(() => Boolean((window as { google?: unknown }).google));
+  const suggestionRows = (page: import("@playwright/test").Page) =>
+    page.locator(".pac-container .pac-item:visible");
+
+  test("the header 'Search an address' box shows Google suggestions", async ({
+    page,
+  }) => {
+    test.skip(!(await googleLoaded(page)), "Google Maps script unavailable");
+    const input = page.getByLabel("Search an address");
+    await input.click();
+    await input.pressSequentially("Indiranagar Bengaluru", { delay: 120 });
+    await expect(suggestionRows(page).first()).toBeVisible({ timeout: 20_000 });
+
+    // Picking one fills the box with the full address and drops the pin.
+    await input.press("ArrowDown");
+    await input.press("Enter");
+    await expect(input).toHaveValue(/Indiranagar/i);
+  });
+
+  test("the location filter shows suggestions every time it is opened", async ({
+    page,
+  }) => {
+    test.skip(!(await googleLoaded(page)), "Google Maps script unavailable");
+    const toggle = page.getByTestId("location-filter-toggle");
+
+    for (const query of ["Koramangala Bengaluru", "Whitefield Bengaluru"]) {
+      // Second pass: close and reopen, which creates a NEW <input>.
+      await toggle.click();
+      const input = page.getByLabel("Search a location");
+      await input.click();
+      await input.fill("");
+      await input.pressSequentially(query, { delay: 120 });
+      await expect(suggestionRows(page).first()).toBeVisible({
+        timeout: 20_000,
+      });
+      await input.press("ArrowDown");
+      await input.press("Enter");
+      await expect(input).toHaveValue(new RegExp(query.split(" ")[0], "i"));
+      await toggle.click(); // close again
+    }
   });
 
   test("clicking the button opens a search panel without filtering yet", async ({
@@ -1352,6 +1407,56 @@ test.describe("Instructor Zone Map — editing on the main map", () => {
     await expect(bar).toContainText("3 more needed to save.");
     await expect(bar.getByTestId("zone-edit-save")).toBeDisabled();
     await expect(bar.getByTestId("zone-undo")).toBeDisabled();
+  });
+
+  test("a first draw accepts map clicks despite the other polygons", async ({
+    page,
+  }) => {
+    // Regression: "Draw area" for an unmapped instructor used to be dead, for
+    // two independent reasons.
+    //
+    // 1. addEditPoint guarded the empty ring with `ring[i - 1] ?? at`, so the
+    //    very first click of every new boundary compared `at` to itself and was
+    //    discarded — no Unmapped instructor could ever start a ring.
+    // 2. Even past that, Google's map "click" never fires when the click lands
+    //    on another instructor's polygon or residence dot. In a city where the
+    //    map is covered by 68 areas, a first draw was confined to the gaps
+    //    between everyone else's boundaries. During a first draw (ring < 3) the
+    //    other overlays are now non-clickable, so every click reaches the map.
+    const row = unmappedList(page).locator("button").first();
+    await expect(row).toHaveAttribute("aria-label", /^Draw .+ service area$/);
+    const label = (await row.getAttribute("aria-label"))!;
+    await page.getByLabel(label, { exact: true }).first().click();
+    const bar = page.getByTestId("zone-edit-bar");
+    await expect(bar).toBeVisible();
+    await expect(bar).toContainText("3 more needed to save.");
+
+    // The middle of the map, where a click is most likely to land inside one of
+    // the other drawn polygons — exactly the spots that used to be dead zones.
+    // Feed a handful of nearby points: Google occasionally swallows a stray map
+    // click of its own (it is literally a hit-test on a canvas), so the guard
+    // is "the ring reaches 3 points across these", not "every click registers".
+    const gmBox = await page.locator(".gm-style").first().boundingBox();
+    expect(gmBox).not.toBeNull();
+    const cx = Math.round(gmBox!.x + gmBox!.width / 2);
+    const cy = Math.round(gmBox!.y + gmBox!.height / 2);
+    for (
+      let i = 0;
+      i < 6 && !(await bar.innerText()).includes("Drag a point");
+      i++
+    ) {
+      await page.mouse.click(cx + i * 40 - 60, cy + i * 50);
+    }
+
+    await expect(bar).toContainText("3 points");
+    await expect(bar).toContainText(/Drag a point to move it/);
+    await expect(bar.getByTestId("zone-edit-save")).toBeEnabled();
+
+    // Clean up so nothing is written to the DB: Discard drops the draft back to
+    // empty (Cancel alone refuses while the edit is dirty), then close the bar.
+    await bar.getByTestId("zone-edit-discard").click();
+    await bar.getByTestId("zone-edit-cancel").click();
+    await expect(bar).toHaveCount(0);
   });
 
   test("an existing area is seeded with its current ring", async ({ page }) => {

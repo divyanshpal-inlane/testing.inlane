@@ -1,4 +1,5 @@
 import {
+  QueryClient,
   skipToken,
   useInfiniteQuery,
   useMutation,
@@ -6,9 +7,28 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 
+import { filterUnfulfilledSchedulingRequests } from "@/lib/scheduling-requests";
 import { supabase } from "@/lib/supabaseClient";
 import { Database } from "@/types/database.types";
 import { TimeSlot } from "@/types/schedule";
+
+// Admin uses the infinite queue; other screens still use the regular query.
+export function invalidateSchedulingRequestQueries(
+  queryClient: QueryClient,
+  learnerId?: string,
+) {
+  return Promise.all([
+    queryClient.invalidateQueries({ queryKey: ["scheduling-requests"] }),
+    queryClient.invalidateQueries({
+      queryKey: ["scheduling-requests-infinite"],
+    }),
+    queryClient.invalidateQueries({
+      queryKey: learnerId
+        ? ["learnerRescheduleRequests", learnerId]
+        : ["learnerRescheduleRequests"],
+    }),
+  ]);
+}
 
 export function useSchedulePreferences(learnerId?: string) {
   return useQuery({
@@ -91,7 +111,8 @@ export function useSchedulingRequests() {
             two_hour_days, DL_test_date, pincode, signed_up, created_at)`,
         )
         .eq("status", "pending")
-        .order("created_at", { ascending: false });
+        .order("created_at", { ascending: false })
+        .order("id", { ascending: false });
 
       if (learnersError) throw learnersError;
       if (!learners) return [];
@@ -107,18 +128,14 @@ export function useSchedulingRequests() {
 
       if (learnerIds.length === 0) return [];
 
-      // Check which learners already have schedules
+      // Include lesson/status metadata so unrelated or cancelled classes
+      // cannot incorrectly hide a learner who still needs scheduling.
       const { data: existingSchedules, error: scheduleError } = await supabase
         .from("Schedule")
-        .select("learner_id, enrollment_id, created_at")
-        .in("learner_id", learnerIds)
-        .in("status", [
-          "booked",
-          "ongoing",
-          "completed",
-          "reschedule_requested",
-        ])
-        .or("isTentative.is.null,isTentative.eq.false");
+        .select(
+          "learner_id, enrollment_id, lesson_id, created_at, status, isTentative",
+        )
+        .in("learner_id", learnerIds);
 
       if (scheduleError) {
         console.error("Error checking existing schedules:", scheduleError);
@@ -126,69 +143,13 @@ export function useSchedulingRequests() {
         return learners;
       }
 
-      // Other enrollments and missed/tentative classes cannot fulfill this request.
-      const scheduleTimesByLearner = new Map<string, number[]>();
-      for (const s of existingSchedules || []) {
-        if (!s.learner_id || !s.enrollment_id || !s.created_at) continue;
-        const key = `${s.learner_id}/${s.enrollment_id}`;
-        const createdAt = new Date(s.created_at).getTime();
-        const list = scheduleTimesByLearner.get(key);
-        if (list) list.push(createdAt);
-        else scheduleTimesByLearner.set(key, [createdAt]);
-      }
-
-      // How far before a request we still treat a schedule as "fulfilling" it.
-      // Covers the common race where admin books the schedule slightly before
-      // the payment webhook/callback inserts the (now-stale) scheduling request.
-      const FULFILL_BACKDATE_MS = 24 * 60 * 60 * 1000;
-
-      // Filter out learners who have already been scheduled, BUT keep reschedule
-      // and lesson10 requests (those are specifically for already-scheduled
-      // learners who want to change an existing lesson).
-      const filteredLearners = learners.filter((request) => {
-        const isRescheduleOrLesson10 =
-          request.type === "reschedule" || request.type === "lesson10";
-        if (isRescheduleOrLesson10) return true;
-
-        if (!request.enrollment_id) return true;
-        const scheduleTimes =
-          scheduleTimesByLearner.get(
-            `${request.learner_id}/${request.enrollment_id}`,
-          ) ?? [];
-
-        // No non-paused schedules at all → the learner genuinely needs one.
-        if (scheduleTimes.length === 0) return true;
-        if (!request.created_at) return false;
-
-        // A "new" request asks for lesson_ids.length lessons. If the learner
-        // already has at least that many non-paused schedules created around or
-        // after the request, those schedules fulfill it and the request is a
-        // stale leftover (duplicate insert, or a schedule booked outside the
-        // New Schedules tab that never completed the request).
-        //
-        // We count only schedules created on/after (request - 1 day), NOT all
-        // of them: a learner who finished a course weeks ago and just bought a
-        // top-up has many OLD completed schedules but still legitimately needs
-        // the top-up scheduled, so those old rows must not hide the request.
-        // Likewise a single completed demo (1 schedule) can't fulfill a
-        // 10-lesson course request.
-        const reqAt = new Date(request.created_at).getTime();
-        const windowStart = reqAt - FULFILL_BACKDATE_MS;
-        const fulfillingCount = scheduleTimes.filter(
-          (t) => t >= windowStart,
-        ).length;
-        const lessonsNeeded = Array.isArray(request.lesson_ids)
-          ? request.lesson_ids.length
-          : 1;
-
-        // Show only while the learner does NOT yet have enough recent schedules
-        // to cover the request.
-        return fulfillingCount < Math.max(1, lessonsNeeded);
-      });
-
-      return filteredLearners;
+      return filterUnfulfilledSchedulingRequests(
+        learners,
+        existingSchedules ?? [],
+      );
     },
     staleTime: 30 * 1000,
+    refetchInterval: 30 * 1000,
   });
 }
 
@@ -213,6 +174,7 @@ export function useInfiniteSchedulingRequests() {
         )
         .eq("status", "pending")
         .order("created_at", { ascending: false })
+        .order("id", { ascending: false })
         .range(from, to);
 
       if (learnersError) throw learnersError;
@@ -233,63 +195,23 @@ export function useInfiniteSchedulingRequests() {
         return { data: [], hasMoreInDb: rawFetchedCount >= BATCH_SIZE };
       }
 
-      // Check which learners already have schedules
+      // Same fulfillment rules as the regular queue.
       const { data: existingSchedules, error: scheduleError } = await supabase
         .from("Schedule")
-        .select("learner_id, enrollment_id, created_at")
-        .in("learner_id", learnerIds)
-        .in("status", [
-          "booked",
-          "ongoing",
-          "completed",
-          "reschedule_requested",
-        ])
-        .or("isTentative.is.null,isTentative.eq.false");
+        .select(
+          "learner_id, enrollment_id, lesson_id, created_at, status, isTentative",
+        )
+        .in("learner_id", learnerIds);
 
       if (scheduleError) {
         console.error("Error checking existing schedules:", scheduleError);
         return { data: learners, hasMoreInDb: rawFetchedCount >= BATCH_SIZE };
       }
 
-      // Same enrollment-scoped fulfillment rule as the non-paginated adapter.
-      const scheduleTimesByLearner = new Map<string, number[]>();
-      for (const s of existingSchedules || []) {
-        if (!s.learner_id || !s.enrollment_id || !s.created_at) continue;
-        const key = `${s.learner_id}/${s.enrollment_id}`;
-        const createdAt = new Date(s.created_at).getTime();
-        const list = scheduleTimesByLearner.get(key);
-        if (list) list.push(createdAt);
-        else scheduleTimesByLearner.set(key, [createdAt]);
-      }
-
-      const FULFILL_BACKDATE_MS = 24 * 60 * 60 * 1000;
-
-      // Filter out learners who have already been scheduled
-      const filteredLearners = learners.filter((request) => {
-        const isRescheduleOrLesson10 =
-          request.type === "reschedule" || request.type === "lesson10";
-        if (isRescheduleOrLesson10) return true;
-
-        if (!request.enrollment_id) return true;
-        const scheduleTimes =
-          scheduleTimesByLearner.get(
-            `${request.learner_id}/${request.enrollment_id}`,
-          ) ?? [];
-
-        if (scheduleTimes.length === 0) return true;
-        if (!request.created_at) return false;
-
-        const reqAt = new Date(request.created_at).getTime();
-        const windowStart = reqAt - FULFILL_BACKDATE_MS;
-        const fulfillingCount = scheduleTimes.filter(
-          (t) => t >= windowStart,
-        ).length;
-        const lessonsNeeded = Array.isArray(request.lesson_ids)
-          ? request.lesson_ids.length
-          : 1;
-
-        return fulfillingCount < Math.max(1, lessonsNeeded);
-      });
+      const filteredLearners = filterUnfulfilledSchedulingRequests(
+        learners,
+        existingSchedules ?? [],
+      );
 
       // Return both the filtered data and whether there are more records in the DB
       // We determine hasMoreInDb based on the RAW fetched count, not filtered count
@@ -308,6 +230,7 @@ export function useInfiniteSchedulingRequests() {
     },
     initialPageParam: 0,
     staleTime: 30 * 1000,
+    refetchInterval: 30 * 1000,
   });
 }
 

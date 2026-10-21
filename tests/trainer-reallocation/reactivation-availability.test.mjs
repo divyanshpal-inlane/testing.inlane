@@ -49,7 +49,8 @@ const date = new Date(Date.now() + (24 + 5.5) * 3600000)
   .toISOString()
   .slice(0, 10);
 const until = async (predicate) => {
-  for (let n = 0; n < 100; n++) {
+  // Realtime refreshes intentionally debounce for 1.5 s on the shared hook.
+  for (let n = 0; n < 1200; n++) {
     if (predicate()) return;
     await wait(5);
   }
@@ -59,6 +60,15 @@ function setup(status = "on_break") {
   globalThis.__salesState = [];
   globalThis.__salesEffects = [];
   globalThis.window = new EventTarget();
+  window.setTimeout = setTimeout;
+  window.clearTimeout = clearTimeout;
+  globalThis.document = new EventTarget();
+  document.visibilityState = "visible";
+  const cache = new Map();
+  globalThis.localStorage = {
+    getItem: (key) => cache.get(key) ?? null,
+    setItem: (key, value) => cache.set(key, value),
+  };
   const instructors = [
     {
       id_instructor: "original",
@@ -99,6 +109,9 @@ function setup(status = "on_break") {
       const filters = [];
       const builder = {
         select() {
+          return this;
+        },
+        abortSignal() {
           return this;
         },
         in(column, values) {
@@ -183,7 +196,7 @@ function setup(status = "on_break") {
   };
 }
 const free = (data, id, minute = 600) =>
-  data?.displayGrid.get(id)?.get(date)?.includes(minute);
+  data?.freeGrid.get(id)?.get(date)?.includes(minute);
 const loaded = (state) =>
   state.data?.instructors.length === 2 && !state.data.loading.length;
 
@@ -279,6 +292,96 @@ test("a reassignment arriving while the original read is in flight is rechecked,
     );
     assert.equal(state.data.blocks.length, 1);
     assert.equal(state.data.blocks[0].instructorId, "replacement");
+  } finally {
+    state.cleanup();
+  }
+});
+
+test("irrelevant events cost no reads; a burst silently refreshes each affected owner once", async () => {
+  const state = setup();
+  try {
+    await until(() => state.data !== null);
+    state.hook.loadInstructors(["original", "replacement"]);
+    await until(() => loaded(state));
+    const readsBefore = state.reads.length;
+    state.emit("Schedule", {
+      new: { id: 999, instructor_id: "not-loaded", date },
+    });
+    state.emit("Schedule", { old: { id: 999 } });
+    state.emit("Schedule", {
+      new: { id: 999, instructor_id: "replacement", date: "1990-01-01" },
+    });
+    await wait(1600);
+    assert.equal(state.reads.length, readsBefore);
+
+    const scheduleReads = state.reads.filter(
+      (table) => table === "Schedule",
+    ).length;
+    state.db.schedules[0].instructor_id = "replacement";
+    const payload = { old: { id: 101 }, new: { ...state.db.schedules[0] } };
+    for (let n = 0; n < 10; n++) state.emit("Schedule", payload);
+    assert.equal(
+      loaded(state),
+      true,
+      "no skeleton while waiting for the debounce",
+    );
+    await until(
+      () => free(state.data, "original") && !free(state.data, "replacement"),
+    );
+    assert.equal(
+      state.reads.filter((table) => table === "Schedule").length,
+      scheduleReads + 1,
+    );
+    assert.equal(state.data.blocks.length, 1);
+  } finally {
+    state.cleanup();
+  }
+});
+
+test("a reassignment during a silent refresh is rechecked without blanking the grid", async () => {
+  const state = setup();
+  try {
+    await until(() => state.data !== null);
+    state.hook.loadInstructors(["original", "replacement"]);
+    await until(() => loaded(state));
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    state.db.holdScheduleRead = () => gate;
+    const before = state.reads.filter((table) => table === "Schedule").length;
+    state.hook.refreshInstructors(["original", "replacement"]);
+    await until(
+      () => state.reads.filter((table) => table === "Schedule").length > before,
+    );
+    assert.equal(loaded(state), true, "silent fetch preserves rendered rows");
+    state.db.schedules[0].instructor_id = "replacement";
+    // Explicit refreshes while in-flight are queued, not lost or run in parallel.
+    state.hook.refreshInstructors(["original", "replacement"]);
+    state.db.holdScheduleRead = null;
+    release();
+    await until(
+      () => free(state.data, "original") && !free(state.data, "replacement"),
+    );
+    assert.equal(state.data.blocks.length, 1);
+    assert.equal(
+      state.reads.filter((table) => table === "Schedule").length,
+      before + 2,
+    );
+  } finally {
+    state.cleanup();
+  }
+});
+
+test("status refresh bypasses the new index cache instead of restoring stale status", async () => {
+  const state = setup();
+  try {
+    await until(() => state.data !== null);
+    await state.hook.loadInstructorIndex();
+    assert.equal(state.data.allInstructors[0].status, "on_break");
+    state.db.instructors[0].status = "active";
+    await state.hook.loadInstructorIndex(true);
+    assert.equal(state.data.allInstructors[0].status, "active");
   } finally {
     state.cleanup();
   }

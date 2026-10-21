@@ -139,6 +139,7 @@ function callback({ dbFailure = false, messageFailure = false } = {}) {
   const committed = [{ id: 42, calendar_uid: "kept", calendar_sequence: 7 }];
   const factory = new Function(
     "selectedRequest",
+    "setSelectedRequest",
     "createScheduleMutation",
     "refetchActiveLearners",
     "toast",
@@ -152,6 +153,10 @@ function callback({ dbFailure = false, messageFailure = false } = {}) {
     committed,
     fn: factory(
       { id: "request", type: "reschedule", learner_id: "learner" },
+      (value) => {
+        assert.equal(value, null);
+        events.push("clear-request");
+      },
       {
         mutateAsync: async () => {
           events.push("database");
@@ -195,7 +200,13 @@ test("actual Ops page notifies only post-commit and returns committed calendar i
     }),
     c.committed,
   );
-  assert.deepEqual(c.events, ["database", "refresh", "toast", "message"]);
+  assert.deepEqual(c.events, [
+    "database",
+    "clear-request",
+    "refresh",
+    "toast",
+    "message",
+  ]);
 });
 test("a throwing provider cannot turn committed scheduling into a failed/retryable write", async () => {
   const c = callback({ messageFailure: true });
@@ -206,5 +217,11 @@ test("a throwing provider cannot turn committed scheduling into a failed/retryab
     }),
     c.committed,
   );
-  assert.deepEqual(c.events, ["database", "refresh", "toast", "message"]);
+  assert.deepEqual(c.events, [
+    "database",
+    "clear-request",
+    "refresh",
+    "toast",
+    "message",
+  ]);
 });

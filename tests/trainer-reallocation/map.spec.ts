@@ -129,6 +129,12 @@ async function mockedMap(
     getFailingScheduleIds = () => [] as number[],
     unmappedInstructorIds = [] as string[],
     rosterFailure = false,
+    serviceAreaRows = [] as {
+      id: string;
+      kind: string;
+      name: string;
+      coordinates: typeof ring;
+    }[],
     empty = false,
     getSearchEmpty = (() => empty) as (scheduleId: number) => boolean,
     marketSearchComplete = true,
@@ -817,22 +823,24 @@ async function mockedMap(
         json:
           table === "Instructor"
             ? roster
-            : table === "instructor_service_zones"
-              ? roster
-                  .filter(
-                    (i) =>
-                      i.name !== "Hari_Janeesh" &&
-                      !unmappedInstructorIds.includes(i.id_instructor),
-                  )
-                  .map((i, index) => ({
-                    id: `zone-${index}`,
-                    instructor_id: i.id_instructor,
-                    coordinates: ring,
-                    is_rough: roughIds.has(i.id_instructor),
-                    raw_name: i.name,
-                    Instructor: { name: i.name },
-                  }))
-              : [],
+            : table === "service_area_zones"
+              ? serviceAreaRows
+              : table === "instructor_service_zones"
+                ? roster
+                    .filter(
+                      (i) =>
+                        i.name !== "Hari_Janeesh" &&
+                        !unmappedInstructorIds.includes(i.id_instructor),
+                    )
+                    .map((i, index) => ({
+                      id: `zone-${index}`,
+                      instructor_id: i.id_instructor,
+                      coordinates: ring,
+                      is_rough: roughIds.has(i.id_instructor),
+                      raw_name: i.name,
+                      Instructor: { name: i.name },
+                    }))
+                : [],
       });
     }
     if (url.pathname.includes("feature-flags"))
@@ -905,6 +913,13 @@ async function mockedMap(
         panTo(point: { lat: number; lng: number }) {
           window.__coveragePan = point;
         }
+        get() {
+          return undefined;
+        }
+        getZoom() {
+          return 13;
+        }
+        setOptions() {}
         setZoom() {}
         fitBounds() {}
         setMapTypeId() {}
@@ -929,6 +944,25 @@ async function mockedMap(
       const googleStub = {
         maps: {
           Map: TestMap,
+          places: {
+            Autocomplete: class {
+              input: HTMLInputElement;
+              constructor(input: HTMLInputElement) {
+                this.input = input;
+                input.dataset.testPlacesAttached = "true";
+              }
+              getPlace() {
+                return {
+                  formatted_address: "Test address",
+                  geometry: { location: { lat: () => 12, lng: () => 77 } },
+                };
+              }
+              addListener(_event: string, callback: () => void) {
+                this.input.addEventListener("test-place-picked", callback);
+                return { remove() {} };
+              }
+            },
+          },
           Polygon: Overlay,
           Polyline: Overlay,
           Circle: Overlay,
@@ -5126,6 +5160,90 @@ test("all learner sections show counts from their existing filters, not class or
   expect(
     requests.some((r) => !["affected", "search"].includes(String(r.action))),
   ).toBe(false);
+});
+
+test("merged map preserves coverage and distance tools without overlapping their active panels", async ({
+  page,
+}) => {
+  const requests = await mockedMap(page);
+  await selectLearner(page);
+  await page.getByTestId("info-card-measure").click();
+  await expect(page.getByTestId("measure-card")).toBeVisible();
+  await expect(page.getByTestId("measure-from")).toContainText("Unavailable");
+  await expect(page.getByTestId("trainer-reallocation-content")).toHaveCount(0);
+  await page.getByTestId("measure-coords-input").fill("12.04, 77.03");
+  await page.getByTestId("measure-coords-set").click();
+  await expect(page.getByTestId("measure-straight")).toContainText("km");
+  await page.getByTestId("global-breached").click();
+  await expect(page.getByTestId("measure-card")).toHaveCount(0);
+  await expect(page.getByTestId("breached-sla-panel")).toBeVisible();
+  expect(
+    requests.some((r) =>
+      ["assign", "overrideAssign", "reschedule"].includes(String(r.action)),
+    ),
+  ).toBe(false);
+});
+
+test("merged map keeps the service-area editor separate and protects it from coverage navigation", async ({
+  page,
+}) => {
+  const requests = await mockedMap(page, {
+    serviceAreaRows: [
+      {
+        id: "service-test",
+        kind: "serviceable",
+        name: "Test white area",
+        coordinates: ring,
+      },
+    ],
+  });
+  await page.getByTestId("global-pending").click();
+  await page.getByTestId("service-area-edit-open").click();
+  await expect(page.getByTestId("service-area-list")).toBeVisible();
+  await expect(page.getByTestId("service-area-row-service-test")).toContainText(
+    "Test white area",
+  );
+  await expect(page.getByTestId("global-pending")).toBeDisabled();
+  await expect(page.getByTestId("global-breached")).toBeDisabled();
+  await page.getByTestId("service-area-close").click();
+  await expect(page.getByTestId("global-pending")).toBeEnabled();
+  await page.getByTestId("global-pending").click();
+  await expect(page.getByTestId("trainer-learner-row")).toHaveCount(1);
+  expect(
+    requests.every((r) => ["affected", "search"].includes(String(r.action))),
+  ).toBe(true);
+});
+
+test("merged map preserves separate Places behavior for header pin and sidebar filter", async ({
+  page,
+}) => {
+  await mockedMap(page);
+  const header = page.getByRole("textbox", {
+    name: "Search an address",
+    exact: true,
+  });
+  await expect(header).toHaveAttribute("data-test-places-attached", "true");
+  await header.dispatchEvent("test-place-picked");
+  await expect(page.getByTestId("pin-matches")).toContainText("Test address");
+  await expect(page.getByTestId("location-filter-toggle")).toHaveAttribute(
+    "aria-expanded",
+    "false",
+  );
+  await page.getByTestId("location-filter-toggle").click();
+  const filter = page.getByRole("textbox", {
+    name: "Search a location",
+    exact: true,
+  });
+  await expect(filter).toHaveAttribute("data-test-places-attached", "true");
+  await filter.dispatchEvent("test-place-picked");
+  await expect(
+    page.getByRole("button", { name: "Clear location filter" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Clear location filter" }).click();
+  await expect(page.getByTestId("location-filter-toggle")).toHaveAttribute(
+    "aria-expanded",
+    "false",
+  );
 });
 
 test("map exposes the existing coverage and escalation queues, the Breached SLA report, and never the old Reallocation action", async ({

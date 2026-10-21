@@ -5,8 +5,8 @@ import { MaskedCallButton } from "@/components/MaskedCallButton";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { usePhoneVisibility } from "@/context/phone-visibility-context";
 import { useLearner } from "@/queries/learner";
-import { maskCarNumber } from "@/utils/phoneMasking";
 import { Database } from "@/types/database.types";
+import { maskCarNumber } from "@/utils/phoneMasking";
 
 type ScheduleType = "course" | "demo" | "topup";
 

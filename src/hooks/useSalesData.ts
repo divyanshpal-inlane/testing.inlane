@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
-  buildDisplayFreeGrid,
   buildInstructorFreeGrid,
   candidateStartMinutes,
   type InstructorLike,
@@ -16,8 +15,14 @@ import {
   readBookingFlowConfig,
 } from "@/lib/sales-dashboard/config";
 import {
+  cacheRead,
+  cacheWrite,
+  withRetry,
+} from "@/lib/sales-dashboard/resilience";
+import {
   addDaysISO,
   istTodayISO,
+  loadErrorToMessage,
   timeToMinutes,
 } from "@/lib/sales-dashboard/validation";
 import { fetchCompanyInstructorIds } from "@/lib/sales-dashboard/zones-db";
@@ -33,6 +38,38 @@ const sb = supabase as any;
 
 const PAGE_SIZE = 1000;
 const IN_CHUNK = 60;
+
+// How long the realtime handler collects Schedule-change events before
+// refreshing the affected instructors once. Long enough to swallow a bulk-add
+// burst, short enough that the grid still feels live after a booking.
+const REALTIME_DEBOUNCE_MS = 1500;
+
+// A tab that was hidden at least this long may have missed realtime events
+// (browsers throttle/suspend background sockets), so it catches up once when it
+// comes back instead of refreshing continuously while nobody is looking.
+const HIDDEN_CATCHUP_MS = 60_000;
+
+// Transient-failure retries for a foreground load (a silent refresh never
+// retries: it already keeps the stale grid and the next event tries again).
+const LOAD_RETRIES = 2;
+
+// Rarely-changing reads are cached so a reload during a backend blip still
+// renders. Fresh = used without hitting the network; stale = fallback only.
+const CONFIG_CACHE_KEY = "booking_flow";
+const CONFIG_STALE_OK_MS = 7 * 24 * 60 * 60 * 1000;
+const INDEX_CACHE_KEY = "instructor_index";
+const INDEX_FRESH_MS = 10 * 60 * 1000;
+const INDEX_STALE_OK_MS = 24 * 60 * 60 * 1000;
+
+// Client-side deadline for a roster/schedule/config fetch. Supabase/PostgREST
+// requests have no timeout of their own, so a stalled connection left a row on
+// "Loading schedule…" (or the whole page on "Loading availability…") forever,
+// with `s.loading` never cleared because `doLoad` never settled. On expiry the
+// fetch is aborted, the row leaves the loading set and a retryable error is
+// shown instead of a permanent skeleton.
+const LOAD_TIMEOUT_MS = 20_000;
+const LOAD_TIMEOUT_MESSAGE =
+  "Loading timed out. Check your connection and try again.";
 
 export interface InstructorRow {
   id: string;
@@ -103,18 +140,26 @@ export interface BlockDetail {
   lessonNumber: number | null;
   startedAt: string | null;
   endedAt: string | null;
+  // Learner's phone, shown in the side panel's Instructor-Management-style
+  // card (tentative holds keep it in tentative_details.phone instead).
+  learnerPhone: string;
 }
 
 export interface SalesData {
   config: BookingFlowConfig;
+  // Main roster grid window: forward-only (starts tomorrow), unchanged.
   dates: string[];
+  // Full past+future window the expanded Schedule timetable pages over.
+  windowDates: string[];
   timeStarts: number[];
   allInstructors: LightInstructor[];
   instructors: InstructorRow[];
   loading: LightInstructor[];
+  // Display names for ids in `loading`/`errors`, cached so those rows render
+  // even before the light index (allInstructors) has loaded.
+  names: Map<string, string>;
   errors: Record<string, string>;
   freeGrid: Map<string, Map<string, number[]>>;
-  displayGrid: Map<string, Map<string, number[]>>;
   blocks: BlockDetail[];
 }
 
@@ -131,6 +176,8 @@ async function fetchScheduleWindow(
   dateFrom: string,
   dateTo: string,
   excludedStatuses: string[],
+  signal?: AbortSignal,
+  retries = 0,
 ): Promise<ScheduleRow[]> {
   const excludeFilter =
     excludedStatuses.length > 0 ? `(${excludedStatuses.join(",")})` : null;
@@ -140,18 +187,25 @@ async function fetchScheduleWindow(
     : [null];
   for (const group of groups) {
     for (let offset = 0; ; offset += PAGE_SIZE) {
-      let query = sb
-        .from("Schedule")
-        .select(
-          "id, instructor_id, date, start_time, end_time, status, learner_id, course_id, leadName, isTentative, tentative_details, pause_reason, pause_notes, started_at, ended_at, lesson:lesson_id(number)",
-        )
-        .gte("date", dateFrom)
-        .lte("date", dateTo);
-      if (excludeFilter) query = query.not("status", "in", excludeFilter);
-      if (group) query = query.in("instructor_id", group);
-      const { data, error } = await query
-        .order("id", { ascending: true })
-        .range(offset, offset + PAGE_SIZE - 1);
+      // Built inside the closure so a retry issues a brand-new request.
+      const { data, error } = await withRetry(
+        () => {
+          let query = sb
+            .from("Schedule")
+            .select(
+              "id, instructor_id, date, start_time, end_time, status, learner_id, course_id, leadName, isTentative, tentative_details, pause_reason, pause_notes, started_at, ended_at, lesson:lesson_id(number)",
+            )
+            .gte("date", dateFrom)
+            .lte("date", dateTo);
+          if (excludeFilter) query = query.not("status", "in", excludeFilter);
+          if (group) query = query.in("instructor_id", group);
+          return query
+            .order("id", { ascending: true })
+            .range(offset, offset + PAGE_SIZE - 1)
+            .abortSignal(signal);
+        },
+        { retries, signal },
+      );
       if (error) throw error;
       rows.push(...((data ?? []) as ScheduleRow[]));
       if (!data || data.length < PAGE_SIZE) break;
@@ -218,9 +272,18 @@ function toInstructorLike(i: InstructorRow): InstructorLike {
 interface Store {
   instructors: Map<string, InstructorRow>;
   grid: Map<string, Map<string, number[]>>;
-  displayGrid: Map<string, Map<string, number[]>>;
   blocks: BlockDetail[];
   loading: Set<string>;
+  // Includes silent refreshes without exposing them as foreground skeletons.
+  fetching: Set<string>;
+  // Display name per loading/errored instructor id. The roster grid renders
+  // loading/error rows from `loading`/`errors`, whose names used to be resolved
+  // through the light instructor index (allRef). On a cold load that index can
+  // still be empty while a fetch is in flight, so the row was dropped entirely
+  // -- which produced the bogus "No instructors loaded yet" empty state while
+  // the same fetch was genuinely running. Caching the name here makes the row
+  // renderable regardless of index timing.
+  names: Map<string, string>;
   errors: Record<string, string>;
 }
 
@@ -233,14 +296,20 @@ export function useSalesData() {
   const refreshRef = useRef<(ids: string[]) => void>(() => {});
   const configRef = useRef<BookingFlowConfig | null>(null);
   const datesRef = useRef<string[]>([]);
+  // The forward slice of datesRef the main roster grid uses (tomorrow onward).
+  // `datesRef` itself now carries the expanded timetable's full past+future
+  // window, but every main-grid consumer (month nav, day strip, "X free"
+  // totals) must keep seeing the original forward-only list.
+  const forwardDatesRef = useRef<string[]>([]);
   const timeStartsRef = useRef<number[]>([]);
   const allRef = useRef<LightInstructor[]>([]);
   const storeRef = useRef<Store>({
     instructors: new Map(),
     grid: new Map(),
-    displayGrid: new Map(),
     blocks: [],
     loading: new Set(),
+    fetching: new Set(),
+    names: new Map(),
     errors: {},
   });
 
@@ -252,33 +321,62 @@ export function useSalesData() {
     const byId = new Map(allRef.current.map((a) => [a.id, a]));
     setData({
       config: cfg,
-      dates: datesRef.current,
+      dates: forwardDatesRef.current,
+      windowDates: datesRef.current,
       timeStarts: timeStartsRef.current,
       allInstructors: allRef.current,
       instructors: [...s.instructors.values()],
-      loading: loadingIds
-        .map((id) => byId.get(id))
-        .filter((x): x is LightInstructor => Boolean(x)),
+      // Never drop a loading id just because the index hasn't loaded its name
+      // yet -- fall back to the cached name (possibly "") so the grid, the
+      // empty-state gate and the error gate all agree that a fetch is running.
+      loading: loadingIds.map(
+        (id): LightInstructor =>
+          byId.get(id) ?? {
+            id,
+            name: s.names.get(id) ?? "",
+            status: null,
+            enabled: null,
+          },
+      ),
+      names: s.names,
       errors: { ...s.errors },
       freeGrid: s.grid,
-      displayGrid: s.displayGrid,
       blocks: s.blocks,
     });
   }, []);
 
   const doLoad = useCallback(
-    async (ids: string[]) => {
+    // `silent` re-fetches instructors that are ALREADY on the grid without
+    // blanking them to the "Loading schedule…" skeleton first (used by the
+    // realtime refresh and post-booking refresh). `force` is what lets a silent
+    // refresh target an instructor that is still present -- otherwise the
+    // `!s.instructors.has(id)` filter would skip every one of them.
+    async (ids: string[], opts: { silent?: boolean; force?: boolean } = {}) => {
       if (ids.length === 0) return;
+      const { silent = false, force = false } = opts;
       const s = storeRef.current;
       const wanted = [...new Set(ids)].filter(
-        (id) => !s.instructors.has(id) && !s.loading.has(id),
+        (id) => !s.fetching.has(id) && (force || !s.instructors.has(id)),
       );
       if (wanted.length === 0) return;
-      for (const id of wanted) s.loading.add(id);
-      commit();
+      const nameById = new Map(allRef.current.map((a) => [a.id, a.name]));
+      for (const id of wanted) {
+        s.fetching.add(id);
+        // A retry must clear the previous error or the row would show both the
+        // error and the skeleton at once.
+        delete s.errors[id];
+        if (!silent) {
+          s.loading.add(id);
+          if (!s.names.has(id)) s.names.set(id, nameById.get(id) ?? "");
+        }
+      }
+      if (!silent) commit();
       const cfg = configRef.current;
       if (!cfg) {
-        for (const id of wanted) s.loading.delete(id);
+        for (const id of wanted) {
+          s.loading.delete(id);
+          s.fetching.delete(id);
+        }
         commit();
         return;
       }
@@ -291,6 +389,12 @@ export function useSalesData() {
         ]),
       ];
 
+      // Aborts the in-flight queries when the deadline below fires. Without
+      // this the request (and the resulting stuck skeleton) could outlive the
+      // race and mutate the store after we've already shown a timeout error.
+      const controller = new AbortController();
+      let timeoutId: ReturnType<typeof setTimeout> | null = null;
+      const retries = silent ? 0 : LOAD_RETRIES;
       try {
         // Instructor detail rows and the Schedule window are independent
         // queries (Schedule doesn't need the Instructor rows at all) — fetch
@@ -306,35 +410,61 @@ export function useSalesData() {
         // parseInstructors() inside it would close over `companyIds`, the very
         // variable this destructuring declares, and TypeScript rejects that as
         // a self-referential initializer. Parsing happens just below instead.
-        const [rawChunks, scheduleRows, companyIds] = await Promise.all([
+        const fetchAll = Promise.all([
           Promise.all(
             chunk(wanted, IN_CHUNK).map(async (part) => {
-              const { data: rows, error } = await sb
-                .from("Instructor")
-                .select(
-                  // No "gender" column here — the female-instructor-preference
-                  // matching in the ported availability engine expects
-                  // Instructor.gender, but this table doesn't have it. Selecting
-                  // it makes PostgREST reject the whole query (400), which was
-                  // silently breaking every instructor add. This dashboard never
-                  // exposes a female-preference control, so parseInstructors()
-                  // just falls back to gender: null (isFemale() -> false), which
-                  // matches this dashboard's actual behavior either way.
-                  //
-                  // "is_company_instructor" is likewise NOT selected here, for
-                  // the same reason: migration 20260929_100000 is manual-apply
-                  // only, so the column may not exist yet and adding it here
-                  // would 400 every instructor load. It arrives instead via
-                  // fetchCompanyInstructorIds(), which degrades to an empty set.
-                  "id_instructor, name, areas, unavailability, status, enabled",
-                )
-                .in("id_instructor", part);
+              const { data: rows, error } = await withRetry(
+                () =>
+                  sb
+                    .from("Instructor")
+                    .select(
+                      // No "gender" column here — the female-instructor-preference
+                      // matching in the ported availability engine expects
+                      // Instructor.gender, but this table doesn't have it. Selecting
+                      // it makes PostgREST reject the whole query (400), which was
+                      // silently breaking every instructor add. This dashboard never
+                      // exposes a female-preference control, so parseInstructors()
+                      // just falls back to gender: null (isFemale() -> false), which
+                      // matches this dashboard's actual behavior either way.
+                      //
+                      // "is_company_instructor" is likewise NOT selected here, for
+                      // the same reason: migration 20260929_100000 is manual-apply
+                      // only, so the column may not exist yet and adding it here
+                      // would 400 every instructor load. It arrives instead via
+                      // fetchCompanyInstructorIds(), which degrades to an empty set.
+                      "id_instructor, name, areas, unavailability, status, enabled",
+                    )
+                    .in("id_instructor", part)
+                    .abortSignal(controller.signal),
+                { retries, signal: controller.signal },
+              );
               if (error) throw error;
               return (rows ?? []) as Record<string, unknown>[];
             }),
           ),
-          fetchScheduleWindow(wanted, from, to, excluded),
+          fetchScheduleWindow(
+            wanted,
+            from,
+            to,
+            excluded,
+            controller.signal,
+            retries,
+          ),
           fetchCompanyInstructorIds(),
+        ]);
+        // If the deadline wins the race below, `fetchAll` rejects later when
+        // the abort lands; without this handler that becomes an unhandled
+        // promise rejection even though we already surfaced the timeout.
+        fetchAll.catch(() => {});
+        const timeout = new Promise<never>((_, reject) => {
+          timeoutId = setTimeout(() => {
+            controller.abort();
+            reject(new Error(LOAD_TIMEOUT_MESSAGE));
+          }, LOAD_TIMEOUT_MS);
+        });
+        const [rawChunks, scheduleRows, companyIds] = await Promise.race([
+          fetchAll,
+          timeout,
         ]);
 
         const infos = new Map<string, InstructorRow>();
@@ -362,20 +492,30 @@ export function useSalesData() {
         const [learnerChunks, courseChunks] = await Promise.all([
           Promise.all(
             chunk(learnerIds, IN_CHUNK).map(async (part) => {
-              const { data: learners, error: learnerErr } = await sb
-                .from("Learner")
-                .select("id, name, area")
-                .in("id", part);
+              const { data: learners, error: learnerErr } = await withRetry(
+                () =>
+                  sb
+                    .from("Learner")
+                    .select("id, name, area, phone, pick_up_location")
+                    .in("id", part)
+                    .abortSignal(controller.signal),
+                { retries, signal: controller.signal },
+              );
               if (learnerErr) throw learnerErr;
               return (learners ?? []) as Record<string, unknown>[];
             }),
           ),
           Promise.all(
             chunk(courseIds, IN_CHUNK).map(async (part) => {
-              const { data: courses, error: courseErr } = await sb
-                .from("Courses")
-                .select("id, name")
-                .in("id", part);
+              const { data: courses, error: courseErr } = await withRetry(
+                () =>
+                  sb
+                    .from("Courses")
+                    .select("id, name")
+                    .in("id", part)
+                    .abortSignal(controller.signal),
+                { retries, signal: controller.signal },
+              );
               if (courseErr) throw courseErr;
               return (courses ?? []) as Record<string, unknown>[];
             }),
@@ -384,15 +524,27 @@ export function useSalesData() {
 
         const learnerNames = new Map<string, string>();
         const learnerAreas = new Map<string, string>();
+        const learnerPhones = new Map<string, string>();
         for (const part of learnerChunks) {
           for (const l of part) {
             learnerNames.set(
               String(l.id),
               l.name == null ? "" : String(l.name),
             );
+            // Prefer the full pick-up address over the short `area` — that is
+            // the field Instructor Management's timetable card shows.
             learnerAreas.set(
               String(l.id),
-              l.area == null ? "" : String(l.area),
+              l.pick_up_location == null ||
+                String(l.pick_up_location).trim() === ""
+                ? l.area == null
+                  ? ""
+                  : String(l.area)
+                : String(l.pick_up_location),
+            );
+            learnerPhones.set(
+              String(l.id),
+              l.phone == null ? "" : String(l.phone),
             );
           }
         }
@@ -474,6 +626,9 @@ export function useSalesData() {
                 : null,
             startedAt: r.started_at,
             endedAt: r.ended_at,
+            learnerPhone:
+              str(td.phone) ||
+              (r.learner_id ? (learnerPhones.get(r.learner_id) ?? "") : ""),
           };
         });
 
@@ -515,17 +670,11 @@ export function useSalesData() {
             ? buildInstructorFreeGrid(baseInput, engineInstructors)
             : new Map<string, Map<string, number[]>>();
 
-        const displayGrid =
-          engineInstructors.length > 0 && datesRef.current.length > 0
-            ? buildDisplayFreeGrid(baseInput, engineInstructors)
-            : new Map<string, Map<string, number[]>>();
-
         // Replace this instructor's live window, never append old occupancy.
         // A reassigned class belongs only to its current Schedule instructor.
         if (storeRef.current !== s) return;
         for (const info of infos.values()) s.instructors.set(info.id, info);
         for (const [id, perDate] of grid) s.grid.set(id, perDate);
-        for (const [id, perDate] of displayGrid) s.displayGrid.set(id, perDate);
         const refreshed = new Set(wanted);
         s.blocks = s.blocks
           .filter((block) => !refreshed.has(block.instructorId))
@@ -543,14 +692,25 @@ export function useSalesData() {
         });
         for (const id of wanted) {
           s.loading.delete(id);
+          s.names.delete(id);
           delete s.errors[id];
         }
       } catch (err) {
+        if (storeRef.current !== s) return;
+        const message = loadErrorToMessage(err);
         for (const id of wanted) {
           s.loading.delete(id);
-          s.errors[id] = err instanceof Error ? err.message : String(err);
+          // A silent refresh keeps the already-rendered grid on screen rather
+          // than replacing it with an error banner: the data shown is merely
+          // stale, not gone, and the realtime stream will retry on the next
+          // change. Only a foreground load reports the failure.
+          if (!silent) s.errors[id] = message;
         }
+      } finally {
+        if (timeoutId !== null) clearTimeout(timeoutId);
+        for (const id of wanted) s.fetching.delete(id);
       }
+      if (storeRef.current !== s) return;
       commit();
       // A change arriving during a fetch must be checked after that fetch,
       // rather than dropped because the instructor is temporarily loading.
@@ -574,9 +734,9 @@ export function useSalesData() {
       const s = storeRef.current;
       s.instructors.delete(id);
       s.grid.delete(id);
-      s.displayGrid.delete(id);
       s.blocks = s.blocks.filter((block) => block.instructorId !== id);
       s.loading.delete(id);
+      s.names.delete(id);
       delete s.errors[id];
       commit();
     },
@@ -585,12 +745,37 @@ export function useSalesData() {
 
   const loadInstructorIndex = useCallback(
     async (force = false) => {
-      // Lazy-load initially; status changes/focus must not reuse a stale index.
+      // Lazy-load instructor index only when needed (for search suggestions)
       if (allRef.current.length > 0 && !force) return;
-      const { data: listRes, error: listErr } = await sb
-        .from("Instructor")
-        .select("id_instructor, name, status, enabled");
-      if (listErr) throw listErr;
+      // Cache-first: the light index (names/status for search suggestions)
+      // changes rarely, so a fresh copy skips the request entirely. On a failed
+      // fetch an older copy still beats an empty search box.
+      // Status-change/focus refreshes must bypass both fresh and stale caches.
+      let listRes = force
+        ? null
+        : cacheRead<Record<string, unknown>[]>(INDEX_CACHE_KEY, INDEX_FRESH_MS);
+      if (!listRes) {
+        try {
+          const { data, error: listErr } = await withRetry(
+            () =>
+              sb
+                .from("Instructor")
+                .select("id_instructor, name, status, enabled")
+                .abortSignal(AbortSignal.timeout(LOAD_TIMEOUT_MS)),
+            { retries: LOAD_RETRIES },
+          );
+          if (listErr) throw listErr;
+          listRes = (data ?? []) as Record<string, unknown>[];
+          cacheWrite(INDEX_CACHE_KEY, listRes);
+        } catch (err) {
+          if (force) throw err;
+          listRes = cacheRead<Record<string, unknown>[]>(
+            INDEX_CACHE_KEY,
+            INDEX_STALE_OK_MS,
+          );
+          if (!listRes) throw err;
+        }
+      }
       allRef.current = parseLight((listRes ?? []) as Record<string, unknown>[]);
       // This runs in parallel with loadSession() on mount (Promise.all in
       // SalesDashboard). Without this commit, the index only reaches the UI if
@@ -606,13 +791,40 @@ export function useSalesData() {
 
   const loadSession = useCallback(async () => {
     // Fast startup: only load config, not all instructors
-    const { data: settingRow, error: cfgErr } = await sb
-      .from("app_settings")
-      .select("value")
-      .eq("key", "booking_flow")
-      .maybeSingle();
-    if (cfgErr) throw cfgErr;
-    const config = readBookingFlowConfig(settingRow?.value);
+    // The booking config is the one request the whole page depends on, so a
+    // single transient failure used to blank every dashboard ("Couldn't load
+    // availability"). Retry it, and if the backend is still unreachable fall
+    // back to the last good copy -- the config changes rarely, and bookings are
+    // still validated by the database, so a cached copy is safe to render with.
+    let configValue: unknown;
+    // With a cached copy to fall back on there is little point waiting through
+    // a long retry ladder: one quick retry, then render from the cache.
+    const haveCachedConfig =
+      cacheRead<unknown>(CONFIG_CACHE_KEY, CONFIG_STALE_OK_MS) != null;
+    try {
+      const { data: settingRow, error: cfgErr } = await withRetry(
+        () =>
+          sb
+            .from("app_settings")
+            .select("value")
+            .eq("key", "booking_flow")
+            .maybeSingle()
+            .abortSignal(AbortSignal.timeout(LOAD_TIMEOUT_MS)),
+        { retries: haveCachedConfig ? 1 : LOAD_RETRIES },
+      );
+      if (cfgErr) throw cfgErr;
+      configValue = settingRow?.value;
+      if (configValue != null) cacheWrite(CONFIG_CACHE_KEY, configValue);
+    } catch (err) {
+      const cached = cacheRead<unknown>(CONFIG_CACHE_KEY, CONFIG_STALE_OK_MS);
+      if (cached == null) throw err;
+      console.warn(
+        "[sales-dashboard] booking config unreachable; using cached copy",
+        err,
+      );
+      configValue = cached;
+    }
+    const config = readBookingFlowConfig(configValue);
     if (!config.enabled) {
       throw new Error(
         "booking_flow configuration is missing or incomplete in app_settings (enabled:false).",
@@ -620,11 +832,22 @@ export function useSalesData() {
     }
     configRef.current = config;
 
-    const from = addDaysISO(istTodayISO(), 1);
+    const today = istTodayISO();
     const viewDays = config.view_days_ahead ?? DEFAULT_VIEW_DAYS_AHEAD;
+    const from = addDaysISO(today, 1);
     const to = addDaysISO(from, viewDays - 1);
+    // The expanded Schedule timetable (a rolling 7-day window like Instructor
+    // Management's "View Schedule") can page backwards through the current
+    // month, so the schedule window starts at the 1st of the current month
+    // rather than tomorrow. `forwardDatesRef` keeps the main roster grid on
+    // its original forward-only window (tomorrow onward); `datesRef` is the
+    // full past+future window the expanded panel reads and the engine builds
+    // free grids over.
     datesRef.current = [];
-    for (let d = from; d <= to; d = addDaysISO(d, 1)) datesRef.current.push(d);
+    const windowFrom = `${today.slice(0, 7)}-01`;
+    for (let d = windowFrom; d <= to; d = addDaysISO(d, 1))
+      datesRef.current.push(d);
+    forwardDatesRef.current = datesRef.current.filter((d) => d >= from);
     // The grid's visible time columns are bounded by the shared
     // booking_flow config's slotStart/slotEnd/slotDurationMinutes -- the
     // same window a new tentative booking can actually be created in, so
@@ -646,9 +869,10 @@ export function useSalesData() {
     storeRef.current = {
       instructors: new Map(),
       grid: new Map(),
-      displayGrid: new Map(),
       blocks: [],
       loading: new Set(),
+      fetching: new Set(),
+      names: new Map(),
       errors: {},
     };
     setPhase("loading");
@@ -661,7 +885,7 @@ export function useSalesData() {
         commit();
         if (kept.length > 0) await doLoad(kept);
       } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : String(err));
+        setErrorMsg(loadErrorToMessage(err));
         setPhase("error");
       }
     })();
@@ -677,7 +901,7 @@ export function useSalesData() {
         commit();
       } catch (err) {
         if (!active) return;
-        setErrorMsg(err instanceof Error ? err.message : String(err));
+        setErrorMsg(loadErrorToMessage(err));
         setPhase("error");
       }
     })();
@@ -686,34 +910,34 @@ export function useSalesData() {
     };
   }, [loadSession, commit]);
 
-  // Silently re-fetch specific instructors' Schedule/Instructor data without
-  // touching `phase` -- unlike reload(), this doesn't reset the whole store,
-  // re-fetch app_settings, or re-fetch every OTHER already-loaded
-  // instructor, so it never triggers the full-page loading screen. Used
-  // after a booking/override completes (only the affected instructor(s)
-  // changed) and by the realtime subscription below (only the instructor
-  // named in the changed row needs refreshing). Silently ignores any id not
+  // Re-fetch specific instructors' Schedule/Instructor data without touching
+  // `phase` -- unlike reload(), this doesn't reset the whole store, re-fetch
+  // app_settings, or re-fetch every OTHER already-loaded instructor, so it
+  // never triggers the full-page loading screen. Used after a booking/override
+  // completes and by the realtime subscription below.
+  //
+  // SILENT by design: the old implementation deleted the instructor from the
+  // store first, which blanked the row to the "Loading schedule…" skeleton and
+  // redrew it on every realtime event -- across a company with many sales
+  // dashboards open, a Schedule write anywhere made every grid flicker. Now the
+  // instructor stays rendered with its current (stale) schedule while the fetch
+  // runs, and only swaps in place once fresh data arrives. `force` lets doLoad
+  // re-fetch an instructor that is still present. Silently ignores any id not
   // currently in the roster -- nothing to refresh for those.
   const refreshInstructors = useCallback(
     (ids: string[]) => {
       const s = storeRef.current;
       const unique = [...new Set(ids)];
       for (const id of unique) {
-        if (s.loading.has(id)) pendingRefreshRef.current.add(id);
+        if (s.fetching.has(id)) pendingRefreshRef.current.add(id);
       }
       const present = unique.filter(
-        (id) => s.instructors.has(id) && !s.loading.has(id),
+        (id) => s.instructors.has(id) && !s.fetching.has(id),
       );
       if (present.length === 0) return;
-      // Deleting first makes doLoad treat these as "not yet loaded" so it
-      // re-fetches fresh data instead of skipping them as already-present.
-      // This briefly shows the same per-row "Loading schedule..." skeleton
-      // used when an instructor is first added.
-      for (const id of present) s.instructors.delete(id);
-      commit();
-      void doLoad(present);
+      void doLoad(present, { silent: true, force: true });
     },
-    [commit, doLoad],
+    [doLoad],
   );
 
   refreshRef.current = refreshInstructors;
@@ -741,35 +965,106 @@ export function useSalesData() {
   // or `alter publication supabase_realtime add table "Schedule";` in the
   // SQL editor) -- without it this subscription connects but never receives
   // events.
+  //
+  // Coalesced: a bulk-add can fire dozens of Schedule events in one second,
+  // and with many dashboards open each one would otherwise re-fetch the full
+  // 400-day window per event. Events are collected for REALTIME_DEBOUNCE_MS
+  // and each touched instructor is refreshed exactly once per burst. Direct
+  // calls to refreshInstructors() (after a booking/override) stay immediate —
+  // this only gates the realtime stream.
+  const realtimePendingRef = useRef<Set<string>>(new Set());
+  const realtimeTimerRef = useRef<number | null>(null);
+
+  const flushRealtimeRefresh = useCallback(() => {
+    if (realtimeTimerRef.current !== null) {
+      window.clearTimeout(realtimeTimerRef.current);
+      realtimeTimerRef.current = null;
+    }
+    // Nobody is looking at a hidden tab, so don't spend backend requests on it.
+    // The ids stay queued and are flushed (once, coalesced) when it is shown.
+    if (document.visibilityState === "hidden") return;
+    const ids = [...realtimePendingRef.current];
+    realtimePendingRef.current.clear();
+    if (ids.length > 0) refreshInstructors(ids);
+  }, [refreshInstructors]);
+
+  const queueRealtimeRefresh = useCallback(
+    (instrIds: string[]) => {
+      for (const id of instrIds) realtimePendingRef.current.add(id);
+      if (realtimeTimerRef.current === null) {
+        realtimeTimerRef.current = window.setTimeout(
+          flushRealtimeRefresh,
+          REALTIME_DEBOUNCE_MS,
+        );
+      }
+    },
+    [flushRealtimeRefresh],
+  );
+
+  // Decides which loaded instructor (if any) a Schedule change affects,
+  // WITHOUT a network call, so an irrelevant event costs nothing:
+  //  - a row this dashboard is already showing (matched by id in the loaded
+  //    blocks) -> refresh just its instructor. This also covers DELETE, whose
+  //    payload carries only the primary key (REPLICA IDENTITY DEFAULT) -- we no
+  //    longer refresh the WHOLE roster for it;
+  //  - a new / moved-in row inside the loaded date window -> its instructor;
+  //  - anything else (another instructor's row we never loaded, a change dated
+  //    outside the window, a delete of a row we don't show) -> ignore.
+  const instructorsAffectedBy = useCallback(
+    (payload: {
+      new?: { id?: number; instructor_id?: string; date?: string } | null;
+      old?: { id?: number; instructor_id?: string } | null;
+    }): string[] => {
+      const s = storeRef.current;
+      const affected = new Set<string>();
+      const rowId = payload.old?.id ?? payload.new?.id;
+      const shown =
+        rowId == null
+          ? undefined
+          : s.blocks.find((block) => block.id === Number(rowId));
+      if (shown) affected.add(shown.instructorId);
+      const oldOwner = payload.old?.instructor_id;
+      if (
+        oldOwner &&
+        (s.instructors.has(oldOwner) || s.fetching.has(oldOwner))
+      ) {
+        affected.add(oldOwner);
+      }
+      const instr = payload.new?.instructor_id;
+      const date = payload.new?.date;
+      const from = datesRef.current[0];
+      const to = datesRef.current[datesRef.current.length - 1];
+      if (
+        instr &&
+        (s.instructors.has(instr) || s.fetching.has(instr)) &&
+        !(date && from && to && (date < from || date > to))
+      )
+        affected.add(instr);
+      // PK-only old payloads can race the initial read, before its block has
+      // reached the store. Recheck those in-flight reads, not the whole roster.
+      if (payload.old?.id != null && !shown && !oldOwner) {
+        for (const id of s.fetching) affected.add(id);
+      }
+      return [...affected];
+    },
+    [],
+  );
+
   useEffect(() => {
+    // The Set is created once and never reassigned, so it is safe to hold it
+    // for the cleanup below.
+    const pendingIds = realtimePendingRef.current;
     const channel = sb
       .channel("sales-dashboard-schedule-sync")
       .on(
         "postgres_changes",
         { event: "*", schema: "public", table: "Schedule" },
         (payload: {
-          new?: { id?: number; instructor_id?: string } | null;
+          new?: { id?: number; instructor_id?: string; date?: string } | null;
           old?: { id?: number; instructor_id?: string } | null;
         }) => {
-          const store = storeRef.current;
-          const scheduleId = payload.new?.id ?? payload.old?.id;
-          const cached = store.blocks.find(
-            (block) => block.id === Number(scheduleId),
-          );
-          const ids = [
-            payload.new?.instructor_id,
-            payload.old?.instructor_id,
-            cached?.instructorId,
-          ].filter((id): id is string => !!id);
-          // UPDATE/DELETE old rows often contain only the PK. The cached live
-          // block identifies the outgoing owner; if unknown, re-read the small
-          // loaded roster rather than leaving a ghost block on that owner.
-          if (
-            !ids.length ||
-            (payload.old?.id && !payload.old.instructor_id && !cached)
-          )
-            ids.push(...store.instructors.keys(), ...store.loading);
-          refreshInstructors(ids);
+          const ids = instructorsAffectedBy(payload);
+          if (ids.length > 0) queueRealtimeRefresh(ids);
         },
       )
       .on(
@@ -787,10 +1082,40 @@ export function useSalesData() {
         },
       )
       .subscribe();
+
+    let hiddenAt: number | null = null;
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        hiddenAt = Date.now();
+        return;
+      }
+      const wasHiddenFor = hiddenAt === null ? 0 : Date.now() - hiddenAt;
+      hiddenAt = null;
+      // Events may have been missed while the socket was throttled: catch up
+      // once. Otherwise just flush whatever was queued while hidden.
+      if (wasHiddenFor >= HIDDEN_CATCHUP_MS) {
+        queueRealtimeRefresh([...storeRef.current.instructors.keys()]);
+      } else if (pendingIds.size > 0) {
+        queueRealtimeRefresh([]);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+
     return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      if (realtimeTimerRef.current !== null) {
+        window.clearTimeout(realtimeTimerRef.current);
+        realtimeTimerRef.current = null;
+      }
+      pendingIds.clear();
       void sb.removeChannel(channel);
     };
-  }, [refreshInstructors, loadInstructorIndex]);
+  }, [
+    refreshInstructors,
+    loadInstructorIndex,
+    instructorsAffectedBy,
+    queueRealtimeRefresh,
+  ]);
 
   return {
     phase,

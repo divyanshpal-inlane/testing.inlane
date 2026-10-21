@@ -23,10 +23,9 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { ScrollArea, ScrollBar } from "@/components/ui/scroll-area";
-import { usePhoneVisibility } from "@/context/phone-visibility-context";
 import { COURSES_DATA } from "@/constants/courses";
+import { usePhoneVisibility } from "@/context/phone-visibility-context";
 import { numberToText } from "@/lib/utils";
-import { maskCarNumber } from "@/utils/phoneMasking";
 import {
   useLearner,
   useLearnerEnrollment,
@@ -34,6 +33,7 @@ import {
   useSchedule,
 } from "@/queries/learner";
 import { Database } from "@/types/database.types";
+import { maskCarNumber } from "@/utils/phoneMasking";
 
 import Signature from "./signature";
 
