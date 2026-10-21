@@ -1,0 +1,111 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import ts from "typescript";
+const source = ts.createSourceFile(
+  "preferences.ts",
+  readFileSync("src/queries/preferences.ts", "utf8"),
+  ts.ScriptTarget.Latest,
+  true,
+);
+function query(name) {
+  let expression;
+  function find(n) {
+    if (ts.isFunctionDeclaration(n) && n.name?.text === name) {
+      function inner(p) {
+        if (ts.isPropertyAssignment(p) && p.name.getText(source) === "queryFn")
+          expression = p.initializer.getText(source);
+        ts.forEachChild(p, inner);
+      }
+      inner(n);
+    }
+    ts.forEachChild(n, find);
+  }
+  find(source);
+  assert.ok(expression);
+  return ts
+    .transpileModule(`(${expression})`, {
+      compilerOptions: {
+        target: ts.ScriptTarget.ES2022,
+        module: ts.ModuleKind.None,
+      },
+    })
+    .outputText.trim()
+    .replace(/;$/, "");
+}
+const request = {
+  id: "request",
+  learner_id: "learner",
+  enrollment_id: "actual",
+  type: "new",
+  lesson_ids: ["virtual-lesson-1"],
+  created_at: "2035-06-02T00:00:00Z",
+};
+const scheduled = {
+  learner_id: "learner",
+  enrollment_id: "actual",
+  status: "completed",
+  isTentative: false,
+  created_at: "2035-06-02T01:00:00Z",
+};
+function client(req, rows) {
+  return {
+    from: (name) => {
+      let data = name === "reschedule_requests" ? [req] : rows;
+      const q = {
+        select: () => q,
+        eq: () => q,
+        order: () => q,
+        range: () => q,
+        in: (col, values) => {
+          if (col === "status")
+            data = data.filter((r) => values.includes(r.status));
+          return q;
+        },
+        or: () => {
+          data = data.filter((r) => r.isTentative !== true);
+          return q;
+        },
+        then: (resolve) => Promise.resolve(resolve({ data, error: null })),
+      };
+      return q;
+    },
+  };
+}
+for (const name of ["useSchedulingRequests", "useInfiniteSchedulingRequests"]) {
+  const factory = new Function("supabase", "console", `return ${query(name)}`);
+  async function run(req, rows) {
+    const result = await factory(client(req, rows), { error() {} })({
+      pageParam: 0,
+    });
+    return Array.isArray(result) ? result : result.data;
+  }
+  test(`${name}: another enrollment cannot hide a paid scheduling request`, async () => {
+    assert.equal(
+      (await run(request, [{ ...scheduled, enrollment_id: "other-course" }]))
+        .length,
+      1,
+    );
+  });
+  test(`${name}: missed/cancelled/tentative classes cannot fulfill the queue`, async () => {
+    for (const row of [
+      { ...scheduled, status: "missed" },
+      { ...scheduled, status: "cancelled" },
+      { ...scheduled, isTentative: true },
+    ])
+      assert.equal((await run(request, [row])).length, 1);
+  });
+  test(`${name}: ambiguous legacy association stays visible for review`, async () => {
+    assert.equal(
+      (await run({ ...request, enrollment_id: null }, [scheduled])).length,
+      1,
+    );
+  });
+  test(`${name}: legitimate fulfilled requests and explicit reschedules retain existing behavior`, async () => {
+    assert.equal((await run(request, [scheduled])).length, 0);
+    assert.equal(
+      (await run({ ...request, type: "reschedule" }, [scheduled])).length,
+      1,
+    );
+  });
+}

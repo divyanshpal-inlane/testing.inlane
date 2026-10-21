@@ -1,5 +1,3 @@
-import { describe } from "node:test";
-
 import { useQuery } from "@tanstack/react-query";
 import { ControlPosition } from "@vis.gl/react-google-maps";
 import {
@@ -28,6 +26,7 @@ import {
 } from "@/components/admin/LearnerInfoCard";
 import MapWithRoute from "@/components/mapWithRoute";
 import InstructorSelectionDialog from "@/components/scheduling/InstructorSelectionDialog";
+import { ScheduleChangeReason } from "@/components/scheduling/ScheduleChangeReason";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -47,9 +46,14 @@ import {
 } from "@/components/ui/select";
 import { useToast } from "@/components/ui/use-toast";
 import { demoLessonOffsetFor } from "@/constants/courses";
+import { NON_OCCUPYING_SCHEDULE_STATUSES } from "@/constants/scheduleStatus";
 import { fetchInstructorDynamicLocation } from "@/hooks/useInstructorLocations";
-import { useTentativeScheduleData } from "@/hooks/useScheduleData";
 import { sendMultiEventCalendarInvite } from "@/lib/calendarUtils";
+import type {
+  ChangeReason,
+  CommittedSchedule,
+  PreviousSchedule,
+} from "@/lib/scheduling/operations";
 import { supabase } from "@/lib/supabaseClient";
 import { generateRandomOTP } from "@/lib/utils";
 import { useCompletedDemoCount } from "@/queries/payment";
@@ -84,14 +88,20 @@ interface HourlySlot {
   state: TimeSlotState;
 }
 
+const nonOccupyingStatusFilter = `(${NON_OCCUPYING_SCHEDULE_STATUSES.join(",")})`;
 type DaySchedule = HourlySlot[];
+type SelectedSlot = Pick<Schedule, "date" | "hour" | "instructorId"> & {
+  minutes: number;
+  slotGroupId: string;
+};
 
 interface TimeSlotSelectionDialogProps {
   open: boolean;
   onClose: () => void;
   slot: HourlySlot | null;
   date: Date | null;
-  instructors: any[] | null;
+  instructorsWithDistance: InstructorWithDistance[];
+  otherSchedules: unknown[];
   onConfirm: (instructorId: string, duration: number) => void;
 }
 // Add interface for instructor with distance information
@@ -176,7 +186,8 @@ interface CreateScheduleProps {
   onScheduleCreate: (
     schedules: Schedule[],
     courseId: string | null,
-  ) => void | Promise<void>;
+    reason: ChangeReason,
+  ) => void | Promise<CommittedSchedule[] | undefined>;
   learnerDetails?: {
     address_lat: number;
     address_lng: number;
@@ -343,7 +354,7 @@ export default function CreateScheduleWithInstructor({
         .single();
 
       if (error) {
-        console.error("Error fetching learner details", err);
+        console.error("Error fetching learner details", error);
         throw error;
       }
       return data;
@@ -554,7 +565,8 @@ export default function CreateScheduleWithInstructor({
         .eq("instructor_id", selectedInstructorId)
         .gte("date", start)
         .lte("date", end)
-        .neq("status", "paused");
+        .neq("status", "paused")
+        .not("status", "in", nonOccupyingStatusFilter);
 
       if (error) throw error;
       return data;
@@ -1680,9 +1692,7 @@ function CreateSchedule({
 }) {
   const { data: preferences } = usePreferences(learnerId);
   const [startDate, setStartDate] = useState(currentRangeStart);
-  const [selectedSlots, setSelectedSlots] = useState<
-    Array<Omit<Schedule, "lessonId"> & { minutes: number; slotGroupId: string }>
-  >([]);
+  const [selectedSlots, setSelectedSlots] = useState<SelectedSlot[]>([]);
   // Track duration (1 or 2 hours) per slotGroupId
   const [slotDurations, setSlotDurations] = useState<Map<string, number>>(
     new Map(),
@@ -1691,6 +1701,18 @@ function CreateSchedule({
     TimeSlotState["existingSchedule"] | null
   >(null);
   const [isSendingInvites, setIsSendingInvites] = useState(false);
+  const [changeReason, setChangeReason] = useState<ChangeReason>({
+    reasonCode: request.type === "new" ? "ops_reschedule" : "",
+    responsibleParty: "unknown",
+  });
+  useEffect(
+    () =>
+      setChangeReason({
+        reasonCode: request.type === "new" ? "ops_reschedule" : "",
+        responsibleParty: "unknown",
+      }),
+    [request.id, request.type],
+  );
   // console.log("The default instr and their schedule", defaultInstructorId, defaultInstructorSchedule)
   // Dialog state for instructor selection
   const [selectionDialogOpen, setSelectionDialogOpen] = useState(false);
@@ -1720,20 +1742,6 @@ function CreateSchedule({
   useEffect(() => {
     setStartDate(currentRangeStart);
   }, [currentRangeStart]);
-
-  // check selectedInstrScheduleAndUnavailibi
-  const checkInstrctrScheduleAndUnavailability = () => {
-    // const variable used, but not passed as arguments - defaultInstructorUnavailability
-    // required selected instrutor id and distancedata - both are available
-    return unavailabilityDataChecker(
-      defaultInstructorId,
-      instructorsWithDistance,
-      day,
-      hour,
-      minute,
-    );
-    return true;
-  };
 
   // Ensure the selected instructor is updated when defaultInstructorId changes
   useEffect(() => {
@@ -1772,7 +1780,8 @@ function CreateSchedule({
         .lte("date", format(prevWindowEnd, "yyyy-MM-dd"))
         .order("date", { ascending: false })
         .order("end_time", { ascending: false })
-        .neq("status", "paused");
+        .neq("status", "paused")
+        .not("status", "in", nonOccupyingStatusFilter);
 
       if (error) throw error;
       // console.log("Fetched instructor schedules in time range:", prevWindowStart, prevWindowEnd, data);
@@ -1840,31 +1849,46 @@ function CreateSchedule({
     request.lesson_ids.length > 0 &&
     request.lesson_ids[0]?.startsWith?.("virtual-lesson-");
 
-  // The learner's latest active enrollment. Drives both the virtual-lesson
-  // hour count below and whether demo hours are credited against this request.
-  //
-  // Only the LATEST active enrollment counts: a learner who finishes a custom
-  // course and then buys a top-up still has the (active) custom enrollment on
-  // file, and its hours must not override the top-up's own correct lesson_ids.
-  const { data: latestEnrollment } = useQuery({
-    queryKey: ["latest-active-enrollment", learnerId],
+  // Actual request enrollment, never the learner's latest other course.
+  const { data: latestEnrollment, error: enrollmentError } = useQuery({
+    queryKey: [
+      "request-enrollment",
+      request.id,
+      request.enrollment_id,
+      learnerId,
+    ],
     queryFn: async () => {
-      const { data } = await supabase
+      let query = supabase
         .from("enrollment")
-        .select("progress")
-        .eq("learner_id", learnerId)
-        .eq("status", "active")
-        .order("created_at", { ascending: false })
-        .limit(1)
-        .maybeSingle();
-
-      const progress = data?.progress as {
+        .select("id,course_id,progress,status,payment_status")
+        .eq("learner_id", learnerId);
+      if (request.enrollment_id) query = query.eq("id", request.enrollment_id);
+      else if (isVirtualLessons) query = query.is("course_id", null);
+      const { data, error } = await query;
+      if (error) throw error;
+      if (data?.length !== 1) {
+        if (isVirtualLessons)
+          throw new Error(
+            "Request enrollment is missing or ambiguous; Operations must resolve its enrollment_id.",
+          );
+        return { type: null, totalHours: 0, courseId: null };
+      }
+      const enrollment = data[0];
+      if (
+        enrollment.status !== "active" ||
+        !["full_paid", "half_paid"].includes(enrollment.payment_status ?? "")
+      )
+        throw new Error(
+          "Payment eligibility not confirmed for this request's enrollment.",
+        );
+      const progress = enrollment.progress as {
         type?: string;
         total_hours?: number;
       } | null;
       return {
         type: progress?.type ?? null,
         totalHours: Math.ceil(Number(progress?.total_hours) || 0),
+        courseId: enrollment.course_id,
       };
     },
     enabled: !!learnerId,
@@ -2017,7 +2041,8 @@ function CreateSchedule({
         )
         .gte("date", startDate.toISOString().split("T")[0])
         .lte("date", endDate.toISOString().split("T")[0])
-        .neq("status", "paused");
+        .neq("status", "paused")
+        .not("status", "in", nonOccupyingStatusFilter);
 
       if (error) throw error;
       return data;
@@ -2043,7 +2068,11 @@ function CreateSchedule({
         `,
         )
         .eq("learner_id", learnerId)
-        .not("status", "in", '("completed","paused")');
+        .not(
+          "status",
+          "in",
+          `(${["completed", "paused", ...NON_OCCUPYING_SCHEDULE_STATUSES].join(",")})`,
+        );
 
       if (error) throw error;
       console.log(data);
@@ -2982,7 +3011,7 @@ function CreateSchedule({
       // Build all half-hour slots for the selected duration
       const startMinutes = isStartSlot ? 0 : 30;
       const startTotalMinutes = hour * 60 + startMinutes;
-      const slots = [];
+      const slots: SelectedSlot[] = [];
 
       for (let i = 0; i < numHalfHourSlots; i++) {
         const totalMin = startTotalMinutes + i * 30;
@@ -3000,11 +3029,7 @@ function CreateSchedule({
   };
 
   // Helper function to count total class hours (a 2hr slot = 2 classes)
-  const countUniqueHourlySlots = (
-    slots: Array<
-      Omit<Schedule, "lessonId"> & { minutes: number; slotGroupId?: string }
-    >,
-  ) => {
+  const countUniqueHourlySlots = (slots: SelectedSlot[]) => {
     const uniqueGroups = new Set(
       slots.map((s) => s.slotGroupId).filter(Boolean),
     );
@@ -3038,9 +3063,13 @@ function CreateSchedule({
     }
 
     // For demo/custom courses with virtual lessons, pass null as courseId
+    if (enrollmentError) {
+      alert(enrollmentError.message);
+      return false;
+    }
     const courseIdToPass = isVirtualLessons
-      ? null
-      : (allLessons?.[0]?.course_id ?? "");
+      ? (latestEnrollment?.courseId ?? null)
+      : (allLessons?.[0]?.course_id ?? null);
 
     // Get all existing schedules for the course (excluding ones being rescheduled)
     const existingCourseSchedules =
@@ -3405,7 +3434,7 @@ function CreateSchedule({
     });
 
     // Get schedules that were explicitly requested to be rescheduled
-    const schedulesToCancel = schedulesToChange || [];
+    let schedulesToCancel: PreviousSchedule[] = [];
 
     // Filter out only the schedules that need to be created/updated
     // IMPORTANT: Only include schedules for lessons that are EXPLICITLY being rescheduled
@@ -3452,13 +3481,19 @@ function CreateSchedule({
           hour: schedule.hour,
           instructorId: schedule.instructorId,
           lessonId: schedule.lessonId,
+          originalScheduleId:
+            request.original_schedule_ids?.[
+              request.lesson_ids.indexOf(schedule.lessonId)
+            ],
           lessonNumber: schedule.lessonNumber,
           start_time: `${formattedHour}:${formattedMinutes}:00`,
           end_time: `${String(endHour).padStart(2, "0")}:${String(endMinutes).padStart(2, "0")}:00`,
           status: "booked",
           otp: generateRandomOTP(),
           otp_end: generateRandomOTP(),
-          calendar_uid: "", // Will be populated for schedules only
+          calendar_uid: "", // Initial classes receive a UID after commit.
+          calendar_sequence: 0,
+          database_id: undefined as number | undefined,
           duration: dur,
         };
       });
@@ -3471,7 +3506,7 @@ function CreateSchedule({
       );
     });
     console.log(
-      "These lesson IDs will be DELETED and recreated with new dates",
+      "Original class IDs and lesson links are preserved by the atomic RPC.",
     );
     console.log("================================================");
 
@@ -3485,7 +3520,24 @@ function CreateSchedule({
     // calendar-event construction.
     try {
       console.log("Creating schedules in the database first...");
-      await onScheduleCreate(finalSchedules, courseIdToPass);
+      const committed = await onScheduleCreate(
+        finalSchedules,
+        courseIdToPass,
+        changeReason,
+      );
+      if (!committed) return false;
+      schedulesToCancel = committed.flatMap((row) =>
+        row.previous_schedule ? [row.previous_schedule] : [],
+      );
+      finalSchedules.forEach((s, index) => {
+        const saved =
+          committed.find((row) => row.id === s.originalScheduleId) ??
+          committed.find((row) => row.lesson_id === s.lessonId) ??
+          committed[index];
+        s.database_id = saved?.id;
+        s.calendar_uid = saved?.calendar_uid ?? "";
+        s.calendar_sequence = saved?.calendar_sequence ?? 0;
+      });
     } catch (error) {
       console.error("Failed to save schedules:", error);
       // The mutation threw; toast was raised by the parent handler. Don't
@@ -3504,33 +3556,23 @@ function CreateSchedule({
         .eq("id", learnerId)
         .single();
 
-      if (!learnerData?.email) {
+      if (!learnerData) {
+        console.warn(
+          "Calendar learner details unavailable; the class transaction is already committed.",
+        );
+        return true;
+      }
+      if (!learnerData.email) {
         console.warn("Learner has no email — calendar invites will be skipped");
       }
 
-      // Create a map to track which lesson IDs are being rescheduled
-      const rescheduledLessonIds = new Set(request.lesson_ids);
-
-      // Map to store calendar UIDs from cancelled lessons to reuse
-      const lessonIdToCalendarUid = new Map();
-      const lessonIdToSequence = new Map();
-
-      // First, collect all the calendar UIDs from lessons being rescheduled
-      for (const scheduleToCancel of schedulesToCancel) {
-        if (scheduleToCancel.lesson_id && scheduleToCancel.calendar_uid) {
-          lessonIdToCalendarUid.set(
-            scheduleToCancel.lesson_id,
-            scheduleToCancel.calendar_uid,
-          );
-          lessonIdToSequence.set(
-            scheduleToCancel.lesson_id,
-            scheduleToCancel.calendar_sequence || 0,
-          );
-        }
-      }
-
-      // Fetch all instructor details we'll need
-      const instructorIds = new Set(finalSchedules.map((s) => s.instructorId));
+      // Cancellation recipients include old instructors, not just replacements.
+      const instructorIds = new Set([
+        ...finalSchedules.map((s) => s.instructorId),
+        ...schedulesToCancel
+          .map((s) => s.instructor_id)
+          .filter((id): id is string => typeof id === "string"),
+      ]);
       // console.log("instructor ids ", instructorIds, finalSchedules);
       const { data: instructorsData, error: instructorsError } = await supabase
         .from("Instructor")
@@ -3539,7 +3581,9 @@ function CreateSchedule({
 
       if (instructorsError) {
         console.error("Error fetching instructors:", instructorsError);
-        return;
+        // The class/request transaction already committed. Missing calendar
+        // metadata must not expose a retry of that successful operation.
+        return true;
       }
 
       // Create a map of instructor details for easy lookup
@@ -3554,7 +3598,13 @@ function CreateSchedule({
       // 1. Process explicitly requested reschedules
       for (const scheduleToCancel of schedulesToCancel) {
         // Skip if no calendar UID (can't cancel what wasn't in the calendar)
-        if (!scheduleToCancel.calendar_uid || !scheduleToCancel.lesson_id) {
+        if (
+          !scheduleToCancel.calendar_uid ||
+          !scheduleToCancel.date ||
+          !scheduleToCancel.instructor_id ||
+          !scheduleToCancel.start_time ||
+          !scheduleToCancel.end_time
+        ) {
           continue;
         }
 
@@ -3571,12 +3621,11 @@ function CreateSchedule({
           .map(Number);
         endDate.setHours(endHour, endMinute, 0);
 
-        // Get lesson details
-        const { data: lessonData } = await supabase
-          .from("Lesson")
-          .select("number, id")
-          .eq("id", scheduleToCancel.lesson_id)
-          .single();
+        // UUID and virtual classes both retain their original calendar UID.
+        const lessonNumber = finalSchedules.find(
+          (s) => s.database_id === scheduleToCancel.id,
+        )?.lessonNumber;
+        if (lessonNumber == null) continue;
 
         // Get instructor details for this cancelled lesson
         const instructorId = scheduleToCancel.instructor_id;
@@ -3594,12 +3643,12 @@ function CreateSchedule({
             : "To be confirmed");
 
         console.log(
-          `Cancelling lesson ${scheduleToCancel.lesson_id}, lesson number ${lessonData?.number || scheduleToCancel.lesson_number}`,
+          `Cancelling original class ${scheduleToCancel.id}, lesson number ${lessonNumber}`,
         );
         cancellationEvents.push({
           startTime: startDate,
           endTime: endDate,
-          lessonNumber: lessonData?.number || scheduleToCancel.lesson_number,
+          lessonNumber,
           pickupLocation: pickupLocation,
           uid: scheduleToCancel.calendar_uid,
           sequence: (scheduleToCancel.calendar_sequence || 0) + 1,
@@ -3619,13 +3668,8 @@ function CreateSchedule({
 
       // Prepare new/updated events
       const newEvents = finalSchedules.map((schedule) => {
-        // Get matching lesson being rescheduled (if any)
-        const matchingLesson = courseLessons.find(
-          (l) => l.id === schedule.lessonId,
-        );
-
-        const matchingLessonId = matchingLesson?.id;
-
+        // Calendar identity/sequence comes from the committed class, including
+        // virtual lessons. Never infer it from a course-shared Lesson row.
         // Create start and end date objects
         const startDate = new Date(schedule.date);
         const [startHour, startMinute] = schedule.start_time
@@ -3651,22 +3695,13 @@ function CreateSchedule({
             ? `${learnerData.address_lat},${learnerData.address_lng}`
             : "To be confirmed");
 
-        // Determine if this is a rescheduled event
-        // Only consider explicitly rescheduled lessons, not lessons with just number changes
-        const isRescheduled =
-          matchingLessonId && rescheduledLessonIds.has(matchingLessonId);
-
-        const sequenceNumber = isRescheduled
-          ? (lessonIdToSequence.get(matchingLessonId) || 0) + 1
-          : 0;
-
         return {
           startTime: startDate,
           endTime: endDate,
           lessonNumber: schedule.lessonNumber,
           pickupLocation: pickupLocation,
-          uid: undefined,
-          sequence: sequenceNumber,
+          uid: schedule.calendar_uid || undefined,
+          sequence: schedule.calendar_sequence,
           isCancellation: false,
           instructorId: schedule.instructorId,
           instructorName: instructorDetails.name,
@@ -3676,7 +3711,13 @@ function CreateSchedule({
       });
 
       // Combine all events (cancellations and new/updated)
-      const allEvents = [...cancellationEvents, ...newEvents];
+      // The calendar helper falls back to the primary email. Never use that
+      // fallback to send an event to a different instructor with an email.
+      const deliverableCancellations = cancellationEvents.filter(
+        (e) => e.instructorEmail,
+      );
+      const deliverableNewEvents = newEvents.filter((e) => e.instructorEmail);
+      const allEvents = [...deliverableCancellations, ...deliverableNewEvents];
 
       // STEP 2: SEND CALENDAR INVITES (only if both instructor and learner have emails)
       // Schedules were already saved above before this try block ran.
@@ -3685,9 +3726,7 @@ function CreateSchedule({
           `Sending ${allEvents.length} calendar events (${cancellationEvents.length} cancellations, ${newEvents.length} new/updated)`,
         );
         const primaryInstructorEmail =
-          instructorsData && instructorsData.length > 0
-            ? instructorsData[0].email
-            : "";
+          instructorsData?.find((i) => i.email)?.email ?? "";
         if (!primaryInstructorEmail) {
           console.warn(
             "Skipping calendar invites — instructor has no email",
@@ -3701,7 +3740,7 @@ function CreateSchedule({
 
           try {
             // SEND CANCELLATION EVENTS FIRST (if any)
-            if (cancellationEvents.length > 0) {
+            if (deliverableCancellations.length > 0) {
               console.log(
                 `Sending ${cancellationEvents.length} cancellation events`,
               );
@@ -3709,7 +3748,7 @@ function CreateSchedule({
                 await sendMultiEventCalendarInvite(
                   `${learnerData.email}`,
                   primaryInstructorEmail,
-                  cancellationEvents,
+                  deliverableCancellations,
                   instructorsData[0]?.name || "Your Instructor",
                   learnerData.name || "Student",
                   learnerData.phone,
@@ -3725,13 +3764,13 @@ function CreateSchedule({
             }
 
             // THEN SEND NEW EVENTS
-            if (newEvents.length > 0) {
+            if (deliverableNewEvents.length > 0) {
               console.log(`Sending ${newEvents.length} new events`);
               try {
                 const uidMap = await sendMultiEventCalendarInvite(
                   `${learnerData.email}`,
                   primaryInstructorEmail,
-                  newEvents,
+                  deliverableNewEvents,
                   instructorsData[0]?.name || "Your Instructor",
                   learnerData.name || "Student",
                   learnerData.phone,
@@ -3743,14 +3782,20 @@ function CreateSchedule({
                 if (uidMap) {
                   console.log("Updating schedules with calendar UIDs");
                   for (const schedule of finalSchedules) {
-                    if (uidMap[schedule.lessonNumber]) {
-                      await supabase
+                    if (
+                      !schedule.calendar_uid &&
+                      uidMap[schedule.lessonNumber] &&
+                      schedule.database_id != null
+                    ) {
+                      const { error } = await supabase
                         .from("Schedule")
                         .update({
                           calendar_uid: uidMap[schedule.lessonNumber],
-                          calendar_sequence: 0, // Reset sequence for new UIDs
+                          calendar_sequence: schedule.calendar_sequence,
                         })
-                        .eq("lesson_id", schedule.lessonId);
+                        .eq("id", schedule.database_id)
+                        .eq("learner_id", learnerId);
+                      if (error) throw error;
                     }
 
                     // if it lesson 10, set the flag has_lesson10_booked
@@ -3784,6 +3829,7 @@ function CreateSchedule({
       // Always reset loading state when done
       setIsSendingInvites(false);
     }
+    return true;
   };
 
   // Utility function to group array items by a key
@@ -4127,6 +4173,12 @@ function CreateSchedule({
           <div className="text-sm text-gray-500"></div>
         </div>
       </div>
+      {enrollmentError && (
+        <p role="alert" className="text-sm text-red-700">
+          {enrollmentError.message}
+        </p>
+      )}
+      <ScheduleChangeReason value={changeReason} onChange={setChangeReason} />
       <div className="flex items-center justify-between">
         <div className="text-md flex flex-col text-gray-500">
           <span>
@@ -4135,11 +4187,17 @@ function CreateSchedule({
         </div>
         <Button
           onClick={async () => {
-            await handleCreateSchedule();
-            window.location.reload();
+            setIsSendingInvites(true);
+            try {
+              if (await handleCreateSchedule()) window.location.reload();
+            } finally {
+              setIsSendingInvites(false);
+            }
           }}
           disabled={
-            selectedSlots.length / 2 !== requiredLessonCount || isSendingInvites
+            selectedSlots.length / 2 !== requiredLessonCount ||
+            isSendingInvites ||
+            !changeReason.reasonCode
           }
           className="whitespace-nowrap"
         >
@@ -4205,20 +4263,4 @@ function CreateSchedule({
       />
     </div>
   );
-}
-
-// Update the TimeSlotSelectionDialogProps interface
-interface TimeSlotSelectionDialogProps {
-  open: boolean;
-  onClose: () => void;
-  slot: HourlySlot | null;
-  date: Date | null;
-  instructorsWithDistance: InstructorWithDistance[];
-  otherSchedules: any[];
-  onConfirm: (instructorId: string, duration: number) => void;
-  learnerDetails: {
-    // Add proper type definition
-    address_lat: number;
-    address_lng: number;
-  };
 }

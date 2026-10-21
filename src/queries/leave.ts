@@ -4,11 +4,18 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { parseISO } from "date-fns";
 
+import { findExactSlotReplacements } from "@/lib/sales-dashboard/availability";
+import {
+  applyScheduleChanges,
+  type ChangeReason,
+  type ScheduleIdentity,
+  scheduleIdentity,
+  schedulingQueryKeys,
+} from "@/lib/scheduling/operations";
 import { supabase } from "@/lib/supabaseClient";
+import type { ReallocationContext } from "@/lib/trainer-reallocation/types";
 import type { Json } from "@/types/database.types";
-import { isTimeUnavailable } from "@/utils/time";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -42,6 +49,7 @@ export interface LeaveRequestWithInstructor extends LeaveRequest {
 
 export interface AffectedLesson {
   scheduleId: number;
+  expected: ScheduleIdentity;
   date: string;
   startTime: string | null;
   endTime: string | null;
@@ -59,41 +67,6 @@ export interface ReplacementCandidate {
   phone: string | null;
   sameArea: boolean;
 }
-
-// Schedule statuses that represent a real, active booking (so we count them as
-// blocking and as needing a replacement). Mirrors the matrix's active set.
-const ACTIVE_STATUSES = ["booked", "ongoing"];
-
-const toMin = (t: string | null | undefined): number | null => {
-  if (!t) return null;
-  const [h, m = "0"] = t.split(":");
-  return Number(h) * 60 + Number(m);
-};
-
-const overlaps = (
-  aStart: number | null,
-  aEnd: number | null,
-  bStart: number | null,
-  bEnd: number | null,
-): boolean =>
-  aStart != null && aEnd != null && bStart != null && bEnd != null
-    ? aStart < bEnd && bStart < aEnd
-    : false;
-
-// Is the instructor unavailable for ANY 30-min point across [startMin,endMin)?
-const unavailableInWindow = (
-  unavailability: unknown,
-  day: Date,
-  startMin: number,
-  endMin: number,
-): boolean => {
-  const arr = Array.isArray(unavailability) ? unavailability : null;
-  if (!arr) return false;
-  for (let m = startMin; m < endMin; m += 30) {
-    if (isTimeUnavailable(arr, day, Math.floor(m / 60), m % 60)) return true;
-  }
-  return false;
-};
 
 const first = <T>(v: T | T[] | null | undefined): T | null =>
   Array.isArray(v) ? (v[0] ?? null) : (v ?? null);
@@ -397,28 +370,20 @@ export function useLeaveAffectedLessons(request: LeaveRequest | null) {
     queryKey: ["leave_affected", request?.id],
     enabled: !!request,
     queryFn: async (): Promise<AffectedLesson[]> => {
-      const r = request!;
-      const { data, error } = await supabase
-        .from("Schedule")
-        .select(
-          "id, date, start_time, end_time, status, learner_id, Learner(name, phone, area), Lesson(number)",
-        )
-        .eq("instructor_id", r.instructor_id)
-        .gte("date", r.from_date)
-        .lte("date", r.to_date)
-        .in("status", ACTIVE_STATUSES);
+      const { data, error } = await supabase.rpc("get_leave_affected_classes", {
+        p_leave_id: request!.id,
+      });
       if (error) throw error;
-
-      let rows = data ?? [];
-      if (!r.all_day && r.start_time && r.end_time) {
-        const ls = toMin(r.start_time);
-        const le = toMin(r.end_time);
-        rows = rows.filter((s) =>
-          overlaps(toMin(s.start_time), toMin(s.end_time), ls, le),
-        );
-      }
-
-      return rows.map((s) => {
+      const rows = data as unknown as (ScheduleIdentity & {
+        learner_id: string;
+        Learner: {
+          name: string | null;
+          phone: string | null;
+          area: string | null;
+        };
+        Lesson: { number: number | null };
+      })[];
+      return (rows ?? []).map((s) => {
         const learner = first<{
           name: string | null;
           phone: string | null;
@@ -427,6 +392,7 @@ export function useLeaveAffectedLessons(request: LeaveRequest | null) {
         const lesson = first<{ number: number | null }>(s.Lesson as never);
         return {
           scheduleId: s.id,
+          expected: scheduleIdentity(s),
           date: s.date,
           startTime: s.start_time,
           endTime: s.end_time,
@@ -457,64 +423,29 @@ export function useReplacementCandidates(
     queryKey: ["replacement_candidates", lesson?.scheduleId],
     enabled: !!lesson,
     queryFn: async (): Promise<ReplacementCandidate[]> => {
-      const l = lesson!;
-      const ls = toMin(l.startTime);
-      const le = toMin(l.endTime);
-      if (ls == null || le == null) return [];
-      const day = parseISO(l.date);
-
-      const { data: instrs } = await supabase
-        .from("Instructor")
-        .select("id_instructor, name, phone, areas, unavailability, enabled");
-      const candidates = (instrs ?? []).filter(
-        (i) => i.enabled !== false && i.id_instructor !== l.onLeaveInstructorId,
+      const { data, error } = await supabase.rpc(
+        "get_ops_replacement_context",
+        { p_schedule_id: lesson!.scheduleId },
       );
-
-      const { data: scheds } = await supabase
-        .from("Schedule")
-        .select("instructor_id, start_time, end_time")
-        .eq("date", l.date)
-        .in("status", ACTIVE_STATUSES);
-      const byInstr = new Map<
-        string,
-        { start_time: string | null; end_time: string | null }[]
-      >();
-      for (const s of scheds ?? []) {
-        if (!s.instructor_id) continue;
-        if (!byInstr.has(s.instructor_id)) byInstr.set(s.instructor_id, []);
-        byInstr.get(s.instructor_id)!.push(s);
-      }
-
-      return candidates
-        .map((i) => {
-          const busy = (byInstr.get(i.id_instructor) ?? []).some((s) =>
-            overlaps(toMin(s.start_time), toMin(s.end_time), ls, le),
-          );
-          const unavail = unavailableInWindow(i.unavailability, day, ls, le);
-          const sameArea =
-            !!l.learnerArea &&
-            Array.isArray(i.areas) &&
-            (i.areas as string[]).includes(l.learnerArea);
-          return {
-            id: i.id_instructor,
-            name: i.name,
-            phone: i.phone,
-            free: !busy && !unavail,
-            sameArea,
-          };
-        })
-        .filter((c) => c.free)
-        .sort(
-          (a, b) =>
-            Number(b.sameArea) - Number(a.sameArea) ||
-            (a.name ?? "").localeCompare(b.name ?? ""),
-        )
-        .map(({ id, name, phone, sameArea }) => ({
-          id,
-          name,
-          phone,
-          sameArea,
-        }));
+      if (error) throw error;
+      const context = (data as unknown as { context: ReallocationContext })
+        .context;
+      const matches = findExactSlotReplacements(context).candidates;
+      if (!matches.length) return [];
+      const phones = await supabase
+        .from("Instructor")
+        .select("id_instructor,phone")
+        .in(
+          "id_instructor",
+          matches.map((c) => c.id),
+        );
+      if (phones.error) throw phones.error;
+      return matches.map((c) => ({
+        id: c.id,
+        name: c.name,
+        phone: phones.data.find((i) => i.id_instructor === c.id)?.phone ?? null,
+        sameArea: true,
+      }));
     },
   });
 }
@@ -525,17 +456,27 @@ export function useReassignLesson() {
     mutationFn: async (input: {
       scheduleId: number;
       newInstructorId: string;
+      expected: ScheduleIdentity;
+      reason: ChangeReason;
     }) => {
-      const { error } = await supabase
-        .from("Schedule")
-        // Schedule's generated Update type wrongly requires ended_at; cast past it.
-        .update({ instructor_id: input.newInstructorId } as never)
-        .eq("id", input.scheduleId);
-      if (error) throw error;
+      await applyScheduleChanges(
+        [
+          {
+            id: input.scheduleId,
+            instructor_id: input.newInstructorId,
+            expected: input.expected,
+          },
+        ],
+        input.reason,
+        true,
+      );
     },
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["leave_affected"] });
-      qc.invalidateQueries({ queryKey: ["replacement_candidates"] });
+    onSuccess: async () => {
+      await Promise.all(
+        schedulingQueryKeys.map((key) =>
+          qc.invalidateQueries({ queryKey: [key] }),
+        ),
+      );
     },
   });
 }

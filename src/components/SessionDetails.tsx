@@ -98,15 +98,15 @@ export function SessionDetails({
             <p className="text-sm font-light">Instructor Name</p>
             <p className="text-sm font-medium">{instructor.name}</p>
           </div>
-            <div className="flex flex-col gap-1">
-              <p className="text-sm font-light">Call Instructor</p>
-              <MaskedCallButton
-                callerPhone={data?.phone}
-                calleePhone={instructor.phone}
-                label="Call Now"
-                className="flex w-fit items-center gap-1.5 text-sm font-medium"
-              />
-            </div>
+          <div className="flex flex-col gap-1">
+            <p className="text-sm font-light">Call Instructor</p>
+            <MaskedCallButton
+              callerPhone={data?.phone}
+              calleePhone={instructor.phone}
+              label="Call Now"
+              className="flex w-fit items-center gap-1.5 text-sm font-medium"
+            />
+          </div>
           <div className="flex flex-col gap-0">
             <p className="text-sm font-light">Car Model</p>
             <p className="text-sm font-medium">{instructor.car_make}</p>

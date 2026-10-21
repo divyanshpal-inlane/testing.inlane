@@ -5,9 +5,34 @@
 // Ported from supabase/functions/_shared/availability.ts (direct-booking
 // backend) for client-side, read-only display in the sales dashboard.
 
+import { replacementReasonCode } from "../../constants/cancelReasons";
+import {
+  isInstructorUnavailableForCoverage,
+  resolveInstructorStatus,
+} from "../../constants/instructorStatus";
+import { blocksInstructorSlot } from "../../constants/scheduleStatus";
+import { isActionableCoverageClass } from "../trainer-reallocation/class-state";
+import { isStuckCase } from "../trainer-reallocation/queue";
+import { affectedPairSignal } from "../trainer-reallocation/signals";
+import type {
+  CoverageInstructor,
+  CoverageLearner,
+  CoverageLeave,
+  CoverageSchedule,
+  ReallocationContext,
+  ReplacementCandidate,
+  ReplacementResponse,
+  ReplacementSlot,
+} from "../trainer-reallocation/types";
 import { isCompanyInstructor } from "./company-instructors";
+import { readBookingFlowConfig } from "./config";
 import { type GeoPoint, pointInPolygon } from "./kml";
-import { dateToWeekdayLower, minutesToTime, timeToMinutes } from "./validation";
+import {
+  addDaysISO,
+  dateToWeekdayLower,
+  minutesToTime,
+  timeToMinutes,
+} from "./validation";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -551,7 +576,7 @@ function blockCoversCandidate(
   if (block.instructorId !== instructorId) return false;
   if (block.date !== date) return false;
   if (isExpiredHold(block, holdMinutes, now)) return false;
-  if (block.status === "cancelled" || block.status === "rejected") return false;
+  if (!blocksInstructorSlot(block.status)) return false;
   const isOwn = Boolean(
     excludeBookingId && block.ownerBookingId === excludeBookingId,
   );
@@ -637,7 +662,16 @@ export function evaluateSlot(
       ),
     );
     if (blocked) return false;
-    if (isTimeUnavailable(instr.unavailability, pointer.date, day, startMinute))
+    if (
+      unavailabilityIntervalsForDate(
+        instr.unavailability,
+        pointer.date,
+        day,
+      ).some(
+        (w) =>
+          w.start - gapMinutes < endMinute && startMinute < w.end + gapMinutes,
+      )
+    )
       return false;
     return true;
   });
@@ -1221,4 +1255,697 @@ export function validateOneHourBlock(
   if (!freeSlotsForDate) return false;
 
   return freeSlotsForDate.includes(startMinute);
+}
+
+// Canonical replacement matching for BOTH leave exact-slot replacements and
+// coverage selected-availability searches. Pure/read-only; every write is revalidated
+// by the database RPC. No proximity substitution for an unverified polygon.
+export function learnerPoint(learner: CoverageLearner): GeoPoint | null {
+  const lat = learner.address_lat,
+    lng = learner.address_lng;
+  return typeof lat === "number" &&
+    typeof lng === "number" &&
+    Number.isFinite(lat) &&
+    Number.isFinite(lng) &&
+    Math.abs(lat) <= 90 &&
+    Math.abs(lng) <= 180
+    ? { lat, lng }
+    : null;
+}
+export function instructorWindows(
+  instructor: CoverageInstructor,
+  leaves: CoverageLeave[],
+  date: string,
+) {
+  const dayStart = Date.parse(`${date}T00:00:00+05:30`);
+  return [
+    ...(instructor.imported_calendar_events ?? []).flatMap((event) => {
+      if (event.status === "cancelled") return [];
+      const start = Date.parse(
+        event.start?.dateTime ?? `${event.start?.date}T00:00:00+05:30`,
+      );
+      const end = Date.parse(
+        event.end?.dateTime ?? `${event.end?.date}T00:00:00+05:30`,
+      );
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start >= end)
+        return [{ start: 0, end: 1440 }];
+      if (start >= dayStart + 86400000 || end <= dayStart) return [];
+      return [
+        {
+          start: Math.max(0, (start - dayStart) / 60000),
+          end: Math.min(1440, (end - dayStart) / 60000),
+        },
+      ];
+    }),
+    ...unavailabilityIntervalsForDate(
+      instructor.unavailability,
+      date,
+      dateToWeekdayLower(date),
+    ),
+    ...leaves
+      .filter(
+        (l) =>
+          (l.status === undefined || l.status === "approved") &&
+          l.instructor_id === instructor.id_instructor &&
+          l.from_date <= date &&
+          l.to_date >= date,
+      )
+      .map((l) => ({
+        start: l.all_day ? 0 : timeToMinutes(l.start_time ?? "00:00"),
+        end: l.all_day ? 1440 : timeToMinutes(l.end_time ?? "23:59"),
+      })),
+  ];
+}
+export function radiusFallback(
+  candidates: ReplacementCandidate[],
+  radii: number[],
+  desiredMatches = 1,
+) {
+  const minimum = Math.max(1, Math.min(desiredMatches, candidates.length));
+  const searchedRadii: number[] = [];
+  for (const radius of radii) {
+    searchedRadii.push(radius);
+    const matches = candidates.filter(
+      (c) => c.distanceKm !== null && c.distanceKm <= radius,
+    );
+    if (matches.length >= minimum)
+      return { candidates: matches, stage: radius, searchedRadii };
+  }
+  return { candidates, stage: "service-area" as const, searchedRadii };
+}
+const coverageClock = (value: unknown) => {
+  if (
+    typeof value !== "string" ||
+    !/^\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(value)
+  )
+    return NaN;
+  const [h, m, s = 0] = value.split(":").map(Number);
+  return h < 24 && m < 60 && s < 60 ? h * 60 + m + s / 60 : NaN;
+};
+const coverageTimed = (s: CoverageSchedule) =>
+  typeof s.date === "string" &&
+  /^\d{4}-\d{2}-\d{2}$/.test(s.date) &&
+  Number.isFinite(coverageClock(s.start_time)) &&
+  Number.isFinite(coverageClock(s.end_time)) &&
+  coverageClock(s.start_time) < coverageClock(s.end_time);
+
+// schedule_preferences stores Sunday=0..Saturday=6 and hour blocks ("6-9").
+// These are positive availability windows, not merely a ranking hint. Merge only
+// overlapping/adjacent SELECTED windows so a full two-hour class can span them;
+// never bridge an unselected gap or merge returned replacement slot alternatives.
+function learnerPreferenceWindows(
+  preferences: ReallocationContext["preferences"],
+) {
+  const days = new Map<number, { start: number; end: number }[]>();
+  for (const p of Array.isArray(preferences) ? preferences : []) {
+    if (
+      !p ||
+      !Number.isInteger(p.day_of_week) ||
+      p.day_of_week < 0 ||
+      p.day_of_week > 6 ||
+      typeof p.time_slot !== "string" ||
+      !/^\d{1,2}-\d{1,2}$/.test(p.time_slot)
+    )
+      continue;
+    const [from, to] = p.time_slot.split("-").map(Number);
+    if (from < 0 || to > 24 || from >= to) continue;
+    const windows = days.get(p.day_of_week) ?? [];
+    windows.push({ start: from * 60, end: to * 60 });
+    days.set(p.day_of_week, windows);
+  }
+  for (const [day, windows] of days) {
+    const merged: typeof windows = [];
+    for (const window of windows.sort((a, b) => a.start - b.start)) {
+      const last = merged[merged.length - 1];
+      if (last && window.start <= last.end)
+        last.end = Math.max(last.end, window.end);
+      else merged.push({ ...window });
+    }
+    days.set(day, merged);
+  }
+  return days;
+}
+
+// The existing context RPC reads the trainer_coverage app setting. No runtime
+// default: missing/invalid policy is an incomplete check, not guessed timing.
+export function rescheduleWindowDays(context: ReallocationContext): number {
+  const configured =
+    context.coverage_config?.reschedule_search_window_days ??
+    context.coverage_config?.reschedule_window_days;
+  return typeof configured === "number" &&
+    Number.isInteger(configured) &&
+    configured >= 1 &&
+    configured <= 30
+    ? configured
+    : NaN;
+}
+
+export function findTrainerReplacements(
+  context: ReallocationContext,
+  now = new Date(),
+  mode:
+    | "exact"
+    | "alternatives"
+    | "coverage"
+    | "override"
+    | "reschedule" = "alternatives",
+  distanceFirst = mode === "coverage",
+): ReplacementResponse {
+  // `override`: manual fallback for an escalated class. The class keeps its exact
+  // date/time and ONLY the service-area filter is relaxed; every availability,
+  // double-booking, leave, capacity and compatibility rule still applies.
+  // `reschedule`: the learner's own selected availability gates every slot in a
+  // short window after the original date, and the time must actually change.
+  const manualOverride = mode === "override";
+  const rescheduleSearch = mode === "reschedule";
+  // Some real classes predate schedule_preferences. Their persisted appointment
+  // is a precise timing source, not permission to invent broader availability.
+  const useSavedClass =
+    mode !== "exact" &&
+    !manualOverride &&
+    !rescheduleSearch &&
+    (context.preferences == null ||
+      (Array.isArray(context.preferences) && context.preferences.length === 0));
+  const exactSlot =
+    (mode !== "alternatives" && !rescheduleSearch) || useSavedClass;
+  // The class time never changes in an override, so the learner's windows are
+  // irrelevant to it; they are mandatory for every other non-leave mode.
+  const strictPreferences = manualOverride
+    ? false
+    : mode !== "exact" || context.strict_preferences === true;
+  const selectedWindows = learnerPreferenceWindows(context.preferences);
+  const requireSelectedAvailability =
+    strictPreferences &&
+    (mode !== "exact" ||
+      (Array.isArray(context.preferences) && context.preferences.length > 0)) &&
+    !useSavedClass;
+  const reasons: Record<string, number> = {};
+  const reasonCodes: Record<string, number> = {};
+  const reject = (reason: string) => {
+    reasons[reason] = (reasons[reason] ?? 0) + 1;
+    const code = replacementReasonCode(reason);
+    reasonCodes[code] = (reasonCodes[code] ?? 0) + 1;
+  };
+  const raw = (context.config ?? {}) as Record<string, unknown>;
+  const config = readBookingFlowConfig(raw);
+  const configuredRadii =
+    context.coverage_config?.search_radii_km ??
+    raw.reallocation_search_radii_km;
+  const radii =
+    Array.isArray(configuredRadii) &&
+    configuredRadii.length === 3 &&
+    configuredRadii.every(
+      (r, n) =>
+        typeof r === "number" &&
+        r > 0 &&
+        r <= 50 &&
+        (n === 0 || r > configuredRadii[n - 1]),
+    )
+      ? (configuredRadii as number[])
+      : [3, 5, 8];
+  const base = {
+    reasons,
+    reasonCodes,
+    preferences: Array.isArray(context.preferences) ? context.preferences : [],
+    vehicleRequirement: context.enrollment?.vehicle_type ?? null,
+    strictPreferences,
+    availabilitySource:
+      mode === "exact" || manualOverride || useSavedClass
+        ? ("scheduled_class" as const)
+        : ("learner_preferences" as const),
+    requiresAcceptance: context.requires_acceptance === true,
+    ...(manualOverride ? { zoneRelaxed: true } : {}),
+  };
+  const empty = (reason: string): ReplacementResponse => {
+    reject(reason);
+    return {
+      ...base,
+      marketSearchComplete: false,
+      candidates: [],
+      searchedRadii: [],
+      stage: "service-area",
+    };
+  };
+  if (rescheduleSearch && !Number.isFinite(rescheduleWindowDays(context)))
+    return empty(
+      "Reschedule window setting missing or invalid — Operations review required",
+    );
+  const point = learnerPoint(context.learner);
+  if (!point)
+    return empty(
+      "Learner coordinates missing or invalid — escalation required",
+    );
+  if (!config.enabled)
+    return empty("Booking working-hours configuration missing or disabled");
+  const recovery = isStuckCase(context.active_case?.status);
+  if (
+    !isActionableCoverageClass(context.schedule, recovery) ||
+    context.learner.enabled === false ||
+    context.enrollment?.status !== "active"
+  )
+    return empty("Class or enrollment is no longer eligible for reallocation");
+  if (context.active_case?.status === "awaiting_acceptance")
+    return empty("Existing assignment is awaiting trainer acceptance");
+  if (
+    context.payment_locked ||
+    !["half_paid", "full_paid"].includes(
+      context.enrollment.payment_status ?? "",
+    )
+  )
+    return empty("Class is payment-locked — use the existing payment workflow");
+  if (!coverageTimed(context.schedule))
+    return empty(
+      "Invalid class duration or missing scheduled class times — escalation required",
+    );
+  const source = context.instructors.find(
+    (i) => i.id_instructor === context.schedule.instructor_id,
+  );
+  const affected =
+    source &&
+    (isInstructorUnavailableForCoverage(source) ||
+      affectedPairSignal(
+        context.detection_signals,
+        source.id_instructor,
+        context.learner.id,
+      ) ||
+      context.leaves.some(
+        (l) =>
+          (l.status === undefined || l.status === "approved") &&
+          l.instructor_id === source.id_instructor &&
+          l.from_date <= context.schedule.date &&
+          l.to_date >= context.schedule.date &&
+          (l.all_day ||
+            (coverageClock(l.start_time) <
+              coverageClock(context.schedule.end_time) &&
+              coverageClock(context.schedule.start_time) <
+                coverageClock(l.end_time))),
+      ));
+  if (
+    !affected ||
+    Date.parse(
+      `${context.schedule.date}T${context.schedule.start_time}+05:30`,
+    ) <= now.getTime()
+  )
+    return empty("Current instructor is available for this class");
+  const duration =
+    coverageClock(context.schedule.end_time) -
+    coverageClock(context.schedule.start_time);
+  if (
+    duration <= 0 ||
+    duration > 120 ||
+    duration / 60 > context.learner.remaining_classes
+  )
+    return empty(
+      "Invalid class duration or no remaining lesson hours — escalation required",
+    );
+  if (context.enrollment.vehicle_type === "two_wheeler")
+    return empty(
+      "Vehicle mismatch: instructor records only describe cars; two-wheeler eligibility cannot be verified",
+    );
+  if (
+    mode !== "exact" &&
+    !manualOverride &&
+    !useSavedClass &&
+    !selectedWindows.size
+  )
+    return empty(
+      "Learner selected availability missing or invalid — saved timing preferences required",
+    );
+  const configuredDays = context.coverage_config?.search_days;
+  const searchDays =
+    typeof configuredDays === "number" &&
+    Number.isInteger(configuredDays) &&
+    configuredDays > 0 &&
+    configuredDays <= 60
+      ? configuredDays
+      : context.strict_preferences
+        ? 14
+        : config.booking_days_ahead;
+  // The automatic coverage planner keeps its configured horizon. Direct
+  // reallocation of an already-booked appointment must check its exact saved
+  // date, not drop it because new bookings are limited to the next 14 days.
+  if (
+    mode === "coverage" &&
+    context.schedule.date >
+      addDaysISO(
+        context.today,
+        Math.min(config.booking_days_ahead, searchDays, 60),
+      )
+  )
+    return empty(
+      "Saved class is outside the available search horizon — Operations review required",
+    );
+  // Older RPCs cover only today + 60 days. The updated SAME RPC additionally
+  // supplies complete conflict/leave evidence for the saved appointment date.
+  // Never extend a search using a sparse snapshot or invent other availability.
+  const snapshotLimit = addDaysISO(context.today, 60);
+  if (
+    context.schedule.date > snapshotLimit &&
+    ((exactSlot && !context.evidence_dates?.includes(context.schedule.date)) ||
+      rescheduleSearch)
+  )
+    return empty(
+      "Saved class is outside the available search horizon — Operations review required",
+    );
+  const dates = exactSlot
+    ? [context.schedule.date]
+    : rescheduleSearch
+      ? Array.from({ length: rescheduleWindowDays(context) + 1 }, (_, n) =>
+          addDaysISO(context.schedule.date, n),
+        ).filter((date) => date >= context.today && date <= snapshotLimit)
+      : Array.from(
+          { length: Math.min(config.booking_days_ahead, searchDays) + 1 },
+          (_, n) => addDaysISO(context.today, n),
+        );
+  const requiredTransmission =
+    context.learner.coverage_preferences?.transmission || source.car_make;
+  const requiredLanguages =
+    context.learner.coverage_preferences?.languages ?? [];
+  const otherSchedules = context.schedules.filter(
+    (s) => s.id !== context.schedule.id && blocksInstructorSlot(s.status),
+  );
+  const candidates: ReplacementCandidate[] = [];
+  for (const instructor of context.instructors) {
+    if (instructor.id_instructor === context.schedule.instructor_id) continue;
+    if (
+      resolveInstructorStatus(instructor) !== "active" ||
+      instructor.enabled === false ||
+      (instructor.status != null &&
+        instructor.status.trim().toLowerCase() !== "active")
+    ) {
+      reject("Trainer unavailable");
+      continue;
+    }
+    if (
+      instructor.is_company_instructor ||
+      isCompanyInstructor(instructor.name)
+    ) {
+      reject("Company backup requires Operations assignment");
+      continue;
+    }
+    const zone = context.zones.find(
+      (z) => z.instructor_id === instructor.id_instructor,
+    );
+    const inServiceArea =
+      !!zone &&
+      !zone.is_rough &&
+      Array.isArray(zone.coordinates) &&
+      zone.coordinates.length >= 3 &&
+      zone.coordinates.every(
+        (p) =>
+          Number.isFinite(p.lat) &&
+          Number.isFinite(p.lng) &&
+          Math.abs(p.lat) <= 90 &&
+          Math.abs(p.lng) <= 180,
+      ) &&
+      pointInPolygon(point, zone.coordinates);
+    // Only the manual override relaxes the service area; it still ranks by
+    // distance, so an instructor with no coordinates sorts last, never first.
+    if (!inServiceArea && !manualOverride) {
+      reject("Outside verified service area");
+      continue;
+    }
+    if (
+      context.enrollment.vehicle_type === "four_wheeler" &&
+      (!instructor.car_make || !instructor.car_mode)
+    ) {
+      reject("Vehicle details missing");
+      continue;
+    }
+    if (
+      requiredTransmission &&
+      instructor.car_make?.trim().toLowerCase() !==
+        requiredTransmission.trim().toLowerCase()
+    ) {
+      reject("Vehicle/transmission mismatch");
+      continue;
+    }
+    if (
+      requiredLanguages.length &&
+      !requiredLanguages.some((language) =>
+        instructor.languages?.some(
+          (spoken) => spoken.toLowerCase() === language.toLowerCase(),
+        ),
+      )
+    ) {
+      reject("Language mismatch");
+      continue;
+    }
+    if (
+      context.female_preference &&
+      config.female_instructor_mode === "mandatory" &&
+      !isFemale(instructor.gender)
+    ) {
+      reject("Customer preference mismatch");
+      continue;
+    }
+    const id = instructor.id_instructor;
+    if (
+      otherSchedules.some(
+        (s) =>
+          !s.date &&
+          (s.instructor_id === id || s.learner_id === context.learner.id),
+      )
+    ) {
+      reject("Unresolved schedule date — Operations review required");
+      continue;
+    }
+    if (
+      instructor.max_daily_classes != null &&
+      dates.every(
+        (date) =>
+          otherSchedules.filter(
+            (s) => s.instructor_id === id && s.date === date,
+          ).length >= instructor.max_daily_classes!,
+      )
+    ) {
+      reject("Trainer capacity full");
+      continue;
+    }
+    const blocks = otherSchedules.map((s) => ({
+      instructorId: s.instructor_id,
+      date: s.date,
+      startMinute: coverageTimed(s) ? coverageClock(s.start_time) : 0,
+      endMinute: coverageTimed(s) ? coverageClock(s.end_time) : 1440,
+      status: s.status ?? "booked",
+      ownerBookingId:
+        s.learner_id === context.learner.id
+          ? `learner:${context.learner.id}`
+          : s.booking_id,
+    }));
+    const free = exactSlot
+      ? new Map([
+          [context.schedule.date, [coverageClock(context.schedule.start_time)]],
+        ])
+      : buildInstructorFreeGrid(
+          {
+            instructors: [],
+            learnerArea: "",
+            dates,
+            slotConfig: { ...config, slotDurationMinutes: duration },
+            gapMinutes: config.instructor_gap_minutes,
+            excludeBookingId: `learner:${context.learner.id}`,
+            blocks,
+            now,
+          },
+          [{ id, unavailability: instructor.unavailability }],
+        ).get(id)!;
+    const slots: ReplacementSlot[] = [];
+    for (const date of dates) {
+      const weekday = new Date(`${date}T00:00:00Z`).getUTCDay();
+      const selectedForDay = selectedWindows.get(weekday) ?? [];
+      if (requireSelectedAvailability && !selectedForDay.length) continue;
+      if (
+        otherSchedules.some(
+          (s) =>
+            s.date === date &&
+            (s.learner_id === context.learner.id || s.instructor_id === id) &&
+            !coverageTimed(s),
+        )
+      )
+        continue;
+      const bookedCount = otherSchedules.filter(
+        (s) => s.instructor_id === id && s.date === date,
+      ).length;
+      if (
+        instructor.max_daily_classes != null &&
+        bookedCount >= instructor.max_daily_classes
+      )
+        continue;
+      const learnerWindows = unavailabilityIntervalsForDate(
+        context.learner.unavailability,
+        date,
+        dateToWeekdayLower(date),
+      );
+      const leaveWindows = instructorWindows(instructor, context.leaves, date);
+      const learnerSchedules = otherSchedules.filter(
+        (s) => s.learner_id === context.learner.id && s.date === date,
+      );
+      for (const start of free.get(date) ?? []) {
+        if (exactSlot && start !== coverageClock(context.schedule.start_time))
+          continue;
+        const end = start + duration;
+        // A reschedule must move the class; the unchanged time is the
+        // normal-assignment (or manual override) path, not this one.
+        if (
+          rescheduleSearch &&
+          date === context.schedule.date &&
+          start === coverageClock(context.schedule.start_time)
+        )
+          continue;
+        // Learner choices are a hard first gate, never a ranking bonus.
+        // The whole existing lesson must fit a selected window before testing
+        // this interval for conflicts or considering this trainer's distance.
+        const preferred = selectedForDay.some(
+          (window) => start >= window.start && end <= window.end,
+        );
+        if (requireSelectedAvailability && !preferred) continue;
+        if (
+          start < timeToMinutes(config.slotStart) ||
+          end > timeToMinutes(config.slotEnd) ||
+          blocks.some((b) =>
+            blockCoversCandidate(
+              b,
+              id,
+              date,
+              start,
+              end,
+              undefined,
+              now,
+              config.instructor_gap_minutes,
+              `learner:${context.learner.id}`,
+            ),
+          )
+        )
+          continue;
+        if (
+          Date.parse(`${date}T${minutesToTime(start)}:00+05:30`) <=
+            now.getTime() ||
+          learnerWindows.some((w) => w.start < end && start < w.end) ||
+          leaveWindows.some(
+            (w) =>
+              w.start - config.instructor_gap_minutes < end &&
+              start < w.end + config.instructor_gap_minutes,
+          )
+        )
+          continue;
+        if (
+          validateConsecutiveRule([
+            ...learnerSchedules.map((s) => ({
+              date: s.date,
+              start: coverageClock(s.start_time),
+              end: coverageClock(s.end_time),
+            })),
+            { date, start, end },
+          ])
+        )
+          continue;
+        if (
+          duration +
+            learnerSchedules.reduce(
+              (n, s) =>
+                n + coverageClock(s.end_time) - coverageClock(s.start_time),
+              0,
+            ) >
+          120
+        )
+          continue;
+        slots.push({
+          date,
+          start_time: exactSlot
+            ? context.schedule.start_time!
+            : minutesToTime(start),
+          end_time: exactSlot ? context.schedule.end_time! : minutesToTime(end),
+          preferred,
+        });
+      }
+    }
+    if (!slots.length) {
+      reject(
+        "No available slot: selected learner timing, instructor constraints, conflicts, leave or daily capacity",
+      );
+      continue;
+    }
+    const location = learnerPoint({
+      ...context.learner,
+      address_lat: instructor.latitude,
+      address_lng: instructor.longitude,
+    });
+    candidates.push({
+      id,
+      name: instructor.name,
+      distanceKm: location
+        ? haversineKm(point.lat, point.lng, location.lat, location.lng)
+        : null,
+      slots,
+      dailyCapacity:
+        instructor.max_daily_classes == null
+          ? null
+          : Math.max(
+              0,
+              instructor.max_daily_classes -
+                otherSchedules.filter(
+                  (s) => s.instructor_id === id && s.date === slots[0].date,
+                ).length,
+            ),
+      workload: otherSchedules.filter(
+        (s) => s.instructor_id === id && s.date === slots[0].date,
+      ).length,
+      compatibility:
+        (manualOverride && !inServiceArea
+          ? "Outside normal service area (manual override)"
+          : "Verified service area") +
+        " · active · valid slots" +
+        (requiredTransmission ? ` · ${requiredTransmission}` : "") +
+        (requiredLanguages.length ? " · language matched" : ""),
+      ...(manualOverride ? { inServiceArea } : {}),
+    });
+  }
+  // Exact/override searches never widen by radius: override lists everyone who
+  // is genuinely free at the original time, nearest first.
+  const ranked =
+    mode === "exact" || manualOverride
+      ? { candidates, stage: "service-area" as const, searchedRadii: [] }
+      : radiusFallback(candidates, radii, mode === "coverage" ? 3 : 1);
+  ranked.candidates.sort(
+    (a, b) =>
+      (distanceFirst
+        ? (a.distanceKm ?? Infinity) - (b.distanceKm ?? Infinity) ||
+          (a.workload ?? 0) - (b.workload ?? 0)
+        : 0) ||
+      (context.female_preference &&
+      config.female_instructor_mode === "preference"
+        ? Number(
+            isFemale(
+              context.instructors.find((i) => i.id_instructor === b.id)?.gender,
+            ),
+          ) -
+          Number(
+            isFemale(
+              context.instructors.find((i) => i.id_instructor === a.id)?.gender,
+            ),
+          )
+        : 0) ||
+      (a.workload ?? 0) - (b.workload ?? 0) ||
+      (a.distanceKm ?? Infinity) - (b.distanceKm ?? Infinity) ||
+      a.name.localeCompare(b.name),
+  );
+  return {
+    ...base,
+    ...ranked,
+    // Every instructor was evaluated before radius ranking; early validation
+    // exits above are not evidence that the market has no eligible trainer.
+    marketSearchComplete: true,
+    ...(rescheduleSearch && dates.length
+      ? { rescheduleWindow: { from: dates[0], to: dates[dates.length - 1] } }
+      : {}),
+    candidates:
+      mode === "coverage" ? ranked.candidates.slice(0, 3) : ranked.candidates,
+  };
+}
+export function findExactSlotReplacements(
+  context: ReallocationContext,
+  now = new Date(),
+) {
+  return findTrainerReplacements(context, now, "exact");
 }

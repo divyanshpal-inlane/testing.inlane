@@ -178,7 +178,9 @@ async function fetchAssignedCount(
     .from("Schedule")
     .select("isTentative")
     .eq("instructor_id", instructorId)
-    .in("status", ["booked", "ongoing", "completed"])
+    // Missed remains assigned in performance denominators, but only completed
+    // dates (fetchCompletedDates) contribute to earnings/payout totals.
+    .in("status", ["booked", "ongoing", "completed", "missed"])
     .gte("date", start)
     .lte("date", end);
   if (error) throw error;

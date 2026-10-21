@@ -27,6 +27,8 @@ import {
 import LessonRouteMap from "@/components/admin/LessonRouteMap";
 import CreateSchedule from "@/components/lesson/CreateSchedule";
 import CreateScheduleWithInstructor from "@/components/lesson/CreateSchedule";
+import { ScheduleChangeReason } from "@/components/scheduling/ScheduleChangeReason";
+import { ScheduleOperationsHealth } from "@/components/scheduling/ScheduleOperationsHealth";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
@@ -55,15 +57,22 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useToast } from "@/components/ui/use-toast";
 import { COURSES_DATA, demoLessonOffsetFor } from "@/constants/courses";
 import { sendMultiEventCalendarInvite } from "@/lib/calendarUtils";
+import {
+  applyScheduleChanges,
+  type ChangeReason,
+  type CommittedSchedule,
+  scheduleIdentity,
+  schedulingQueryKeys,
+} from "@/lib/scheduling/operations";
 import { supabase } from "@/lib/supabaseClient";
 import { generateRandomOTP } from "@/lib/utils";
-import { useMutationCompleteRescheduleRequest } from "@/queries/learner";
 import {
   SchedulingRequests,
   useEnrollmentTypesByLearner,
   useInfiniteSchedulingRequests,
   useSchedulingRequests,
 } from "@/queries/preferences";
+import type { Json } from "@/types/database.types";
 import {
   DAYS_OF_WEEK,
   TIME_SLOT_LABELS,
@@ -80,10 +89,12 @@ export type Schedule = {
   hour: number;
   instructorId: string;
   lessonId: string;
+  originalScheduleId?: number;
   lessonNumber: number;
   start_time: string;
   end_time: string;
   otp: string;
+  otp_end?: string;
   calendar_uid?: string;
   calendar_sequence?: number;
   duration?: number; // 1 or 2 hours (defaults to 1)
@@ -246,232 +257,55 @@ export default function AdminSchedules() {
     }
   }, [isRefetching]);
 
-  const completeRescheduleRequestMutation =
-    useMutationCompleteRescheduleRequest();
-
   const createScheduleMutation = useMutation({
     mutationFn: async ({
-      learnerId,
+      requestId,
       schedules,
       courseId,
-      rescheduleLessonNumber,
+      reason,
     }: {
-      learnerId: string;
+      requestId: string;
       schedules: Schedule[];
       courseId: string | null;
-      rescheduleLessonNumber?: number;
+      reason: ChangeReason;
     }) => {
-      // Check if this is a demo/custom course (virtual lessons)
-      const isVirtualLessons =
-        schedules.length > 0 &&
-        schedules[0]?.lessonId?.startsWith?.("virtual-lesson-");
-
-      if (schedules.length === 0) {
-        console.warn("WARNING: No schedules to create/update!");
-      }
-
-      // Step 1: Delete existing schedules for these lessons.
-      // Skip for virtual lessons (demo/custom courses): the lesson_id values
-      // are synthetic strings like "virtual-lesson-XXX" which Postgres rejects
-      // against the UUID lesson_id column, and there's nothing to delete
-      // anyway because virtual lessons never persist as real Schedule rows.
-      if (!isVirtualLessons) {
-        const { error: deleteError } = await supabase
-          .from("Schedule")
-          .delete()
-          .eq("learner_id", learnerId)
-          .eq("course_id", courseId)
-          .in(
-            "lesson_id",
-            schedules.map((s) => s.lessonId),
-          );
-
-        if (deleteError) throw deleteError;
-      }
-
-      // Step 2: Conflict check — one query per unique instructor (not per schedule)
-      const instructorDates = new Map<string, Set<string>>();
-      for (const schedule of schedules) {
-        const dateStr = format(schedule.date, "yyyy-MM-dd");
-        if (!instructorDates.has(schedule.instructorId)) {
-          instructorDates.set(schedule.instructorId, new Set());
-        }
-        instructorDates.get(schedule.instructorId)!.add(dateStr);
-      }
-
-      // Fetch all instructors' schedules in parallel
-      const conflictResults = await Promise.all(
-        Array.from(instructorDates).map(([instructorId, dates]) =>
-          supabase
-            .from("Schedule")
-            .select(
-              "id, date, start_time, end_time, instructor_id, Learner(name)",
-            )
-            .eq("instructor_id", instructorId)
-            .in("date", Array.from(dates))
-            .neq("status", "paused")
-            .not("isTentative", "eq", true),
-        ),
+      if (!schedules.length) throw new Error("At least one class is required");
+      if (!reason.reasonCode) throw new Error("Select a change reason");
+      const { data, error } = await supabase.rpc(
+        "ops_fulfill_schedule_request",
+        {
+          p_request_id: requestId,
+          p_course_id: courseId,
+          p_reason_code: reason.reasonCode,
+          p_responsible_party: reason.responsibleParty,
+          p_note: reason.note,
+          p_slots: schedules.map((s) => ({
+            lesson_id: s.lessonId,
+            original_schedule_id: s.originalScheduleId ?? null,
+            instructor_id: s.instructorId,
+            date: format(s.date, "yyyy-MM-dd"),
+            start_time: s.start_time,
+            end_time: s.end_time,
+            otp: s.otp,
+            otp_end: s.otp_end,
+            calendar_uid: s.calendar_uid ?? "",
+            calendar_sequence: s.calendar_sequence ?? 0,
+          })) as Json,
+        },
       );
-
-      const allExistingSchedules: any[] = [];
-      for (const result of conflictResults) {
-        if (!result.error && result.data) {
-          allExistingSchedules.push(...result.data);
-        }
-      }
-
-      // Check conflicts in memory
-      const conflicts: string[] = [];
-      for (const schedule of schedules) {
-        const dateStr = format(schedule.date, "yyyy-MM-dd");
-        const endTime = schedule.end_time;
-
-        for (const existing of allExistingSchedules) {
-          if (
-            existing.instructor_id !== schedule.instructorId ||
-            existing.date !== dateStr
-          )
-            continue;
-
-          if (
-            (schedule.start_time >= existing.start_time &&
-              schedule.start_time < existing.end_time) ||
-            (endTime > existing.start_time && endTime <= existing.end_time) ||
-            (schedule.start_time <= existing.start_time &&
-              endTime >= existing.end_time)
-          ) {
-            const learnerName = (existing.Learner as any)?.name || "Unknown";
-            conflicts.push(
-              `Instructor already booked on ${dateStr} at ${existing.start_time} for ${learnerName}`,
-            );
-          }
-        }
-      }
-
-      if (conflicts.length > 0) {
-        throw new Error(
-          `Scheduling conflicts detected:\n${conflicts.join("\n")}`,
-        );
-      }
-
-      // Step 3: Batch insert all schedules
-      const { error } = await supabase.from("Schedule").insert(
-        schedules.map((schedule) => {
-          const lessonId = schedule.lessonId?.startsWith?.("virtual-lesson-")
-            ? null
-            : schedule.lessonId;
-
-          return {
-            learner_id: learnerId,
-            course_id: courseId,
-            lesson_id: lessonId,
-            instructor_id: schedule.instructorId,
-            date: format(schedule.date, "yyyy-MM-dd"),
-            start_time: schedule.start_time,
-            end_time: schedule.end_time,
-            enabled: true,
-            otp: schedule.otp,
-            otp_end: schedule.otp_end,
-            calendar_uid: schedule.calendar_uid || "",
-            calendar_sequence: schedule.calendar_sequence || 0,
-          };
-        }),
-      );
-
       if (error) throw error;
-
-      // Step 4: Renumber lessons (only for new schedules, not reschedules).
-      // NOTE: this block does NOT execute today — rescheduleLessonNumber is 1
-      // for "new" and >=1 for reschedule/lesson10, so `!rescheduleLessonNumber`
-      // is always false. The gate looks inverted vs. its own comment. Enabling
-      // it mutates the course-shared Lesson.number, so that's a deliberate
-      // decision, not a silent flip. The logic below is kept duration-aware and
-      // error-checked so it can't silently corrupt numbering if it is enabled.
-      if (!rescheduleLessonNumber && !isVirtualLessons && courseId) {
-        const { data: allSchedules, error: fetchError } = await supabase
-          .from("Schedule")
-          .select("id, date, start_time, end_time, Lesson!inner(id, number)")
-          .eq("learner_id", learnerId)
-          .eq("course_id", courseId)
-          .order("date", { ascending: true })
-          .order("start_time", { ascending: true });
-
-        if (!fetchError && allSchedules && allSchedules.length > 0) {
-          const sortedSchedules = [...allSchedules].sort(
-            (a, b) =>
-              new Date(`${a.date}T${a.start_time}`).getTime() -
-              new Date(`${b.date}T${b.start_time}`).getTime(),
-          );
-
-          // Duration-aware numbering: a 2-hour row covers 2 lesson numbers, so
-          // the next row must start after those (start numbers 1,3,5… for
-          // back-to-back 2hr blocks). Using the raw row index (i+1) produced a
-          // dense 1..N that collides with the unique (course_id, number)
-          // constraint against the lessons a 2hr block skipped.
-          let lessonCounter = 1;
-          const updates = sortedSchedules
-            .map((s) => {
-              const sm =
-                parseInt(s.start_time?.split(":")[0] || "0") * 60 +
-                parseInt(s.start_time?.split(":")[1] || "0");
-              const em =
-                parseInt(s.end_time?.split(":")[0] || "0") * 60 +
-                parseInt(s.end_time?.split(":")[1] || "0");
-              const durHours = Math.max(1, Math.round((em - sm) / 60));
-              const startLesson = lessonCounter;
-              lessonCounter += durHours;
-              return {
-                lessonId: s.Lesson?.id,
-                current: s.Lesson?.number,
-                next: startLesson,
-              };
-            })
-            .filter((u) => u.lessonId && u.current !== u.next);
-
-          if (updates.length > 0) {
-            // Two-pass update to avoid unique constraint (course_id, number) conflicts:
-            // Pass 1: Set all to temporary high numbers
-            const pass1 = await Promise.all(
-              updates.map((u, i) =>
-                supabase
-                  .from("Lesson")
-                  .update({ number: 1000 + i })
-                  .eq("id", u.lessonId),
-              ),
-            );
-            // Pass 2: Set to final correct numbers
-            const pass2 = await Promise.all(
-              updates.map((u) =>
-                supabase
-                  .from("Lesson")
-                  .update({ number: u.next })
-                  .eq("id", u.lessonId),
-              ),
-            );
-            // Surface failures instead of silently leaving lessons stuck at the
-            // temporary 1000+ numbers (e.g. a residual collision with a skipped
-            // lesson's retained number in a resort scenario).
-            const renumberErrors = [...pass1, ...pass2]
-              .map((r) => r.error)
-              .filter(Boolean);
-            if (renumberErrors.length > 0) {
-              console.error(
-                "Lesson renumber failed for some rows:",
-                renumberErrors,
-              );
-            }
-          }
-        }
-      }
+      return data as unknown as CommittedSchedule[];
     },
     onSuccess: () => {
       // Invalidate every place a freshly-created schedule could surface, so
       // the just-scheduled learner appears immediately in Active Learners
       // and the New Schedule list refreshes. The bare refetchActiveLearners
       // call in handleScheduleCreate is kept as a belt-and-suspenders.
-      queryClient.invalidateQueries({ queryKey: ["activeLearners"] });
-      queryClient.invalidateQueries({ queryKey: ["scheduling-requests"] });
+      void Promise.all(
+        schedulingQueryKeys.map((key) =>
+          queryClient.invalidateQueries({ queryKey: [key] }),
+        ),
+      );
     },
   });
 
@@ -538,6 +372,7 @@ export default function AdminSchedules() {
   const handleScheduleCreate = async (
     schedules: Schedule[],
     courseId: string | null,
+    reason: ChangeReason,
   ) => {
     if (!selectedRequest) return;
 
@@ -563,22 +398,16 @@ export default function AdminSchedules() {
       }
     }
 
-    const rescheduleLessonNumber =
-      (selectedRequest.type as string) === "reschedule" ||
-      (selectedRequest.type as string) === "lesson10"
-        ? Math.min(...schedules.map((s) => s.lessonNumber))
-        : 1;
-
     // Capture the request at mutation time to avoid race conditions
     // (selectedRequest can be cleared by useEffect before onSuccess runs)
     const currentRequest = selectedRequest;
 
     try {
-      await createScheduleMutation.mutateAsync({
-        learnerId: selectedRequest.learner_id,
+      const committed = await createScheduleMutation.mutateAsync({
+        requestId: selectedRequest.id,
         schedules,
         courseId,
-        rescheduleLessonNumber,
+        reason,
       });
 
       // Refetch the Active Learners list — its 30s staleTime would otherwise
@@ -616,27 +445,36 @@ export default function AdminSchedules() {
                   }
                 : null;
 
-        try {
-          await Promise.all([
-            completeRescheduleRequestMutation.mutateAsync({
-              requestId: currentRequest.id,
-            }),
-            notificationBody
-              ? supabase.functions.invoke("send-message", {
-                  body: notificationBody,
-                })
-              : Promise.resolve(),
-          ]);
-        } catch (error) {
-          console.error("Error completing reschedule request:", error);
+        // Request and class changes already committed atomically. Messaging is
+        // post-commit/best-effort and cannot convert a failed write into success.
+        if (notificationBody) {
+          try {
+            const sent = await supabase.functions.invoke("send-message", {
+              body: notificationBody,
+            });
+            if (sent.error)
+              console.error(
+                "Post-commit schedule notification failed",
+                sent.error,
+              );
+          } catch (notificationError) {
+            // The class/request transaction already succeeded. Provider failure
+            // must not suppress its calendar step or invite a duplicate retry.
+            console.error(
+              "Post-commit schedule notification failed",
+              notificationError,
+            );
+          }
         }
       }
+      return committed;
     } catch (error: any) {
       toast({
         title: "Error",
         description: error.message,
         variant: "destructive",
       });
+      throw error;
     }
   };
 
@@ -770,8 +608,12 @@ export default function AdminSchedules() {
 
       if (error) throw error;
 
-      // Handle case where data is not an array (e.g., RPC error or unexpected response)
-      const dataArray = Array.isArray(data) ? data : [];
+      if (!Array.isArray(data)) {
+        throw new Error(
+          "Schedule Management returned an invalid learner list. Please retry.",
+        );
+      }
+      const dataArray = data;
 
       // Map snake_case to camelCase for compatibility with existing UI
       const learners = dataArray.map((learner: any) => ({
@@ -788,7 +630,7 @@ export default function AdminSchedules() {
         preferred_completion_days: learner.preferred_completion_days,
         prefers_two_hour_classes: learner.prefers_two_hour_classes,
         two_hour_days: learner.two_hour_days,
-        DL_test_date: learner.DL_test_date,
+        DL_test_date: learner.DL_test_date ?? learner.dl_test_date,
 
         // Map computed fields
         isDemo: learner.is_demo,
@@ -803,7 +645,8 @@ export default function AdminSchedules() {
 
       // Get total count from first record (RPC includes this in each row)
       const totalCount =
-        dataArray.length > 0 ? dataArray[0]?.total_count || 0 : 0;
+        (dataArray[0] as { total_count?: number } | undefined)?.total_count ??
+        0;
       const hasMore =
         learners.length === PAGE_SIZE &&
         (pageParam + 1) * PAGE_SIZE < totalCount;
@@ -817,6 +660,7 @@ export default function AdminSchedules() {
     initialPageParam: 0,
     getNextPageParam: (lastPage) => lastPage.nextPage,
     staleTime: 30 * 1000, // 30 seconds - avoid unnecessary refetches
+    retry: false, // Show a genuine RPC failure immediately, not a fake empty list.
   });
 
   //useEffect(() => {
@@ -880,6 +724,7 @@ export default function AdminSchedules() {
     "ongoing",
     "completed",
     "cancelled",
+    "missed",
   ]);
 
   const toggleExportStatus = (status: string) => {
@@ -1096,6 +941,7 @@ export default function AdminSchedules() {
         backgroundSize: "cover",
       }}
     >
+      <ScheduleOperationsHealth />
       <div className="border-b bg-white px-4 py-2">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
@@ -1129,11 +975,16 @@ export default function AdminSchedules() {
               10th Lesson Requests {tenthLessonRequests?.length || 0}
             </TabsTrigger>
             <TabsTrigger value="active">
-              Active Learners {activeTab === "active" ? totalLearnersCount : ""}
+              Active Learners{" "}
+              {activeTab === "active" && !learnersError
+                ? totalLearnersCount
+                : ""}
             </TabsTrigger>
             <TabsTrigger value="completed">
               Completed Learners{" "}
-              {activeTab === "completed" ? totalLearnersCount : ""}
+              {activeTab === "completed" && !learnersError
+                ? totalLearnersCount
+                : ""}
             </TabsTrigger>
           </TabsList>
         </div>
@@ -1671,7 +1522,9 @@ export default function AdminSchedules() {
                   <div className="mt-2 text-xs text-gray-600">
                     {isLoadingActiveLearners
                       ? "Loading..."
-                      : `Showing ${allLearners.length} of ${totalLearnersCount} learners`}
+                      : learnersError
+                        ? "Unable to load learners"
+                        : `Showing ${allLearners.length} of ${totalLearnersCount} learners`}
                   </div>
                 </CardHeader>
                 <CardContent className="p-3 pt-0">
@@ -1680,6 +1533,22 @@ export default function AdminSchedules() {
                       <div className="flex items-center justify-center py-10 text-gray-500">
                         <RefreshCcw className="mr-2 h-4 w-4 animate-spin" />
                         Loading...
+                      </div>
+                    ) : learnersError ? (
+                      <div role="alert" className="space-y-2 py-4 text-sm">
+                        <p className="font-medium">
+                          Unable to load active learners.
+                        </p>
+                        <p className="break-words text-destructive">
+                          {learnersError.message}
+                        </p>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => void refetchActiveLearners()}
+                        >
+                          Retry loading learners
+                        </Button>
                       </div>
                     ) : activeOnlyLearners?.length === 0 ? (
                       <div className="flex items-center justify-center py-10 text-sm text-gray-500">
@@ -1793,7 +1662,9 @@ export default function AdminSchedules() {
                   <div className="mt-2 text-xs text-gray-600">
                     {isLoadingActiveLearners
                       ? "Loading..."
-                      : `Showing ${allLearners.length} of ${totalLearnersCount} learners`}
+                      : learnersError
+                        ? "Unable to load learners"
+                        : `Showing ${allLearners.length} of ${totalLearnersCount} learners`}
                   </div>
                 </CardHeader>
                 <CardContent className="p-3 pt-0">
@@ -1802,6 +1673,22 @@ export default function AdminSchedules() {
                       <div className="flex items-center justify-center py-10 text-gray-500">
                         <RefreshCcw className="mr-2 h-4 w-4 animate-spin" />
                         Loading...
+                      </div>
+                    ) : learnersError ? (
+                      <div role="alert" className="space-y-2 py-4 text-sm">
+                        <p className="font-medium">
+                          Unable to load completed learners.
+                        </p>
+                        <p className="break-words text-destructive">
+                          {learnersError.message}
+                        </p>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          onClick={() => void refetchActiveLearners()}
+                        >
+                          Retry loading learners
+                        </Button>
                       </div>
                     ) : completedLearners?.length === 0 ? (
                       <div className="flex items-center justify-center py-10 text-sm text-gray-500">
@@ -1946,6 +1833,14 @@ export const LearnerSchedulesManager = ({
   const [learner, setLearner] = useState<any>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
+  const [changeReason, setChangeReason] = useState<ChangeReason>({
+    reasonCode: "",
+    responsibleParty: "unknown",
+  });
+  useEffect(
+    () => setChangeReason({ reasonCode: "", responsibleParty: "unknown" }),
+    [learnerId],
+  );
   const { toast } = useToast();
   const queryClient = useQueryClient();
 
@@ -2006,8 +1901,6 @@ export const LearnerSchedulesManager = ({
   const [topupTotalClasses, setTopupTotalClasses] = useState(1);
   // Per-lesson cost for topup — editable by admin, defaults to 599 (DEMO_COURSE.price equivalent)
   const [topupPerLessonCost, setTopupPerLessonCost] = useState(599);
-  const completeRescheduleRequestMutation =
-    useMutationCompleteRescheduleRequest();
   const [topupSlots, setTopupSlots] = useState<
     Array<{
       date: string;
@@ -2143,6 +2036,16 @@ export const LearnerSchedulesManager = ({
       // under ["instructor", phone] — invalidate both so they refetch.
       queryClient.invalidateQueries({ queryKey: ["instructor-full"] });
       queryClient.invalidateQueries({ queryKey: ["instructor"] });
+      // The Instructor Zone Map's Affected Learners / Reallocation Pending
+      // panel also reads these same Schedule rows (trainer-coverage,
+      // trainer-replacements). Without this, pausing/resuming/rescheduling/
+      // reassigning a class here left that panel showing a stale class list
+      // or a stale date/time until its own 20s poll happened to catch up.
+      void Promise.all(
+        schedulingQueryKeys.map((key) =>
+          queryClient.invalidateQueries({ queryKey: [key] }),
+        ),
+      );
     } catch (error: any) {
       console.error("Data fetch error:", error.message);
     } finally {
@@ -2217,12 +2120,14 @@ export const LearnerSchedulesManager = ({
       }
 
       const targetIds = targetSchedules.map((s: any) => s.id);
-      const { error } = await supabase
-        .from("Schedule")
-        .update({ instructor_id: selectedInstructorId })
-        .in("id", targetIds);
-
-      if (error) throw error;
+      await applyScheduleChanges(
+        targetSchedules.map((s: Parameters<typeof scheduleIdentity>[0]) => ({
+          id: s.id,
+          instructor_id: selectedInstructorId,
+          expected: scheduleIdentity(s),
+        })),
+        changeReason,
+      );
 
       // Lesson numbers are intentionally NOT renumbered. The whole point of
       // a range-based reassignment is that the new instructor inherits the
@@ -2395,121 +2300,20 @@ export const LearnerSchedulesManager = ({
         }
       }
 
-      const oldDate = oldScheduleData.date;
-      const oldStartTime = oldScheduleData.start_time;
-      const oldEndTime = oldScheduleData.end_time;
-      const calendarUid = oldScheduleData.calendar_uid;
-      const calendarSequence = oldScheduleData.calendar_sequence || 0;
-      const lessonNumber = oldScheduleData.Lesson?.number || 1;
-      const instructorName = oldScheduleData.Instructor?.name || "Instructor";
-      const instructorEmail = oldScheduleData.Instructor?.email || "";
-      const instructorPhone = oldScheduleData.Instructor?.phone || "";
-      const instructorId = oldScheduleData.Instructor?.id_instructor || "";
-
-      // 1. Update the specific schedule with new date/time and increment calendar_sequence
-      const newSequence = calendarSequence + 1;
-      const { error: updateError } = await supabase
-        .from("Schedule")
-        .update({
-          date: selectedSchedule.date,
-          start_time: selectedSchedule.start_time,
-          end_time: selectedSchedule.end_time,
-          calendar_sequence: newSequence,
-        })
-        .eq("id", selectedSchedule.id);
-
-      if (updateError) throw updateError;
-
-      // 2. Get course_id from the already-fetched oldScheduleData (no extra query needed)
-      const courseId = oldScheduleData?.course_id;
-
-      if (courseId) {
-        // 3. Fetch all schedules for this learner+course with Lesson data
-        const { data: allSchedules, error: fetchError } = await supabase
-          .from("Schedule")
-          .select("id, date, start_time, Lesson(id, number)")
-          .eq("learner_id", learner.id)
-          .eq("course_id", courseId)
-          .order("date", { ascending: true })
-          .order("start_time", { ascending: true });
-
-        if (fetchError) throw fetchError;
-
-        // 4. Sort schedules by date and time (already sorted by query, but ensure consistency)
-        const sortedSchedules = [...(allSchedules || [])].sort((a, b) => {
-          const dateTimeA = new Date(`${a.date}T${a.start_time}`).getTime();
-          const dateTimeB = new Date(`${b.date}T${b.start_time}`).getTime();
-          return dateTimeA - dateTimeB;
-        });
-
-        // 5. Prepare lesson updates with new numbering based on chronological order
-        //    Only update schedules that have a linked Lesson (skip topup schedules with null lesson_id)
-        const lessonUpdates = sortedSchedules
-          .filter((schedule) => schedule.Lesson?.id)
-          .map((schedule, index) => ({
-            id: schedule.Lesson.id,
-            number: index + 1,
-          }));
-
-        // 6. Two-pass update to avoid unique constraint (course_id, number) conflicts
-        if (lessonUpdates.length > 0) {
-          // Pass 1: Set all to temporary high numbers
-          await Promise.all(
-            lessonUpdates.map((update, i) =>
-              supabase
-                .from("Lesson")
-                .update({ number: 1000 + i })
-                .eq("id", update.id),
-            ),
-          );
-          // Pass 2: Set to final correct numbers
-          const results = await Promise.all(
-            lessonUpdates.map((update) =>
-              supabase
-                .from("Lesson")
-                .update({ number: update.number })
-                .eq("id", update.id),
-            ),
-          );
-          results.forEach((result, index) => {
-            if (result.error) {
-              console.error(
-                `Error updating lesson ${lessonUpdates[index].id} number:`,
-                result.error,
-              );
-            }
-          });
-        }
-      }
-
-      // Close any pending reschedule_request that included this lesson, so the
-      // Reschedule Requests tab doesn't keep showing it after ops handles it
-      // here. Match is by lesson_id only — the admin's new time doesn't need
-      // to match what the learner originally asked for.
-      const movedLessonId = oldScheduleData.Lesson?.id;
-      if (movedLessonId) {
-        try {
-          const { data: pendingRequests } = await supabase
-            .from("reschedule_requests")
-            .select("id")
-            .eq("learner_id", learner.id)
-            .eq("type", "reschedule")
-            .eq("status", "pending")
-            .contains("lesson_ids", [movedLessonId]);
-
-          if (pendingRequests && pendingRequests.length > 0) {
-            await Promise.all(
-              pendingRequests.map((req) =>
-                completeRescheduleRequestMutation.mutateAsync({
-                  requestId: req.id,
-                }),
-              ),
-            );
-          }
-        } catch (err) {
-          console.error("Failed to auto-close reschedule request(s):", err);
-        }
-      }
+      await applyScheduleChanges(
+        [
+          {
+            id: selectedSchedule.id,
+            expected: scheduleIdentity(oldScheduleData),
+            date: selectedSchedule.date,
+            start_time: selectedSchedule.start_time,
+            end_time: selectedSchedule.end_time,
+          },
+        ],
+        changeReason,
+      );
+      // Original Schedule/lesson/enrollment/UID survive. Never renumber the
+      // course-shared Lesson table as a side effect of moving one learner.
 
       // Mark that notification needs to be sent (admin sends manually after all reschedules)
       setPendingNotification(true);
@@ -2911,7 +2715,7 @@ export const LearnerSchedulesManager = ({
       // the Active Learners list in the parent uses its own useQuery, so
       // invalidate it here too. Otherwise the new topup/demo schedule
       // wouldn't appear under the learner's card until the cache expired.
-      queryClient.invalidateQueries({ queryKey: ["activeLearners"] });
+      queryClient.invalidateQueries({ queryKey: ["activeLearners-infinite"] });
       toast({
         title: isDemo ? "Demo Scheduled" : "Topup Added",
         description: `${topupTotalClasses} class(es) scheduled. Payment link (₹${paymentAmount}) sent to ${learner.name}.`,
@@ -3134,92 +2938,100 @@ export const LearnerSchedulesManager = ({
                               Manually Done
                             </span>
                           ))}
-                        <DropdownMenu>
-                          <DropdownMenuTrigger asChild>
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              disabled={isProcessing}
-                            >
-                              Actions
-                            </Button>
-                          </DropdownMenuTrigger>
-                          <DropdownMenuContent align="end">
-                            {schedule.status !== "completed" && (
-                              <DropdownMenuItem
-                                onClick={() => {
-                                  if (
-                                    window.confirm(
-                                      "This will mark the lesson as completed WITHOUT OTP verification. It will NOT count for instructor payout. Continue?",
-                                    )
-                                  ) {
-                                    onUpdateStatus(schedule.id, "completed");
-                                  }
-                                }}
+                        {schedule.status !== "missed" && (
+                          <DropdownMenu>
+                            <DropdownMenuTrigger asChild>
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                disabled={isProcessing}
                               >
-                                Mark as Completed
-                              </DropdownMenuItem>
-                            )}
-                            {schedule.status === "completed" && (
-                              <DropdownMenuItem
-                                onClick={() => {
-                                  if (
-                                    window.confirm(
-                                      "Revert this lesson back to Booked? Any OTP/verification data will remain but the lesson will no longer count as completed.",
-                                    )
-                                  ) {
-                                    onUpdateStatus(schedule.id, "booked");
-                                  }
-                                }}
-                              >
-                                Revert to Booked
-                              </DropdownMenuItem>
-                            )}
-                            <DropdownMenuItem
-                              onClick={() => {
-                                setSelectedSchedule(schedule);
-                                setSelectedInstructorId(schedule.instructor_id);
-                                const clickedNumber =
-                                  schedule.Lesson?.number ?? null;
-                                setInstructorChangeFromLesson(clickedNumber);
-                                setInstructorChangeToLesson(clickedNumber);
-                                setIsInstructorChangeModalOpen(true);
-                              }}
-                            >
-                              Change Instructor
-                            </DropdownMenuItem>
-                            <DropdownMenuItem
-                              onClick={() => {
-                                setSelectedSchedule({ ...schedule });
-                                setIsRescheduleModalOpen(true);
-                              }}
-                            >
-                              Reschedule
-                            </DropdownMenuItem>
-                            {schedule.status !== "completed" &&
-                              (schedule.status === "paused" ? (
-                                <DropdownMenuItem
-                                  onClick={() =>
-                                    onUpdateStatus(schedule.id, "booked")
-                                  }
-                                >
-                                  Resume Lesson
-                                </DropdownMenuItem>
-                              ) : (
+                                Actions
+                              </Button>
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent align="end">
+                              {!["completed", "missed"].includes(
+                                schedule.status ?? "",
+                              ) && (
                                 <DropdownMenuItem
                                   onClick={() => {
-                                    setSelectedSchedule(schedule);
-                                    setPauseReason("payment");
-                                    setPauseType("single");
-                                    setPauseNotes("");
-                                    setIsPauseDialogOpen(true);
+                                    if (
+                                      window.confirm(
+                                        "This will mark the lesson as completed WITHOUT OTP verification. It will NOT count for instructor payout. Continue?",
+                                      )
+                                    ) {
+                                      onUpdateStatus(schedule.id, "completed");
+                                    }
                                   }}
                                 >
-                                  Pause Lesson
+                                  Mark as Completed
                                 </DropdownMenuItem>
-                              ))}
-                          </DropdownMenuContent>
-                        </DropdownMenu>
+                              )}
+                              {schedule.status === "completed" && (
+                                <DropdownMenuItem
+                                  onClick={() => {
+                                    if (
+                                      window.confirm(
+                                        "Revert this lesson back to Booked? Any OTP/verification data will remain but the lesson will no longer count as completed.",
+                                      )
+                                    ) {
+                                      onUpdateStatus(schedule.id, "booked");
+                                    }
+                                  }}
+                                >
+                                  Revert to Booked
+                                </DropdownMenuItem>
+                              )}
+                              <DropdownMenuItem
+                                onClick={() => {
+                                  setSelectedSchedule(schedule);
+                                  setSelectedInstructorId(
+                                    schedule.instructor_id,
+                                  );
+                                  const clickedNumber =
+                                    schedule.Lesson?.number ?? null;
+                                  setInstructorChangeFromLesson(clickedNumber);
+                                  setInstructorChangeToLesson(clickedNumber);
+                                  setIsInstructorChangeModalOpen(true);
+                                }}
+                              >
+                                Change Instructor
+                              </DropdownMenuItem>
+                              <DropdownMenuItem
+                                onClick={() => {
+                                  setSelectedSchedule({ ...schedule });
+                                  setIsRescheduleModalOpen(true);
+                                }}
+                              >
+                                Reschedule
+                              </DropdownMenuItem>
+                              {!["completed", "missed"].includes(
+                                schedule.status ?? "",
+                              ) &&
+                                (schedule.status === "paused" ? (
+                                  <DropdownMenuItem
+                                    onClick={() =>
+                                      onUpdateStatus(schedule.id, "booked")
+                                    }
+                                  >
+                                    Resume Lesson
+                                  </DropdownMenuItem>
+                                ) : (
+                                  <DropdownMenuItem
+                                    onClick={() => {
+                                      setSelectedSchedule(schedule);
+                                      setPauseReason("payment");
+                                      setPauseType("single");
+                                      setPauseNotes("");
+                                      setIsPauseDialogOpen(true);
+                                    }}
+                                  >
+                                    Pause Lesson
+                                  </DropdownMenuItem>
+                                ))}
+                            </DropdownMenuContent>
+                          </DropdownMenu>
+                        )}
                       </div>
                     )}
                   </div>
@@ -3329,6 +3141,11 @@ export const LearnerSchedulesManager = ({
                 the same after the change.
               </p>
             </div>
+            <ScheduleChangeReason
+              value={changeReason}
+              onChange={setChangeReason}
+              reassignment
+            />
             <div className="flex justify-end gap-2">
               <Button
                 variant="outline"
@@ -3482,6 +3299,10 @@ export const LearnerSchedulesManager = ({
                   </div>
                 </div>
 
+                <ScheduleChangeReason
+                  value={changeReason}
+                  onChange={setChangeReason}
+                />
                 <div className="flex justify-end gap-2 pt-4">
                   <Button
                     variant="outline"

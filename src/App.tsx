@@ -153,6 +153,10 @@ export default function App() {
                   <Route index element={<Navigate to="/home" replace />} />
                   <Route path="home" element={<Home />} />
                   <Route
+                    path="trainer-decisions"
+                    element={<Navigate to="/home" replace />}
+                  />
+                  <Route
                     path="prep"
                     element={
                       <Suspense fallback={<div>Loading prep...</div>}>

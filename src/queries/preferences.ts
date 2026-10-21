@@ -70,6 +70,9 @@ export function useUpdatePreference() {
       queryClient.invalidateQueries({
         queryKey: ["schedulePreferences", variables.learnerId],
       });
+      // Drop old recommendations before rechecking the newly saved choices.
+      // Reset refetches active searches only; it never starts a roster scan.
+      void queryClient.resetQueries({ queryKey: ["trainer-replacements"] });
     },
   });
 }
@@ -78,11 +81,11 @@ export function useSchedulingRequests() {
   return useQuery({
     queryKey: ["scheduling-requests"],
     queryFn: async () => {
-      // Get learners who need scheduling - only fetch needed columns
+      // Keep the actual request enrollment and original class identity.
       const { data: learners, error: learnersError } = await supabase
         .from("reschedule_requests")
         .select(
-          `id, learner_id, type, status, lesson_ids, amount, created_at,
+          `id, learner_id, enrollment_id, original_schedule_ids, initiated_by, initiator, type, status, lesson_ids, amount, created_at,
           Learner(id, name, phone, email, area, pick_up_location, address_lat, address_lng,
             preferred_start_date, preferred_completion_days, prefers_two_hour_classes,
             two_hour_days, DL_test_date, pincode, signed_up, created_at)`,
@@ -107,9 +110,15 @@ export function useSchedulingRequests() {
       // Check which learners already have schedules
       const { data: existingSchedules, error: scheduleError } = await supabase
         .from("Schedule")
-        .select("learner_id, created_at")
+        .select("learner_id, enrollment_id, created_at")
         .in("learner_id", learnerIds)
-        .neq("status", "paused"); // Exclude paused schedules
+        .in("status", [
+          "booked",
+          "ongoing",
+          "completed",
+          "reschedule_requested",
+        ])
+        .or("isTentative.is.null,isTentative.eq.false");
 
       if (scheduleError) {
         console.error("Error checking existing schedules:", scheduleError);
@@ -117,15 +126,15 @@ export function useSchedulingRequests() {
         return learners;
       }
 
-      // Group each learner's non-paused schedule creation times so we can tell
-      // whether a "new" request has effectively already been fulfilled.
+      // Other enrollments and missed/tentative classes cannot fulfill this request.
       const scheduleTimesByLearner = new Map<string, number[]>();
       for (const s of existingSchedules || []) {
-        if (!s.learner_id || !s.created_at) continue;
+        if (!s.learner_id || !s.enrollment_id || !s.created_at) continue;
+        const key = `${s.learner_id}/${s.enrollment_id}`;
         const createdAt = new Date(s.created_at).getTime();
-        const list = scheduleTimesByLearner.get(s.learner_id);
+        const list = scheduleTimesByLearner.get(key);
         if (list) list.push(createdAt);
-        else scheduleTimesByLearner.set(s.learner_id, [createdAt]);
+        else scheduleTimesByLearner.set(key, [createdAt]);
       }
 
       // How far before a request we still treat a schedule as "fulfilling" it.
@@ -141,8 +150,11 @@ export function useSchedulingRequests() {
           request.type === "reschedule" || request.type === "lesson10";
         if (isRescheduleOrLesson10) return true;
 
+        if (!request.enrollment_id) return true;
         const scheduleTimes =
-          scheduleTimesByLearner.get(request.learner_id) ?? [];
+          scheduleTimesByLearner.get(
+            `${request.learner_id}/${request.enrollment_id}`,
+          ) ?? [];
 
         // No non-paused schedules at all → the learner genuinely needs one.
         if (scheduleTimes.length === 0) return true;
@@ -190,11 +202,11 @@ export function useInfiniteSchedulingRequests() {
       const from = pageParam;
       const to = from + BATCH_SIZE - 1;
 
-      // Get learners who need scheduling - fetch in batches
+      // Keep the same identity fields in the paginated request adapter.
       const { data: learners, error: learnersError } = await supabase
         .from("reschedule_requests")
         .select(
-          `id, learner_id, type, status, lesson_ids, amount, created_at,
+          `id, learner_id, enrollment_id, original_schedule_ids, initiated_by, initiator, type, status, lesson_ids, amount, created_at,
           Learner(id, name, phone, email, area, pick_up_location, address_lat, address_lng,
             preferred_start_date, preferred_completion_days, prefers_two_hour_classes,
             two_hour_days, DL_test_date, pincode, signed_up, created_at)`,
@@ -224,23 +236,30 @@ export function useInfiniteSchedulingRequests() {
       // Check which learners already have schedules
       const { data: existingSchedules, error: scheduleError } = await supabase
         .from("Schedule")
-        .select("learner_id, created_at")
+        .select("learner_id, enrollment_id, created_at")
         .in("learner_id", learnerIds)
-        .neq("status", "paused");
+        .in("status", [
+          "booked",
+          "ongoing",
+          "completed",
+          "reschedule_requested",
+        ])
+        .or("isTentative.is.null,isTentative.eq.false");
 
       if (scheduleError) {
         console.error("Error checking existing schedules:", scheduleError);
         return { data: learners, hasMoreInDb: rawFetchedCount >= BATCH_SIZE };
       }
 
-      // Group each learner's non-paused schedule creation times
+      // Same enrollment-scoped fulfillment rule as the non-paginated adapter.
       const scheduleTimesByLearner = new Map<string, number[]>();
       for (const s of existingSchedules || []) {
-        if (!s.learner_id || !s.created_at) continue;
+        if (!s.learner_id || !s.enrollment_id || !s.created_at) continue;
+        const key = `${s.learner_id}/${s.enrollment_id}`;
         const createdAt = new Date(s.created_at).getTime();
-        const list = scheduleTimesByLearner.get(s.learner_id);
+        const list = scheduleTimesByLearner.get(key);
         if (list) list.push(createdAt);
-        else scheduleTimesByLearner.set(s.learner_id, [createdAt]);
+        else scheduleTimesByLearner.set(key, [createdAt]);
       }
 
       const FULFILL_BACKDATE_MS = 24 * 60 * 60 * 1000;
@@ -251,8 +270,11 @@ export function useInfiniteSchedulingRequests() {
           request.type === "reschedule" || request.type === "lesson10";
         if (isRescheduleOrLesson10) return true;
 
+        if (!request.enrollment_id) return true;
         const scheduleTimes =
-          scheduleTimesByLearner.get(request.learner_id) ?? [];
+          scheduleTimesByLearner.get(
+            `${request.learner_id}/${request.enrollment_id}`,
+          ) ?? [];
 
         if (scheduleTimes.length === 0) return true;
         if (!request.created_at) return false;

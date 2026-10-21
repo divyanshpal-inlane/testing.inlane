@@ -1,8 +1,12 @@
-// Three-way instructor status (PRD: Instructor Management Filters).
-// "on_break" is informational — the instructor stays bookable; only
-// "inactive" removes them from scheduling pickers via the `enabled` flag,
-// which the admin UI keeps in sync with this status.
-export type InstructorStatus = "active" | "on_break" | "inactive";
+// Canonical instructor statuses. Preserve the existing On Break booking
+// semantics; coverage detection independently treats every non-active status
+// as unavailable. Inactive/Suspended/Offboarded leave scheduling pickers.
+export type InstructorStatus =
+  | "active"
+  | "on_break"
+  | "inactive"
+  | "suspended"
+  | "offboarded";
 
 export const INSTRUCTOR_STATUSES: {
   value: InstructorStatus;
@@ -28,6 +32,18 @@ export const INSTRUCTOR_STATUSES: {
     badgeClass: "bg-red-100 text-red-700",
     dotClass: "bg-red-500",
   },
+  {
+    value: "suspended",
+    label: "Suspended",
+    badgeClass: "bg-orange-100 text-orange-700",
+    dotClass: "bg-orange-500",
+  },
+  {
+    value: "offboarded",
+    label: "Offboarded",
+    badgeClass: "bg-slate-200 text-slate-700",
+    dotClass: "bg-slate-500",
+  },
 ];
 
 export const instructorStatusMeta = (status: InstructorStatus) =>
@@ -42,13 +58,20 @@ export const resolveInstructorStatus = (record: {
   if (
     record.status === "active" ||
     record.status === "on_break" ||
-    record.status === "inactive"
+    record.status === "inactive" ||
+    record.status === "suspended" ||
+    record.status === "offboarded"
   ) {
     return record.status;
   }
   return record.enabled === false ? "inactive" : "active";
 };
 
-// Only "inactive" is removed from the booking pool.
 export const instructorStatusToEnabled = (status: InstructorStatus) =>
-  status !== "inactive";
+  status === "active" || status === "on_break";
+
+// Shared by detection and replacement search; never infer unavailability from
+// an Active status alone. The enabled fallback supports pre-status records.
+export const isInstructorUnavailableForCoverage = (
+  record: Parameters<typeof resolveInstructorStatus>[0],
+) => resolveInstructorStatus(record) !== "active";

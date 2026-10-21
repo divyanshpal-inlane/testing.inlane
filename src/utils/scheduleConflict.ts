@@ -1,5 +1,9 @@
+import { unavailabilityIntervalsForDate } from "@/lib/sales-dashboard/availability";
+import {
+  dateToWeekdayLower,
+  minutesToTime,
+} from "@/lib/sales-dashboard/validation";
 import { supabase } from "@/lib/supabaseClient";
-import { isTimeUnavailable } from "@/utils/time";
 
 export type ScheduleConflict =
   | {
@@ -22,15 +26,11 @@ export type ConflictCheckParams = {
   excludeScheduleId?: number | null;
 };
 
-const FREE_STATUSES = ["cancelled", "rejected"];
+const FREE_STATUSES = ["cancelled", "rejected", "missed"];
 
 function toMinutes(hhmm: string): number {
   const [h, m = "0"] = hhmm.split(":");
   return Number(h) * 60 + Number(m);
-}
-
-function pad(n: number): string {
-  return String(n).padStart(2, "0");
 }
 
 export async function checkScheduleConflict(
@@ -81,23 +81,17 @@ export async function checkScheduleConflict(
 
   if (instructorError) throw instructorError;
 
-  const day = new Date(`${date}T00:00:00`);
-  for (let m = reqStart; m < reqEnd; m += 15) {
-    const h = Math.floor(m / 60);
-    const min = m % 60;
-    const unavailability = instructor?.unavailability;
-    if (
-      isTimeUnavailable(
-        Array.isArray(unavailability) ? unavailability : null,
-        day,
-        h,
-        min,
-      )
-    ) {
-      conflicts.push({ type: "unavailability", at: `${pad(h)}:${pad(min)}` });
-      break;
-    }
-  }
+  const raw = instructor?.unavailability;
+  const window = unavailabilityIntervalsForDate(
+    Array.isArray(raw) ? raw : null,
+    date,
+    dateToWeekdayLower(date),
+  ).find((w) => w.start < reqEnd && reqStart < w.end);
+  if (window)
+    conflicts.push({
+      type: "unavailability",
+      at: minutesToTime(Math.max(reqStart, window.start)),
+    });
 
   return conflicts;
 }
