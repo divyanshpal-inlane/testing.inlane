@@ -186,7 +186,7 @@ interface CreateScheduleProps {
   onScheduleCreate: (
     schedules: Schedule[],
     courseId: string | null,
-    reason: ChangeReason,
+    reason?: ChangeReason,
   ) => void | Promise<CommittedSchedule[] | undefined>;
   learnerDetails?: {
     address_lat: number;
@@ -1701,14 +1701,16 @@ function CreateSchedule({
     TimeSlotState["existingSchedule"] | null
   >(null);
   const [isSendingInvites, setIsSendingInvites] = useState(false);
+  // Only moves of existing classes collect change metadata. New bookings
+  // neither show these fields nor send a manufactured rescheduling reason.
   const [changeReason, setChangeReason] = useState<ChangeReason>({
-    reasonCode: request.type === "new" ? "ops_reschedule" : "",
+    reasonCode: "",
     responsibleParty: "unknown",
   });
   useEffect(
     () =>
       setChangeReason({
-        reasonCode: request.type === "new" ? "ops_reschedule" : "",
+        reasonCode: "",
         responsibleParty: "unknown",
       }),
     [request.id, request.type],
@@ -3523,7 +3525,7 @@ function CreateSchedule({
       const committed = await onScheduleCreate(
         finalSchedules,
         courseIdToPass,
-        changeReason,
+        request.type === "new" ? undefined : changeReason,
       );
       if (!committed) return false;
       schedulesToCancel = committed.flatMap((row) =>
@@ -4178,7 +4180,9 @@ function CreateSchedule({
           {enrollmentError.message}
         </p>
       )}
-      <ScheduleChangeReason value={changeReason} onChange={setChangeReason} />
+      {request.type !== "new" && (
+        <ScheduleChangeReason value={changeReason} onChange={setChangeReason} />
+      )}
       <div className="flex items-center justify-between">
         <div className="text-md flex flex-col text-gray-500">
           <span>
@@ -4197,7 +4201,7 @@ function CreateSchedule({
           disabled={
             selectedSlots.length / 2 !== requiredLessonCount ||
             isSendingInvites ||
-            !changeReason.reasonCode
+            (request.type !== "new" && !changeReason.reasonCode)
           }
           className="whitespace-nowrap"
         >

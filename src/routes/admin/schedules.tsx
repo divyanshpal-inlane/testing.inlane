@@ -265,23 +265,32 @@ export default function AdminSchedules() {
       requestId,
       schedules,
       courseId,
+      requestType,
       reason,
     }: {
       requestId: string;
       schedules: Schedule[];
       courseId: string | null;
-      reason: ChangeReason;
+      requestType: SchedulingRequests[number]["type"];
+      reason?: ChangeReason;
     }) => {
       if (!schedules.length) throw new Error("At least one class is required");
-      if (!reason.reasonCode) throw new Error("Select a change reason");
+      if (requestType !== "new" && !reason?.reasonCode)
+        throw new Error("Select a change reason");
       const { data, error } = await supabase.rpc(
         "ops_fulfill_schedule_request",
         {
           p_request_id: requestId,
           p_course_id: courseId,
-          p_reason_code: reason.reasonCode,
-          p_responsible_party: reason.responsibleParty,
-          p_note: reason.note,
+          // The RPC checks the locked request's type too; a new booking has
+          // no change-reason dependency, even if stale form state has a reason.
+          ...(requestType === "new"
+            ? {}
+            : {
+                p_reason_code: reason?.reasonCode,
+                p_responsible_party: reason?.responsibleParty,
+                p_note: reason?.note,
+              }),
           p_slots: schedules.map((s) => ({
             lesson_id: s.lessonId,
             original_schedule_id: s.originalScheduleId ?? null,
@@ -375,7 +384,7 @@ export default function AdminSchedules() {
   const handleScheduleCreate = async (
     schedules: Schedule[],
     courseId: string | null,
-    reason: ChangeReason,
+    reason?: ChangeReason,
   ) => {
     if (!selectedRequest) return;
 
@@ -406,9 +415,10 @@ export default function AdminSchedules() {
 
     try {
       const committed = await createScheduleMutation.mutateAsync({
-        requestId: selectedRequest.id,
+        requestId: currentRequest.id,
         schedules,
         courseId,
+        requestType: currentRequest.type,
         reason,
       });
 

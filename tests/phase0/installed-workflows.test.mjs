@@ -45,6 +45,7 @@ function reset() {
     DELETE FROM enrollment WHERE id='00000000-0000-4000-8000-000000000031';
     UPDATE enrollment SET payment_status='half_paid',course_id='00000000-0000-4000-8000-000000000010',progress='{}' WHERE id='00000000-0000-4000-8000-000000000030';
     UPDATE "Instructor" SET email=NULL;
+    UPDATE cancel_reasons SET active=true;
     INSERT INTO "Schedule"(id,learner_id,instructor_id,course_id,lesson_id,enrollment_id,date,start_time,end_time,status,"isTentative",calendar_uid,calendar_sequence) VALUES
     (100,'00000000-0000-4000-8000-000000000020','${source}','00000000-0000-4000-8000-000000000010','00000000-0000-4000-8000-000000000011','00000000-0000-4000-8000-000000000030','${firstDate}','09:00','10:00','booked',false,'synthetic-kept-uid',4),
     (101,'00000000-0000-4000-8000-000000000020','${source}','00000000-0000-4000-8000-000000000010','00000000-0000-4000-8000-000000000012','00000000-0000-4000-8000-000000000030','${secondDate}','09:00','10:00','booked',false,'synthetic-second-uid',2);`,
@@ -56,6 +57,24 @@ function reset() {
 }
 before(async () => {
   sandbox = await installedSandbox();
+  const boundary = () =>
+    query(`SELECT jsonb_build_object('id',oid,'owner',proowner,'acl',proacl::text,'definer',prosecdef,'config',proconfig)
+      FROM pg_proc WHERE oid='public.ops_fulfill_schedule_request(uuid,uuid,jsonb,text,text,text)'::regprocedure;`);
+  const originalBoundary = boundary();
+  const followup = readFileSync(
+    "supabase/migrations/20261022120000_new_schedule_without_change_reason.sql",
+    "utf8",
+  );
+  sql(sandbox.db, followup);
+  sql(sandbox.db, followup); // Metadata-only repeat preserves the same OID/ACL.
+  assert.equal(boundary(), originalBoundary);
+  sql(
+    sandbox.db,
+    readFileSync("tests/phase0/new-schedule-reason-contracts.sql", "utf8"),
+  );
+  console.log(
+    "PASS: new requests need no reason/catalog; reschedules retain reason/audit, retries and payment/overlap guards; RPC owner/ACL preserved",
+  );
   const login = sandbox.request("/auth/v1/token?grant_type=password", {
     method: "POST",
     body: { phone: "+910000000001", password: "phase0-only-password" },
@@ -518,7 +537,20 @@ async function selectRequestSlots(page, tab = "Reschedule Requests 1") {
     await dialog.waitFor({ state: "hidden" });
   }
   await page.getByText("Selected: 2 of 2 hours", { exact: true }).waitFor();
-  await page.getByLabel("Change reason").selectOption("trainer_unavailable");
+  const submit = page.getByRole("button", {
+    name: "Create Schedule",
+    exact: true,
+  });
+  if (tab === "New Schedules 1") {
+    assert.equal(await page.getByLabel("Change reason").count(), 0);
+    assert.equal(await page.getByLabel("Responsible party").count(), 0);
+    assert.equal(await page.getByLabel("Change context").count(), 0);
+    assert(await submit.isEnabled());
+  } else {
+    assert(await submit.isDisabled());
+    await page.getByLabel("Change reason").selectOption("trainer_unavailable");
+    assert(await submit.isEnabled());
+  }
 }
 test("actual request queue and CreateSchedule UI fulfill both originals atomically; failed providers retain committed identities and correct calendar recipients", async () => {
   const p = await pageFor("requests", seedRequest);
@@ -673,11 +705,12 @@ test("post-commit instructor lookup failure still completes the request UI inste
     await p.context.close();
   }
 });
-test("actual new-course request UI schedules the full half-paid course against its enrollment, not a newer unrelated enrollment", async () => {
+test("actual new-course request UI hides change-reason fields and saves without selecting a reason against its own enrollment", async () => {
   const p = await pageFor("requests", () => {
     sql(
       sandbox.db,
       `TRUNCATE "Schedule",schedule_change_event CASCADE;
+      UPDATE cancel_reasons SET active=false;
       INSERT INTO enrollment(id,learner_id,status,payment_status,progress) VALUES('00000000-0000-4000-8000-000000000031','00000000-0000-4000-8000-000000000020','active','pending','{"type":"demo"}');
       INSERT INTO reschedule_requests(id,learner_id,enrollment_id,type,status,lesson_ids)
       VALUES('${requestId}','00000000-0000-4000-8000-000000000020','00000000-0000-4000-8000-000000000030','new','pending',ARRAY['00000000-0000-4000-8000-000000000011','00000000-0000-4000-8000-000000000012']);`,
@@ -701,11 +734,18 @@ test("actual new-course request UI schedules the full half-paid course against i
         `SELECT payment_status='half_paid' FROM enrollment WHERE id='00000000-0000-4000-8000-000000000030';`,
       ).includes("\nt\n"),
     );
-    assert.equal(
-      requests.filter((r) =>
-        r.path.includes("/rpc/ops_fulfill_schedule_request"),
-      ).length,
-      1,
+    const writes = requests.filter((r) =>
+      r.path.includes("/rpc/ops_fulfill_schedule_request"),
+    );
+    assert.equal(writes.length, 1);
+    for (const key of ["p_reason_code", "p_responsible_party", "p_note"])
+      assert.equal(Object.hasOwn(writes[0].body, key), false);
+    assert(
+      !requests.some((r) => r.path.startsWith("/rest/v1/cancel_reasons?")),
+      "New Schedules must not load the reason catalog",
+    );
+    assert(
+      query("SELECT count(*)=0 FROM schedule_change_event;").includes("\nt\n"),
     );
     assert(providerAttempts.every((p) => p.committed));
   } finally {

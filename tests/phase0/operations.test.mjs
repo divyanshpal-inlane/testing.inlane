@@ -114,13 +114,18 @@ const source = ts.createSourceFile(
   true,
   ts.ScriptKind.TSX,
 );
-let initializer;
+let initializer, mutationInitializer;
 function visit(n) {
   if (
     ts.isVariableDeclaration(n) &&
     n.name.getText(source) === "handleScheduleCreate"
   )
     initializer = n.initializer.getText(source);
+  if (
+    ts.isVariableDeclaration(n) &&
+    n.name.getText(source) === "createScheduleMutation"
+  )
+    mutationInitializer = n.initializer.getText(source);
   ts.forEachChild(n, visit);
 }
 visit(source);
@@ -224,4 +229,105 @@ test("a throwing provider cannot turn committed scheduling into a failed/retryab
     "toast",
     "message",
   ]);
+});
+
+// Execute the real request-mutation callback too: the shared create form must
+// omit change metadata for new requests without relaxing existing moves.
+assert.ok(mutationInitializer, "actual Ops request mutation missing");
+const mutationExpression = ts
+  .transpileModule(`(${mutationInitializer})`, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.None,
+    },
+  })
+  .outputText.trim()
+  .replace(/;$/, "");
+function requestMutation() {
+  const calls = [];
+  const config = new Function(
+    "useMutation",
+    "supabase",
+    "format",
+    "queryClient",
+    "schedulingQueryKeys",
+    `return ${mutationExpression}`,
+  )(
+    (options) => options,
+    {
+      rpc: async (name, args) => {
+        calls.push({ name, args });
+        return { data: [{ id: 42 }], error: null };
+      },
+    },
+    () => "2035-06-01",
+    {},
+    [],
+  );
+  return { calls, fn: config.mutationFn };
+}
+const requestSlots = [
+  {
+    lessonId: "lesson",
+    instructorId: "instructor",
+    date: new Date("2035-06-01T00:00:00Z"),
+    start_time: "09:00:00",
+    end_time: "10:00:00",
+  },
+];
+test("actual new-request save omits every reason field, including stale hidden form state", async () => {
+  const m = requestMutation();
+  for (const reason of [
+    undefined,
+    {
+      reasonCode: "trainer_unavailable",
+      responsibleParty: "instructor",
+      note: "Stale",
+    },
+  ]) {
+    assert.deepEqual(
+      await m.fn({
+        requestId: "request",
+        requestType: "new",
+        schedules: requestSlots,
+        courseId: "course",
+        reason,
+      }),
+      [{ id: 42 }],
+    );
+  }
+  assert.equal(m.calls.length, 2);
+  for (const call of m.calls) {
+    assert.equal(call.name, "ops_fulfill_schedule_request");
+    for (const key of ["p_reason_code", "p_responsible_party", "p_note"])
+      assert.equal(Object.hasOwn(call.args, key), false);
+  }
+});
+test("actual reschedule/lesson10 save still rejects a missing reason before its RPC", async () => {
+  const m = requestMutation();
+  for (const requestType of ["reschedule", "lesson10"])
+    await assert.rejects(
+      m.fn({
+        requestId: "request",
+        requestType,
+        schedules: requestSlots,
+        courseId: "course",
+      }),
+      /Select a change reason/,
+    );
+  assert.equal(m.calls.length, 0);
+  await m.fn({
+    requestId: "request",
+    requestType: "reschedule",
+    schedules: requestSlots,
+    courseId: "course",
+    reason: {
+      reasonCode: "ops_reschedule",
+      responsibleParty: "learner",
+      note: "Learner requested a new time",
+    },
+  });
+  assert.equal(m.calls[0].args.p_reason_code, "ops_reschedule");
+  assert.equal(m.calls[0].args.p_responsible_party, "learner");
+  assert.equal(m.calls[0].args.p_note, "Learner requested a new time");
 });
