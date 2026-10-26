@@ -71,6 +71,13 @@ function setup({
   addresses = {},
   addressLookupError = null,
   escalated = false,
+  coveragePermissions = [
+    "trainer_coverage_view",
+    "trainer_coverage_reassign",
+    "trainer_coverage_escalations",
+    "trainer_coverage_config",
+  ],
+  superAdmin = false,
 } = {}) {
   const calls = [];
   const c = context();
@@ -194,6 +201,20 @@ function setup({
     // `Instructor.address` lookup. The builder deliberately has no
     // insert/update/upsert/delete, so any mutation attempt throws.
     from: (table) => {
+      if (table === "Admin")
+        return {
+          select: async () => ({
+            data: [{ id: ids.actor, phone: null, is_super_admin: superAdmin }],
+          }),
+        };
+      if (table === "admin_permissions")
+        return {
+          select: () => ({
+            eq: async () => ({
+              data: coveragePermissions.map((permission) => ({ permission })),
+            }),
+          }),
+        };
       if (table !== "Instructor")
         throw Error(`Direct table access is forbidden: ${table}`);
       return {
@@ -237,6 +258,92 @@ const noDecisions = (calls) =>
   assert.ok(
     !calls.some((c) => /decision|notification|leave_dates/.test(c.name)),
   );
+
+for (const action of [
+  "affected",
+  "affectedBatch",
+  "search",
+  "reschedule",
+  "overrideSearch",
+  "overrideAssign",
+  "escalationRescheduleSearch",
+  "escalationReschedule",
+]) {
+  test(`coverage permissions deny ${action} before context/assignment access even to a legacy manager`, async () => {
+    const { calls } = setup({ coveragePermissions: [] });
+    const r = await request({
+      action,
+      instructorId: ids.source,
+      instructorIds: [ids.source],
+      scheduleId: 101,
+      permissions: [
+        "trainer_coverage_view",
+        "trainer_coverage_reassign",
+        "trainer_coverage_escalations",
+      ],
+    });
+    assert.equal(r.status, 403);
+    assert.deepEqual(
+      calls.map((call) => call.name),
+      ["can_reallocate_trainers"],
+    );
+  });
+}
+test("view permission permits existing discovery/search but not ordinary reassignment or escalation actions", async () => {
+  setup({ coveragePermissions: ["trainer_coverage_view"] });
+  assert.equal(
+    (await request({ action: "affected", instructorId: ids.source })).status,
+    200,
+  );
+  assert.equal((await search()).status, 200);
+  for (const action of [
+    "reschedule",
+    "overrideSearch",
+    "overrideAssign",
+    "escalationRescheduleSearch",
+    "escalationReschedule",
+  ])
+    assert.equal((await request({ action, scheduleId: 101 })).status, 403);
+});
+test("coverage reassign permits the normal action's existing validation, not escalation resolution", async () => {
+  const { calls } = setup({
+    coveragePermissions: ["trainer_coverage_view", "trainer_coverage_reassign"],
+  });
+  assert.notEqual(
+    (await request({ action: "reschedule", scheduleId: 101 })).status,
+    403,
+  );
+  assert(
+    calls.some((call) => call.name === "get_trainer_reallocation_context"),
+  );
+  assert.equal(
+    (await request({ action: "overrideAssign", scheduleId: 101 })).status,
+    403,
+  );
+});
+test("coverage escalation permission permits existing escalation search without granting ordinary reschedule", async () => {
+  setup({
+    escalated: true,
+    coveragePermissions: [
+      "trainer_coverage_view",
+      "trainer_coverage_escalations",
+    ],
+  });
+  assert.equal(
+    (await request({ action: "overrideSearch", scheduleId: 101 })).status,
+    200,
+  );
+  assert.equal(
+    (await request({ action: "reschedule", scheduleId: 101 })).status,
+    403,
+  );
+});
+test("configuration permission does not grant view/reassign; super admin bypasses the new keys", async () => {
+  setup({ coveragePermissions: ["trainer_coverage_config"] });
+  assert.equal((await search()).status, 403);
+  setup({ coveragePermissions: [], superAdmin: true });
+  assert.equal((await search()).status, 200);
+});
 
 test("affected responses omit removed SLA metadata even from an older backend", async () => {
   setup({ legacySla: true });

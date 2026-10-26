@@ -1,5 +1,8 @@
 // heltar-service.ts
+import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2.47.10";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.47.10";
+
+import { TRAINER_ESCALATION_TEMPLATES } from "./_shared/trainer-escalation-templates.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -9,6 +12,7 @@ const corsHeaders = {
 
 // Template definitions with their IDs and content
 export const TEMPLATES = {
+  ...TRAINER_ESCALATION_TEMPLATES,
   PASSWORD_RESET_OTP: {
     name: "webapp_forgot_pass_otp",
     id: "1882962382451209",
@@ -416,6 +420,18 @@ export const TEMPLATES = {
     content:
       "Hey {{1}},\n\nWe have not been able to deliver your DL card 😔\n\nOur team has raised ticket {{2}} and will call you to confirm the delivery address 📞\n\nLane Team 🚗",
   },
+  // Approved names; do not guess the provider's approved body copy. The
+  // existing app_settings override supplies its exact content/language.
+  REASSIGNMENT_CUSTOMER: {
+    name: "reassignment_customer",
+    language: "en",
+    content: "",
+  },
+  REASSIGNMENT_TRAINER: {
+    name: "reassignment_trainer",
+    language: "en",
+    content: "",
+  },
   MESSAGE_FOR_CLASS_START: {
     name: "message_for_class_start",
     language: "en",
@@ -452,6 +468,188 @@ const formatDate = (date: string): string => {
   const [year, month, day] = date.split("-");
   return `${day}/${month}/${year}`;
 };
+
+// ── Phase 2.2: notification_log helper ──────────────────────────────────
+// Reusable logging around the existing send flow. This does not send
+// anything itself and does not alter sendTemplate()/dispatch behavior; it
+// only records pending/sent/failed rows in the Phase 2.1 notification_log
+// table. Exported so it can be unit-tested directly and reused by later
+// message types (e.g. Phase 1 reassignment notifications) without a new
+// logging mechanism.
+export type NotificationChannel = "whatsapp" | "in_app";
+
+export interface NotificationLogContext {
+  channel: NotificationChannel;
+  messageType: string;
+  // Exactly one supported recipient, matching notification_log's CHECK.
+  // Phase 3.3 adds explicitly typed User/Admin profile references; ambiguous
+  // or absent recipients are still skipped, never inferred from creator IDs.
+  learnerId?: string | null;
+  instructorId?: string | null;
+  userId?: string | null;
+  adminId?: string | null;
+  reallocationEventId?: string | null;
+  relatedScheduleId?: string | number | null;
+  payload?: unknown;
+}
+
+// Recognizable secret-shaped keys anywhere in a payload, plus the exact
+// field name the password/lesson OTP message types use for the OTP value
+// itself (a genuine one-time credential, not just debugging context).
+const SENSITIVE_KEY_PATTERN =
+  /token|api[_-]?key|secret|password|credential|authorization/i;
+const SENSITIVE_EXACT_KEYS = new Set(["otp"]);
+const MAX_LOGGED_STRING = 2000;
+
+function isSensitiveKey(key: string): boolean {
+  return (
+    SENSITIVE_EXACT_KEYS.has(key.toLowerCase()) ||
+    SENSITIVE_KEY_PATTERN.test(key)
+  );
+}
+
+// Recursively redacts secret-shaped keys and caps string length so a stray
+// large field cannot bloat notification_log.payload. Never throws: an
+// unexpected shape degrades to a redacted placeholder, not a logging failure.
+export function sanitizeNotificationPayload(
+  value: unknown,
+  depth = 0,
+): unknown {
+  try {
+    if (value == null || depth > 5) return value ?? null;
+    if (Array.isArray(value)) {
+      return value.map((item) => sanitizeNotificationPayload(item, depth + 1));
+    }
+    if (typeof value === "string") {
+      return value.length > MAX_LOGGED_STRING
+        ? `${value.slice(0, MAX_LOGGED_STRING)}...[truncated]`
+        : value;
+    }
+    if (typeof value === "object") {
+      const out: Record<string, unknown> = {};
+      for (const [key, inner] of Object.entries(
+        value as Record<string, unknown>,
+      )) {
+        out[key] = isSensitiveKey(key)
+          ? "[redacted]"
+          : sanitizeNotificationPayload(inner, depth + 1);
+      }
+      return out;
+    }
+    return value;
+  } catch {
+    return "[unloggable]";
+  }
+}
+
+// Heltar's success response body is not parsed by sendTemplate(); the refId
+// WE generated and sent to Heltar is the only concrete correlation value
+// available, so it is what gets recorded as provider_ref "when available".
+function extractProviderRef(sendResult: unknown): string | null {
+  const refId = (
+    sendResult as { messagePayload?: { messages?: Array<{ refId?: unknown }> } }
+  )?.messagePayload?.messages?.[0]?.refId;
+  return typeof refId === "string" && refId.trim() ? refId : null;
+}
+
+// sendTemplate()'s thrown message already embeds Heltar's raw response body
+// (see "Failed to send message: ${errorText}"); defensively strip our own
+// API key / bearer-looking tokens before this ever reaches error_message.
+export function sanitizeNotificationError(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  const apiKey = Deno.env.get("HELTAR_API_KEY");
+  let message = apiKey ? raw.split(apiKey).join("[redacted]") : raw;
+  message = message.replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer [redacted]");
+  return message.length > MAX_LOGGED_STRING
+    ? `${message.slice(0, MAX_LOGGED_STRING)}...[truncated]`
+    : message;
+}
+
+// Insert one pending row before the provider is called. Returns the new row's
+// id, or null when either: the request has no resolvable single recipient
+// (including phone-only requests or ambiguous recipient types), or
+// the insert itself failed — a DB/logging problem must never block sending.
+export async function createPendingNotification(
+  supabaseClient: SupabaseClient,
+  context: NotificationLogContext,
+): Promise<string | null> {
+  const learnerId = context.learnerId || null;
+  const instructorId = context.instructorId || null;
+  const userId = context.userId || null;
+  const adminId = context.adminId || null;
+  if ([learnerId, instructorId, userId, adminId].filter(Boolean).length !== 1)
+    return null;
+  try {
+    const { data, error } = await supabaseClient
+      .from("notification_log")
+      .insert({
+        learner_id: learnerId,
+        instructor_id: instructorId,
+        ...(userId || adminId ? { user_id: userId, admin_id: adminId } : {}),
+        ...(context.reallocationEventId
+          ? { reallocation_event_id: context.reallocationEventId }
+          : {}),
+        channel: context.channel,
+        message_type: context.messageType,
+        related_schedule_id: context.relatedScheduleId ?? null,
+        payload: sanitizeNotificationPayload(context.payload) ?? null,
+        status: "pending",
+      })
+      .select("id")
+      .single();
+    if (error) {
+      console.error("notification_log: pending insert failed", error);
+      return null;
+    }
+    return (data as { id?: string } | null)?.id ?? null;
+  } catch (error) {
+    console.error("notification_log: pending insert threw", error);
+    return null;
+  }
+}
+
+// Marks an existing row sent. A missing logId (nothing was logged, e.g.
+// because the insert failed) or an update failure is reported, not thrown —
+// the actual send already succeeded and that result must still be returned.
+export async function markNotificationSent(
+  supabaseClient: SupabaseClient,
+  logId: string | null,
+  providerRef: string | null,
+): Promise<void> {
+  if (!logId) return;
+  try {
+    const { error } = await supabaseClient
+      .from("notification_log")
+      .update({
+        status: "sent",
+        sent_at: new Date().toISOString(),
+        provider_ref: providerRef,
+      })
+      .eq("id", logId);
+    if (error) console.error("notification_log: sent update failed", error);
+  } catch (error) {
+    console.error("notification_log: sent update threw", error);
+  }
+}
+
+// Marks an existing row failed. Never attempts another send and never
+// throws: the original provider error is what the caller must still see.
+export async function markNotificationFailed(
+  supabaseClient: SupabaseClient,
+  logId: string | null,
+  errorMessage: string,
+): Promise<void> {
+  if (!logId) return;
+  try {
+    const { error } = await supabaseClient
+      .from("notification_log")
+      .update({ status: "failed", error_message: errorMessage })
+      .eq("id", logId);
+    if (error) console.error("notification_log: failed update failed", error);
+  } catch (error) {
+    console.error("notification_log: failed update threw", error);
+  }
+}
 
 class HeltarMessageService {
   private supabaseClient;
@@ -525,6 +723,62 @@ class HeltarMessageService {
     }
   }
 
+  // Reassignment contacts are read from the committed class, never browser
+  // phone/name fields. Re-check the claimed event so a superseded assignment
+  // cannot notify a learner about the wrong trainer or class time.
+  private async getReassignmentDetails(data: {
+    schedule_id: number;
+    reassignment_event_id: string;
+  }) {
+    const { data: event, error: eventError } = await this.supabaseClient
+      .from("trainer_reallocation_event")
+      .select(
+        "reallocation_id,learner_id,new_instructor_id,new_slot,status,notification_claimed_at",
+      )
+      .eq("id", data.reassignment_event_id)
+      .single();
+    if (eventError) throw eventError;
+    if (event.status !== "reallocated" || !event.notification_claimed_at)
+      throw new Error("A committed, claimed reassignment event is required");
+    const { data: coverageCase, error: caseError } = await this.supabaseClient
+      .from("trainer_reallocation")
+      .select("schedule_id")
+      .eq("id", event.reallocation_id)
+      .single();
+    if (caseError) throw caseError;
+    const { data: schedule, error: scheduleError } = await this.supabaseClient
+      .from("Schedule")
+      .select("id,learner_id,instructor_id,date,start_time,end_time,status")
+      .eq("id", data.schedule_id)
+      .single();
+    if (scheduleError) throw scheduleError;
+    const timeKey = (value: string) => value.split(".")[0].padEnd(8, ":00");
+    if (
+      coverageCase.schedule_id !== schedule.id ||
+      schedule.learner_id !== event.learner_id ||
+      schedule.instructor_id !== event.new_instructor_id ||
+      schedule.status !== "booked" ||
+      schedule.date !== event.new_slot?.date ||
+      timeKey(schedule.start_time) !==
+        timeKey(event.new_slot?.start_time ?? "") ||
+      timeKey(schedule.end_time) !== timeKey(event.new_slot?.end_time ?? "")
+    )
+      throw new Error(
+        "The reassigned class changed before notification delivery",
+      );
+    const learner = await this.getLearnerDetails(schedule.learner_id);
+    const { data: instructor, error: instructorError } =
+      await this.supabaseClient
+        .from("Instructor")
+        .select("id_instructor,name,phone")
+        .eq("id_instructor", schedule.instructor_id)
+        .single();
+    if (instructorError) throw instructorError;
+    if (!learner.name || !instructor.name)
+      throw new Error("Reassignment recipient names are missing");
+    return { schedule, learner, instructor };
+  }
+
   // Function to get learner details by ID
   // Template name/language/body for a message type, editable without a code
   // change: `app_settings` row `whatsapp_<key>_template` =
@@ -582,9 +836,217 @@ class HeltarMessageService {
     return data;
   }
 
+  // Phase 2.2: resolve only what the request ALREADY carries. Message types
+  // that only have a phone number (TENTATIVE_SLOTS, the *_FINAL reminders)
+  // have no learner_id/instructor_id to attribute, so they are not logged
+  // here — this never invents an id or relaxes the one-recipient rule.
+  private buildNotificationLogContext(
+    messageType: string,
+    data: Record<string, unknown>,
+  ): NotificationLogContext {
+    const scheduleId = data?.schedule_id;
+    return {
+      channel:
+        messageType === "TRAINER_COVERAGE_ESCALATION" &&
+        data.channel === "in_app"
+          ? "in_app"
+          : "whatsapp",
+      ...(messageType === "TRAINER_COVERAGE_ESCALATION"
+        ? {
+            userId: typeof data.user_id === "string" ? data.user_id : null,
+            adminId: typeof data.admin_id === "string" ? data.admin_id : null,
+            reallocationEventId:
+              typeof data.escalation_event_id === "string"
+                ? data.escalation_event_id
+                : null,
+          }
+        : {}),
+      messageType,
+      learnerId: typeof data?.learner_id === "string" ? data.learner_id : null,
+      instructorId:
+        typeof data?.instructor_id === "string" ? data.instructor_id : null,
+      relatedScheduleId:
+        typeof scheduleId === "string" || typeof scheduleId === "number"
+          ? scheduleId
+          : null,
+      payload: data,
+    };
+  }
+
   async processMessageRequest(messageType: string, data: any) {
+    const logContext = this.buildNotificationLogContext(messageType, data);
+    // A failed/skipped pending insert yields logId=null; markSent/markFailed
+    // below then no-op, so a logging problem can never block or duplicate
+    // the actual send — see createPendingNotification's own try/catch.
+    const logId = await createPendingNotification(
+      this.supabaseClient,
+      logContext,
+    );
+    try {
+      // Escalations require their unique event/channel log before any delivery.
+      // Preserve best-effort logging behavior for every existing message type.
+      if (messageType === "TRAINER_COVERAGE_ESCALATION" && !logId)
+        throw new Error("Escalation notification could not be recorded");
+      const result = await this.dispatchMessage(messageType, data);
+      await markNotificationSent(
+        this.supabaseClient,
+        logId,
+        extractProviderRef(result),
+      );
+      return result;
+    } catch (error) {
+      // The original error (and its message) is rethrown unchanged below;
+      // logging failure here must never replace or swallow it.
+      await markNotificationFailed(
+        this.supabaseClient,
+        logId,
+        sanitizeNotificationError(error),
+      );
+      throw error;
+    }
+  }
+
+  // Unchanged from the pre-Phase-2.2 processMessageRequest body (same
+  // switch, same console.error+rethrow) — only renamed so the public
+  // method above can wrap it with logging.
+  private async dispatchMessage(messageType: string, data: any) {
     try {
       switch (messageType) {
+        case "TRAINER_COVERAGE_ESCALATION": {
+          if (!["whatsapp", "in_app"].includes(data.channel))
+            throw new Error("Invalid escalation notification channel");
+          const { data: context, error } = await this.supabaseClient.rpc(
+            "trainer_escalation_notification_context",
+            { p_event_id: data.escalation_event_id },
+          );
+          if (error) throw error;
+          if (
+            !context ||
+            (context.user_id ?? null) !== (data.user_id ?? null) ||
+            (context.admin_id ?? null) !== (data.admin_id ?? null)
+          )
+            throw new Error(
+              "Escalation is unclaimed, superseded or no longer eligible",
+            );
+          // An in-app delivery is a persisted recipient-addressed log record,
+          // not a provider call or a claim that the owner has read it.
+          if (data.channel === "in_app")
+            return { success: true, inAppStored: true };
+          if (
+            Deno.env.get("TRAINER_REALLOCATION_DISABLE_NOTIFICATIONS") ===
+            "true"
+          )
+            throw new Error(
+              "WhatsApp notifications disabled in this environment",
+            );
+          if (!context.phone || !context.name)
+            throw new Error("Escalation recipient contact is missing");
+          const templateKey = (
+            {
+              1: "TRAINER_COVERAGE_ESCALATION_L1",
+              2: "TRAINER_COVERAGE_ESCALATION_L2",
+              3: "TRAINER_COVERAGE_ESCALATION_L3",
+            } as const
+          )[context.level as 1 | 2 | 3];
+          if (!templateKey)
+            throw new Error("Invalid escalation level for delivery");
+          const expected = TEMPLATES[templateKey];
+          const approved = await this.getTemplateOverride(
+            `whatsapp_${expected.name}_template`,
+          );
+          if (
+            approved?.name !== expected.name ||
+            approved.language !== expected.language ||
+            approved.content !== expected.content
+          )
+            throw new Error(
+              `Approved escalation WhatsApp template content is not configured: ${expected.name} (exact approved 6-variable body required)`,
+            );
+          // All values come from the existing service-only canonical context,
+          // never caller-provided payload, IDs or invented display fallbacks.
+          const notice = context.notification;
+          const fields = {
+            "recipient name": context.name,
+            "learner name": notice?.learner?.name,
+            "class date": notice?.affected_class?.date,
+            "class time": notice?.affected_class?.start_time,
+            "previous trainer name": notice?.previous_trainer?.name,
+            reason: notice?.escalation_reason,
+          };
+          const missing = Object.entries(fields)
+            .filter(([, value]) => typeof value !== "string" || !value.trim())
+            .map(([label]) => label);
+          if (missing.length)
+            throw new Error(
+              `Escalation WhatsApp data is missing: ${missing.join(", ")}`,
+            );
+          const date = fields["class date"];
+          const time = fields["class time"];
+          if (
+            !/^\d{4}-\d{2}-\d{2}$/.test(date) ||
+            !/^([01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,6})?)?$/.test(time)
+          )
+            throw new Error("Escalation WhatsApp class date/time is invalid");
+          return this.sendTemplate(
+            context.phone,
+            templateKey,
+            [
+              fields["recipient name"],
+              fields["learner name"],
+              formatDate(date),
+              formatTime(time),
+              fields["previous trainer name"],
+              fields.reason,
+            ],
+            `escalation-${data.escalation_event_id}`,
+            approved,
+          );
+        }
+        case "REASSIGNMENT_CUSTOMER":
+        case "REASSIGNMENT_TRAINER": {
+          const { schedule, learner, instructor } =
+            await this.getReassignmentDetails(data);
+          const customer = messageType === "REASSIGNMENT_CUSTOMER";
+          if (
+            customer
+              ? data.learner_id !== learner.id || data.instructor_id != null
+              : data.instructor_id !== instructor.id_instructor ||
+                data.learner_id != null
+          )
+            throw new Error(
+              "The notification recipient does not match the class",
+            );
+          const phone = customer ? learner.phone : instructor.phone;
+          if (typeof phone !== "string" || !phone.trim())
+            throw new Error("Reassignment recipient phone is missing");
+          const key = customer
+            ? "REASSIGNMENT_CUSTOMER"
+            : "REASSIGNMENT_TRAINER";
+          const setting = `whatsapp_${TEMPLATES[key].name}_template`;
+          const approvedTemplate = await this.getTemplateOverride(setting);
+          if (approvedTemplate?.name !== TEMPLATES[key].name)
+            throw new Error(
+              `Approved template content is not configured in app_settings: ${setting}`,
+            );
+          const date = formatDate(schedule.date);
+          const time = formatTime(schedule.start_time);
+          return this.sendTemplate(
+            phone,
+            key,
+            customer
+              ? [learner.name, date, time, instructor.name]
+              : [
+                  instructor.name,
+                  learner.name,
+                  date,
+                  time,
+                  learner.pick_up_location || "Contact Inlane",
+                ],
+            `reassignment-${data.reassignment_event_id}-${customer ? "learner" : "instructor"}`,
+            approvedTemplate,
+          );
+        }
+
         case "PAYMENT_LINK": {
           const {
             learner_id,

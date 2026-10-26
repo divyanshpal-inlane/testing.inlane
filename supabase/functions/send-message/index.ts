@@ -33,6 +33,37 @@ Deno.serve(async (req) => {
       );
     }
 
+    // These new types are emitted only by the committed Operations path,
+    // which atomically claims the audit event before entering the logger.
+    // A repeated generic frontend call must not bypass that send-once claim.
+    if (message_type === "TRAINER_COVERAGE_ESCALATION") {
+      return new Response(
+        JSON.stringify({
+          error:
+            "Escalation notifications require a committed job transition and event claim",
+        }),
+        {
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+          status: 403,
+        },
+      );
+    }
+    if (
+      message_type === "REASSIGNMENT_CUSTOMER" ||
+      message_type === "REASSIGNMENT_TRAINER"
+    ) {
+      return new Response(
+        JSON.stringify({
+          error:
+            "Reassignment notifications require a committed Operations reassignment",
+        }),
+        {
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+          status: 403,
+        },
+      );
+    }
+
     const result = await heltarMessageService.processMessageRequest(
       message_type,
       data,

@@ -62,15 +62,17 @@ import {
 import { useCurrentUser } from "@/queries/userManagement";
 
 // Map permission keys to feature configs
-const featureConfig: Record<
-  PermissionKey,
-  {
-    title: string;
-    description: string;
-    icon: typeof UserPlus;
-    link: string;
-    color: string;
-  }
+const featureConfig: Partial<
+  Record<
+    PermissionKey,
+    {
+      title: string;
+      description: string;
+      icon: typeof UserPlus;
+      link: string;
+      color: string;
+    }
+  >
 > = {
   game_analytics: {
     title: "Game Analytics",
@@ -316,6 +318,13 @@ const featureConfig: Record<
     link: "/admin/sales-dashboard",
     color: "text-cyan-500",
   },
+  trainer_coverage_view: {
+    title: "Instructor Zone Map",
+    description: "Open the existing map and Trainer Coverage learner views",
+    icon: Map,
+    link: "/admin/instructor-zone-map",
+    color: "text-indigo-500",
+  },
   instructor_zone_map: {
     title: "Instructor Zone Map",
     description: "View and edit instructor service-area polygons on a map",
@@ -436,7 +445,6 @@ export default function AdminHome() {
 
   // Get permissions based on user type
   let userPermissions: PermissionKey[] = [];
-  let isUserSuperAdmin = false;
   let isUserAdmin = false;
   let displayName = "";
 
@@ -444,7 +452,7 @@ export default function AdminHome() {
     // Team member takes precedence - use their specific permissions
     userPermissions = (currentUser?.permissions || []).filter((perm) => {
       // Validate that permission exists in featureConfig
-      const isValid = !!featureConfig[perm];
+      const isValid = !!ADMIN_PERMISSIONS[perm];
       if (!isValid) {
         console.warn(`[AdminHome] Invalid permission ignored: "${perm}"`);
       }
@@ -461,7 +469,6 @@ export default function AdminHome() {
     );
   } else if (isAdmin) {
     userPermissions = currentAdmin?.permissions || [];
-    isUserSuperAdmin = currentAdmin?.is_super_admin || false;
     isUserAdmin = currentAdmin?.is_admin || false;
     displayName = currentAdmin?.name || "Admin";
     console.log("[AdminHome] Using Admin permissions:", userPermissions);
@@ -480,7 +487,12 @@ export default function AdminHome() {
         perm !== "admin_management" &&
         perm !== "view_unmasked_phone_numbers" &&
         perm !== "view_unmasked_customer_phone_numbers" &&
-        perm !== "view_unmasked_car_numbers",
+        perm !== "view_unmasked_car_numbers" &&
+        // Coverage is still embedded in this same map, not a second module.
+        !(
+          perm === "trainer_coverage_view" &&
+          userPermissions.includes("instructor_zone_map")
+        ),
     ) // Filter out admin_management, view_unmasked_phone_numbers and view_unmasked_car_numbers
     .map((perm) => {
       const feature = featureConfig[perm];

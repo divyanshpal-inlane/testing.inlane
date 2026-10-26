@@ -26,13 +26,19 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
+import NotificationHistoryDialog from "@/components/admin/NotificationHistoryDialog";
 import BreachedSlaPanel from "@/components/instructor-zones/BreachedSlaPanel";
+import BulkReallocationWorkspace from "@/components/instructor-zones/BulkReallocationWorkspace";
 import {
   DistanceMeasure,
   type MeasureFrom,
 } from "@/components/instructor-zones/DistanceMeasure";
+import EscalationQueuePanel from "@/components/instructor-zones/EscalationQueuePanel";
 import { ServiceAreaEditor } from "@/components/instructor-zones/ServiceAreaEditor";
 import { drawServiceAreaMask } from "@/components/instructor-zones/serviceAreaMask";
+import TrainerCoveragePermissionGate, {
+  useTrainerCoveragePermissions,
+} from "@/components/instructor-zones/TrainerCoveragePermissionGate";
 import TrainerReallocationPanel, {
   type CoverageVisualization,
   fetchAffectedLearners,
@@ -419,7 +425,11 @@ export default function InstructorZoneMap() {
   );
   // One shared read/polling owner for counts and every learner panel. Never
   // display a partial roster's total as a complete learner count.
-  const learnerCoverage = useTrainerCoverage(coverageInstructorIds);
+  const coverageAccess = useTrainerCoveragePermissions();
+  // No coverage reads/polling (including cached class searches) before access.
+  const learnerCoverage = useTrainerCoverage(
+    coverageAccess.canView ? coverageInstructorIds : [],
+  );
   const coverageRows = learnerCoverage.rows;
   const learnerCountsReady =
     !rosterLoading &&
@@ -785,6 +795,16 @@ export default function InstructorZoneMap() {
   // so it is mutually exclusive with the coverage panel rather than one of
   // its TrainerLearnerView tabs - see openLearnerView()/openBreachedSla().
   const [showBreachedSla, setShowBreachedSla] = useState(false);
+  const [showEscalationQueue, setShowEscalationQueue] = useState(false);
+  const [bulkTrainer, setBulkTrainer] = useState<{
+    id: string;
+    name: string;
+  } | null>(null);
+  const [coverageEntry, setCoverageEntry] = useState<{
+    caseId: string;
+    learnerId: string;
+    scheduleId: number | null;
+  } | null>(null);
   const [coverageView, setCoverageView] =
     useState<TrainerLearnerView>("affected");
   const [coverageReplacementId, setCoverageReplacementId] = useState<
@@ -2360,6 +2380,11 @@ export default function InstructorZoneMap() {
   ]);
 
   const openLearnerView = (view: TrainerLearnerView, instructorId?: string) => {
+    if (
+      !coverageAccess.canView ||
+      (view === "no_replacement" && !coverageAccess.canEscalate)
+    )
+      return;
     if (editingId && dirty) {
       toast({
         title: "Save or discard polygon changes",
@@ -2373,6 +2398,8 @@ export default function InstructorZoneMap() {
     setMeasureOn(false);
     setMeasureFrom(null);
     setShowBreachedSla(false);
+    setShowEscalationQueue(false);
+    setCoverageEntry(null);
     setCoverageGlobal(!instructorId);
     setCoverageView(view);
     setCoverageId(instructorId ?? null);
@@ -2380,6 +2407,7 @@ export default function InstructorZoneMap() {
   };
 
   const openBreachedSla = () => {
+    if (!coverageAccess.canView) return;
     if (editingId && dirty) {
       toast({
         title: "Save or discard polygon changes",
@@ -2395,13 +2423,59 @@ export default function InstructorZoneMap() {
     setCoverageGlobal(false);
     setCoverageId(null);
     setCoverageReplacementId(null);
+    setShowEscalationQueue(false);
+    setCoverageEntry(null);
     setShowBreachedSla(true);
+  };
+
+  const openBulkReallocation = (id: string, name: string) => {
+    if (
+      !coverageAccess.canView ||
+      !coverageAccess.canReassign ||
+      serviceEditorOpen
+    )
+      return;
+    if (editingId && dirty) {
+      toast({
+        title: "Save or discard polygon changes",
+        description:
+          "Finish editing before opening Bulk Reallocate. Your unsaved area is preserved.",
+        variant: "destructive",
+      });
+      return;
+    }
+    setBulkTrainer({ id, name });
+  };
+
+  const openEscalationQueue = () => {
+    if (!coverageAccess.canView || !coverageAccess.canEscalate) return;
+    if (editingId && dirty) {
+      toast({
+        title: "Save or discard polygon changes",
+        description:
+          "Finish editing before opening Escalation Queue. Your unsaved area is preserved.",
+        variant: "destructive",
+      });
+      return;
+    }
+    if (serviceEditorOpen) return;
+    if (editingId) closeEditor();
+    setMeasureOn(false);
+    setMeasureFrom(null);
+    setCoverageGlobal(false);
+    setCoverageId(null);
+    setCoverageReplacementId(null);
+    setCoverage(null);
+    setCoverageEntry(null);
+    setShowBreachedSla(false);
+    setShowEscalationQueue(true);
   };
 
   const selectZone = (id: string, fit = true) => {
     setSelectedId(id);
     if (coverageCandidates.has(id)) setCoverageReplacementId(id);
     else if (!coverageGlobal && id !== coverageId) {
+      setCoverageEntry(null);
       setCoverageId(null);
       setCoverageReplacementId(null);
       setCoverage(null);
@@ -2420,6 +2494,7 @@ export default function InstructorZoneMap() {
       coverage.coverageStatus !== "reallocated" &&
       !sourceCanReallocate
     ) {
+      setCoverageEntry(null);
       setCoverageId(null);
       setCoverageReplacementId(null);
       setCoverage(null);
@@ -2493,6 +2568,8 @@ export default function InstructorZoneMap() {
       setCoverageReplacementId(null);
       setCoverage(null);
       setShowBreachedSla(false);
+      setShowEscalationQueue(false);
+      setCoverageEntry(null);
       setMeasureFrom({ id, name, at: home });
       setMeasureOn(true);
     },
@@ -2535,7 +2612,7 @@ export default function InstructorZoneMap() {
           the layout (menu / title / search / overflow), not the colour. Search
           lives here rather than in the sidebar so it stays reachable while the
           layer list is collapsed. */}
-      <header className="z-30 flex shrink-0 items-center gap-2 border-b bg-background px-3 py-2 shadow-sm">
+      <header className="z-30 flex shrink-0 flex-wrap items-center gap-2 border-b bg-background px-3 py-2 shadow-sm sm:flex-nowrap">
         <Button
           variant="ghost"
           size="icon"
@@ -2560,7 +2637,7 @@ export default function InstructorZoneMap() {
         </Button>
         <h1 className="shrink-0 text-lg font-bold">Instructor Service Zones</h1>
 
-        <div className="relative ml-1 flex min-w-0 max-w-xl flex-1 items-center">
+        <div className="relative ml-1 flex min-w-0 max-w-xl flex-1 items-center max-sm:order-last max-sm:basis-full">
           <Search className="pointer-events-none absolute left-2 h-4 w-4 shrink-0 text-muted-foreground" />
           <Input
             ref={setSearchInputEl}
@@ -2593,6 +2670,8 @@ export default function InstructorZoneMap() {
             Go
           </Button>
         </div>
+
+        {coverageAccess.canView && <NotificationHistoryDialog />}
 
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
@@ -2949,6 +3028,8 @@ export default function InstructorZoneMap() {
                             setCoverageReplacementId(null);
                             setCoverage(null);
                             setShowBreachedSla(false);
+                            setShowEscalationQueue(false);
+                            setCoverageEntry(null);
                           }
                           setServiceEditorOpen((v) => !v);
                         }}
@@ -3013,70 +3094,94 @@ export default function InstructorZoneMap() {
                         );
                       })}
                     </div>
-                    <div
-                      className="space-y-2 border-t pt-2"
-                      data-testid="global-learner-actions"
-                    >
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        className="w-full"
-                        data-testid="global-breached"
-                        aria-pressed={showBreachedSla && !editingId}
-                        disabled={
-                          serviceEditorOpen ||
-                          saveZone.isPending ||
-                          deleteZone.isPending
-                        }
-                        onClick={openBreachedSla}
+                    <TrainerCoveragePermissionGate permission="trainer_coverage_view">
+                      <div
+                        className="space-y-2 border-t pt-2"
+                        data-testid="global-learner-actions"
                       >
-                        Breached SLA{" "}
-                        <span className="ml-1 tabular-nums">
-                          (
-                          {learnerCountsReady
-                            ? learnerCoverage.breachedSlaCases.length
-                            : "—"}
-                          )
-                        </span>
-                      </Button>
-                      {TRAINER_LEARNER_VIEWS.map(({ value: view, label }) => (
                         <Button
-                          key={view}
                           type="button"
                           size="sm"
                           variant="outline"
                           className="w-full"
-                          data-testid={`global-${view}`}
-                          aria-pressed={
-                            coverageGlobal &&
-                            coverageView === view &&
-                            !editingId
-                          }
+                          data-testid="global-breached"
+                          aria-pressed={showBreachedSla && !editingId}
                           disabled={
                             serviceEditorOpen ||
                             saveZone.isPending ||
                             deleteZone.isPending
                           }
-                          onClick={() => openLearnerView(view)}
+                          onClick={openBreachedSla}
                         >
-                          {label}{" "}
+                          Breached SLA{" "}
                           <span className="ml-1 tabular-nums">
                             (
-                            {learnerCountsReady &&
-                            (!(
-                              view === "pending" || view === "no_replacement"
-                            ) ||
-                              (!learnerCoverage.isLoading &&
-                                !learnerCoverage.error &&
-                                !learnerCoverage.hasUnverifiedClasses))
-                              ? learnerCounts[view]
+                            {learnerCountsReady
+                              ? learnerCoverage.breachedSlaCases.length
                               : "—"}
                             )
                           </span>
                         </Button>
-                      ))}
-                    </div>
+                        {coverageAccess.canEscalate && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="w-full"
+                            data-testid="global-escalation-queue"
+                            aria-pressed={showEscalationQueue && !editingId}
+                            disabled={
+                              serviceEditorOpen ||
+                              saveZone.isPending ||
+                              deleteZone.isPending
+                            }
+                            onClick={openEscalationQueue}
+                          >
+                            Escalation Queue
+                          </Button>
+                        )}
+                        {TRAINER_LEARNER_VIEWS.filter(
+                          ({ value }) =>
+                            value !== "no_replacement" ||
+                            coverageAccess.canEscalate,
+                        ).map(({ value: view, label }) => (
+                          <Button
+                            key={view}
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            className="w-full"
+                            data-testid={`global-${view}`}
+                            aria-pressed={
+                              coverageGlobal &&
+                              coverageView === view &&
+                              !editingId
+                            }
+                            disabled={
+                              serviceEditorOpen ||
+                              saveZone.isPending ||
+                              deleteZone.isPending
+                            }
+                            onClick={() => openLearnerView(view)}
+                          >
+                            {label}{" "}
+                            <span className="ml-1 tabular-nums">
+                              (
+                              {learnerCountsReady &&
+                              (!(
+                                view === "pending" || view === "no_replacement"
+                              ) ||
+                                (!learnerCoverage.isLoading &&
+                                  !learnerCoverage.error &&
+                                  !learnerCoverage.hasUnverifiedClasses))
+                                ? learnerCounts[view]
+                                : "—"}
+                              )
+                            </span>
+                          </Button>
+                        ))}
+                      </div>
+                    </TrainerCoveragePermissionGate>
                     {showMarkers ? (
                       <div className="flex items-center justify-between gap-2">
                         <label
@@ -3516,7 +3621,27 @@ export default function InstructorZoneMap() {
             </div>
           ) : null}
 
-          {showBreachedSla && !editingId ? (
+          {coverageAccess.canView && showEscalationQueue && !editingId ? (
+            <div hidden={!!coverageEntry}>
+              <EscalationQueuePanel
+                onClose={() => {
+                  setShowEscalationQueue(false);
+                  setCoverageEntry(null);
+                }}
+                onOpenCoverage={(row) => {
+                  openLearnerView("affected", row.source_instructor_id);
+                  setCoverageEntry({
+                    caseId: row.id,
+                    learnerId: row.learner_id,
+                    scheduleId: row.schedule_id,
+                  });
+                  setShowEscalationQueue(true);
+                }}
+              />
+            </div>
+          ) : null}
+
+          {coverageAccess.canView && showBreachedSla && !editingId ? (
             <BreachedSlaPanel
               cases={learnerCoverage.breachedSlaCases}
               isLoading={learnerCoverage.isDiscoveryLoading}
@@ -3526,9 +3651,12 @@ export default function InstructorZoneMap() {
             />
           ) : null}
 
-          {(coverageGlobal || coverageId) && !editingId ? (
+          {coverageAccess.canView &&
+          (coverageGlobal || coverageId) &&
+          !editingId ? (
             <TrainerReallocationPanel
-              key={`${coverageGlobal ? "global" : coverageId}:${coverageView}`}
+              key={`${coverageGlobal ? "global" : coverageId}:${coverageView}:${coverageEntry?.caseId ?? ""}`}
+              initialCase={coverageEntry ?? undefined}
               instructorId={coverageGlobal ? undefined : coverageId!}
               instructorIds={coverageGlobal ? coverageInstructorIds : undefined}
               instructorRoster={instructors}
@@ -3547,9 +3675,26 @@ export default function InstructorZoneMap() {
                 setCoverageGlobal(false);
                 setCoverageId(null);
                 setCoverageReplacementId(null);
+                setCoverageEntry(null);
+                if (showEscalationQueue) {
+                  void queryClient.invalidateQueries({
+                    queryKey: ["trainer-escalation-queue"],
+                  });
+                  void queryClient.invalidateQueries({
+                    queryKey: ["trainer-escalation-case"],
+                  });
+                }
               }}
             />
           ) : null}
+
+          {bulkTrainer && (
+            <BulkReallocationWorkspace
+              trainerId={bulkTrainer.id}
+              trainerName={bulkTrainer.name}
+              onClose={() => setBulkTrainer(null)}
+            />
+          )}
 
           {selectedCard ? (
             <div
@@ -3637,7 +3782,8 @@ export default function InstructorZoneMap() {
                   {selectedCard.hasZone ? "Edit points" : "Draw area"}
                 </Button>
               </div>
-              {!coverageGlobal &&
+              {coverageAccess.canView &&
+                !coverageGlobal &&
                 selectedCard.status === "active" &&
                 !selectedIsCandidate &&
                 selectedCoverage.isFetching &&
@@ -3646,7 +3792,8 @@ export default function InstructorZoneMap() {
                     Checking affected lessons…
                   </p>
                 )}
-              {!coverageGlobal &&
+              {coverageAccess.canView &&
+                !coverageGlobal &&
                 selectedCard.status === "active" &&
                 !selectedIsCandidate &&
                 selectedCoverage.error &&
@@ -3663,50 +3810,75 @@ export default function InstructorZoneMap() {
                     </Button>
                   </div>
                 )}
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                className="mt-2 w-full"
-                data-testid="info-card-affected-learners"
-                aria-pressed={
-                  !coverageGlobal &&
-                  coverageId === selectedCard.instructorId &&
-                  !editingId
-                }
-                disabled={
-                  serviceEditorOpen ||
-                  saveZone.isPending ||
-                  deleteZone.isPending
-                }
-                title={
-                  editingId
-                    ? dirty
-                      ? "Save or discard your polygon changes before opening learner views"
-                      : "Close the unchanged polygon editor and open the learner view"
-                    : undefined
-                }
-                onClick={() =>
-                  openLearnerView("affected", selectedCard.instructorId)
-                }
-              >
-                Affected Learners{" "}
-                <span className="ml-1 tabular-nums">
-                  (
-                  {selectedCoverage.data && !selectedCoverage.error
-                    ? countCoverageLearners(
-                        coverageRows.filter(
-                          (row) =>
-                            row.context.instructor.id_instructor ===
-                            selectedCard.instructorId,
-                        ),
-                        "affected",
+              {coverageAccess.canView && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="mt-2 w-full"
+                  data-testid="info-card-affected-learners"
+                  aria-pressed={
+                    !coverageGlobal &&
+                    coverageId === selectedCard.instructorId &&
+                    !editingId
+                  }
+                  disabled={
+                    serviceEditorOpen ||
+                    saveZone.isPending ||
+                    deleteZone.isPending
+                  }
+                  title={
+                    editingId
+                      ? dirty
+                        ? "Save or discard your polygon changes before opening learner views"
+                        : "Close the unchanged polygon editor and open the learner view"
+                      : undefined
+                  }
+                  onClick={() =>
+                    openLearnerView("affected", selectedCard.instructorId)
+                  }
+                >
+                  Affected Learners{" "}
+                  <span className="ml-1 tabular-nums">
+                    (
+                    {selectedCoverage.data && !selectedCoverage.error
+                      ? countCoverageLearners(
+                          coverageRows.filter(
+                            (row) =>
+                              row.context.instructor.id_instructor ===
+                              selectedCard.instructorId,
+                          ),
+                          "affected",
+                        )
+                      : "—"}
+                    )
+                  </span>
+                </Button>
+              )}
+              {coverageAccess.canView &&
+                coverageAccess.canReassign &&
+                selectedCard.canReallocate && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="mt-2 w-full"
+                    data-testid="info-card-bulk-reallocate"
+                    disabled={
+                      serviceEditorOpen ||
+                      saveZone.isPending ||
+                      deleteZone.isPending
+                    }
+                    onClick={() =>
+                      openBulkReallocation(
+                        selectedCard.instructorId,
+                        selectedCard.name,
                       )
-                    : "—"}
-                  )
-                </span>
-              </Button>
-              {editingId && (
+                    }
+                  >
+                    Bulk Reallocate
+                  </Button>
+                )}
+              {coverageAccess.canView && editingId && (
                 <p className="mt-1 text-xs text-muted-foreground">
                   {dirty
                     ? `Save or discard changes to ${editingName} first.`

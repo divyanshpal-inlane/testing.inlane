@@ -222,6 +222,33 @@ export const ADMIN_PERMISSIONS = {
       "Search instructors by name or location and see live 30-min free-slot availability",
     route: "/admin/sales-dashboard",
   },
+  trainer_coverage_view: {
+    key: "trainer_coverage_view",
+    label: "Trainer Coverage — View",
+    description:
+      "View Trainer Coverage, trainer search and affected learner queues",
+    route: "/admin/trainer-coverage",
+  },
+  trainer_coverage_reassign: {
+    key: "trainer_coverage_reassign",
+    label: "Trainer Coverage — Reassign",
+    description:
+      "Reassign or reschedule individual coverage classes; future bulk reallocation",
+    route: "/admin/trainer-coverage/reassign",
+  },
+  trainer_coverage_escalations: {
+    key: "trainer_coverage_escalations",
+    label: "Trainer Coverage — Escalations",
+    description: "View and resolve the existing coverage escalation queue",
+    route: "/admin/trainer-coverage/escalations",
+  },
+  trainer_coverage_config: {
+    key: "trainer_coverage_config",
+    label: "Trainer Coverage — Configuration",
+    description:
+      "Edit coverage matching, SLA configuration and escalation thresholds",
+    route: "/admin/trainer-coverage/config",
+  },
   instructor_zone_map: {
     key: "instructor_zone_map",
     label: "Instructor Zone Map",

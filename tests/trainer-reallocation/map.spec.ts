@@ -135,6 +135,13 @@ async function mockedMap(
       name: string;
       coordinates: typeof ring;
     }[],
+    coveragePermissions = [
+      "trainer_coverage_view",
+      "trainer_coverage_reassign",
+      "trainer_coverage_escalations",
+      "trainer_coverage_config",
+    ],
+    superAdmin = false,
     empty = false,
     getSearchEmpty = (() => empty) as (scheduleId: number) => boolean,
     marketSearchComplete = true,
@@ -397,6 +404,18 @@ async function mockedMap(
   // Never let any backend or Google Maps request reach the network.
   await page.route("**/*", async (route) => {
     const url = new URL(route.request().url());
+    if (url.pathname.endsWith("/auth/v1/user"))
+      return route.fulfill({
+        json: {
+          id: "30000000-0000-4000-8000-000000000001",
+          phone: "919999999999",
+          user_metadata: { user_role: "admin" },
+        },
+      });
+    if (url.pathname.endsWith("/functions/v1/get-current-user"))
+      return route.fulfill({
+        json: { success: false, error: "Synthetic admin is not a team member" },
+      });
     if (url.pathname.includes("/functions/v1/trainer-reallocation")) {
       const body = route.request().postDataJSON();
       const handle = async (
@@ -777,6 +796,26 @@ async function mockedMap(
       if (route.request().method() !== "GET")
         throw new Error("Unexpected direct database write");
       const table = url.pathname.split("/").pop();
+      if (table === "Admin")
+        return route.fulfill({
+          json: [
+            {
+              id: "30000000-0000-4000-8000-000000000001",
+              name: "Synthetic admin",
+              phone: "919999999999",
+              is_admin: true,
+              is_super_admin: superAdmin,
+            },
+          ],
+        });
+      if (table === "admin_permissions")
+        return route.fulfill({
+          json: [
+            ...coveragePermissions,
+            "schedule_management",
+            "instructor_zone_map",
+          ].map((permission) => ({ permission })),
+        });
       if (table === "Instructor" && rosterFailure)
         return route.fulfill({
           status: 503,
@@ -5519,6 +5558,519 @@ test("Reallocated has retryable read errors instead of treating failed reads as 
   await expect(panel.getByTestId("trainer-learner-row")).toHaveCount(0);
 });
 
+test("coverage permission foundation: direct map URL denies coverage but preserves ordinary polygon access", async ({
+  page,
+}) => {
+  const requests = await mockedMap(page, { coveragePermissions: [] });
+  await expect(page).toHaveURL(/\/admin\/instructor-zone-map$/);
+  await expect(page.getByText("Access Denied", { exact: true })).toBeVisible();
+  await expect(page.getByTestId("global-learner-actions")).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "Notification History", exact: true }),
+  ).toHaveCount(0);
+  await page.locator('button[title="Zoom to Unavailable"]').click();
+  await expect(page.getByTestId("info-card-affected-learners")).toHaveCount(0);
+  await expect(
+    page.getByLabel("Edit Unavailable service area", { exact: true }),
+  ).toBeVisible();
+  expect(requests).toHaveLength(0);
+});
+
+test("coverage permission foundation: view-only admin can read queues but cannot mount reassignment actions", async ({
+  page,
+}) => {
+  const requests = await mockedMap(page, {
+    coveragePermissions: ["trainer_coverage_view"],
+  });
+  await selectLearner(page);
+  const panel = page.getByRole("region", {
+    name: "Reallocation Pending",
+    exact: true,
+  });
+  await expect(
+    panel.getByText("Eligible Replacement Instructors", { exact: true }),
+  ).toBeVisible();
+  await expect(panel.getByText("Access Denied", { exact: true })).toBeVisible();
+  await expect(
+    panel.getByRole("button", { name: "Reschedule Class", exact: true }),
+  ).toHaveCount(0);
+  await expect(page.getByTestId("global-no_replacement")).toHaveCount(0);
+  expect(writesOf(requests)).toHaveLength(0);
+});
+
+test("coverage permission foundation: reassign capability admits the existing reschedule screen", async ({
+  page,
+}) => {
+  await mockedMap(page, {
+    coveragePermissions: ["trainer_coverage_view", "trainer_coverage_reassign"],
+  });
+  await selectLearner(page);
+  const panel = page.getByRole("region", {
+    name: "Reallocation Pending",
+    exact: true,
+  });
+  await expect(
+    panel.getByRole("button", { name: "Reschedule Class", exact: true }),
+  ).toBeVisible();
+  await expect(
+    panel.getByRole("button", { name: "Reschedule Class", exact: true }),
+  ).toBeDisabled();
+});
+
+test("coverage permission foundation: escalation capability admits existing resolution independently of normal reassignment", async ({
+  page,
+}) => {
+  const requests = await escalatedMap(page, {
+    coveragePermissions: [
+      "trainer_coverage_view",
+      "trainer_coverage_escalations",
+    ],
+    overrideCandidates: [nearOverride],
+  });
+  await selectLearner(page, "No Replacement Found");
+  const resolution = page.getByTestId("escalation-resolution");
+  await expect(resolution).toBeVisible();
+  await expect(
+    resolution.getByRole("button", { name: "Confirm Manual Override" }),
+  ).toBeDisabled();
+  expect(requests.some((r) => r.action === "overrideSearch")).toBe(true);
+  expect(writesOf(requests)).toHaveLength(0);
+});
+
+test("coverage permission foundation: super admin bypasses all four keys", async ({
+  page,
+}) => {
+  await mockedMap(page, { coveragePermissions: [], superAdmin: true });
+  await expect(page.getByTestId("global-no_replacement")).toBeVisible();
+  await selectLearner(page);
+  await expect(
+    page.getByRole("button", { name: "Reschedule Class", exact: true }),
+  ).toBeVisible();
+});
+
+for (const path of [
+  "/admin/trainer-coverage",
+  "/admin/trainer-coverage/reassign",
+  "/admin/trainer-coverage/escalations",
+  "/admin/trainer-coverage/config",
+]) {
+  test(`coverage permission foundation: reserved route ${path} does not invent a future screen`, async ({
+    page,
+  }) => {
+    await mockedMap(page, { coveragePermissions: [] });
+    await page.goto(path);
+    await expect(
+      page.getByRole("heading", { name: "Page not found", exact: true }),
+    ).toBeVisible();
+    await expect(page.getByTestId("global-learner-actions")).toHaveCount(0);
+  });
+}
+
+test("notification history overlay opens in the map header and preserves search, selection and map instance", async ({
+  page,
+}) => {
+  const requests = await mockedMap(page, { active: true });
+  const historyReads: Record<string, unknown>[] = [];
+  const records = Array.from({ length: 31 }, (_, index) => ({
+    id: `history-${index}`,
+    learner_id: index % 2 === 0 ? learnerId : null,
+    instructor_id: index % 2 === 1 ? replacement : null,
+    learner:
+      index % 2 === 0 ? { id: learnerId, name: "History learner" } : null,
+    instructor:
+      index % 2 === 1
+        ? { id_instructor: replacement, name: "History trainer" }
+        : null,
+    message_type:
+      index % 2 === 0 ? "REASSIGNMENT_CUSTOMER" : "REASSIGNMENT_TRAINER",
+    channel: "whatsapp",
+    related_schedule_id: 101,
+    schedule: {
+      id: 101,
+      date: oldSlot.date,
+      start_time: oldSlot.start_time,
+      end_time: oldSlot.end_time,
+    },
+    status: ["pending", "sent", "failed"][index % 3],
+    created_at: "2030-01-01T10:00:00Z",
+    sent_at: index % 3 === 1 ? "2030-01-01T10:01:00Z" : null,
+    error_message: index % 3 === 2 ? "Synthetic provider failure" : null,
+    provider_ref: index % 3 === 1 ? "synthetic-history-reference" : null,
+  }));
+  await page.route("**/functions/v1/notification-history", async (route) => {
+    expect(route.request().method()).toBe("POST");
+    const body = route.request().postDataJSON();
+    historyReads.push(body);
+    const rows = records.filter(
+      (row) =>
+        (body.status === "all" || row.status === body.status) &&
+        (body.recipient === "all" ||
+          (body.recipient === "learner"
+            ? row.learner_id
+            : row.instructor_id)) &&
+        (!body.search ||
+          (row.learner?.name ?? row.instructor?.name ?? "").includes(
+            body.search,
+          )),
+    );
+    await route.fulfill({
+      json: {
+        rows: rows.slice(body.page * 25, body.page * 25 + 25),
+        page: body.page,
+        page_size: 25,
+        has_next: rows.length > body.page * 25 + 25,
+      },
+    });
+  });
+  const trigger = page.getByRole("button", {
+    name: "Notification History",
+    exact: true,
+  });
+  await expect(
+    page
+      .locator("header")
+      .getByRole("button", { name: "Notification History", exact: true }),
+  ).toBeVisible();
+  expect(historyReads).toHaveLength(0);
+  await page
+    .getByLabel("Filter instructors", { exact: true })
+    .fill("Unavailable");
+  await page.locator('button[title="Zoom to Unavailable"]').click();
+  await page
+    .getByLabel("Search an address", { exact: true })
+    .fill("12.02, 77.01");
+  const originalMap = await page.evaluateHandle(() => window.__coverageMap);
+  const addressBox = await page
+    .getByLabel("Search an address", { exact: true })
+    .boundingBox();
+  const buttonBox = await trigger.boundingBox();
+  expect(buttonBox!.x).toBeGreaterThanOrEqual(
+    addressBox!.x + addressBox!.width,
+  );
+  await trigger.click();
+  const dialog = page.getByRole("dialog", {
+    name: "Notification History",
+    exact: true,
+  });
+  await expect(dialog.getByRole("table")).toBeVisible();
+  await expect(
+    dialog.getByLabel("Notification history viewer", { exact: true }),
+  ).toHaveCount(1);
+  await expect(dialog.locator("tbody tr")).toHaveCount(25);
+  for (const label of [
+    "Message type",
+    "Recipient",
+    "Related class (IST)",
+    "Status",
+    "Created (IST)",
+    "Sent (IST)",
+    "Error",
+    "Provider reference",
+  ])
+    await expect(
+      dialog.getByRole("columnheader", { name: label, exact: true }),
+    ).toBeVisible();
+  await expect(
+    dialog.getByText("Synthetic provider failure", { exact: true }).first(),
+  ).toBeVisible();
+  await expect(
+    dialog.getByText("synthetic-history-reference", { exact: true }).first(),
+  ).toBeVisible();
+  await dialog.getByRole("button", { name: "Next", exact: true }).click();
+  await expect(dialog.locator("tbody tr")).toHaveCount(6);
+  await dialog.getByLabel("Status", { exact: true }).selectOption("failed");
+  await expect(dialog.locator("tbody tr")).toHaveCount(10);
+  await dialog
+    .getByLabel("Recipient type", { exact: true })
+    .selectOption("instructor");
+  await expect(dialog.locator("tbody tr")).toHaveCount(5);
+  await dialog
+    .getByLabel("Learner or instructor name, ID or phone", { exact: true })
+    .fill("History trainer");
+  await dialog.getByRole("button", { name: "Search", exact: true }).click();
+  await expect.poll(() => historyReads.at(-1)?.search).toBe("History trainer");
+  await dialog.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(dialog).toBeHidden();
+  await expect(trigger).toBeFocused();
+  await expect(page).toHaveURL(/\/admin\/instructor-zone-map$/);
+  await expect(
+    page.getByLabel("Search an address", { exact: true }),
+  ).toHaveValue("12.02, 77.01");
+  await expect(
+    page.getByLabel("Filter instructors", { exact: true }),
+  ).toHaveValue("Unavailable");
+  await expect(page.getByTestId("info-card")).toContainText("Unavailable");
+  expect(
+    await page.evaluate(
+      (original) => window.__coverageMap === original,
+      originalMap,
+    ),
+  ).toBe(true);
+  expect(
+    requests.every((r) =>
+      ["affected", "affectedBatch"].includes(String(r.action)),
+    ),
+  ).toBe(true);
+  expect(historyReads.every((body) => !Object.hasOwn(body, "action"))).toBe(
+    true,
+  );
+});
+
+test("notification history overlay preserves unsaved polygon points and undo history", async ({
+  page,
+}) => {
+  const requests = await mockedMap(page, { blankInstructor: true });
+  await page.route("**/functions/v1/notification-history", (route) =>
+    route.fulfill({
+      json: { rows: [], page: 0, page_size: 25, has_next: false },
+    }),
+  );
+  await page
+    .getByLabel("Draw Hari_Janeesh service area", { exact: true })
+    .click();
+  await expect
+    .poll(() => page.evaluate(() => typeof window.__coverageMapClick))
+    .toBe("function");
+  await page.evaluate(() => window.__coverageMapClick?.(12.01, 77.01));
+  await expect(page.getByTestId("zone-undo")).toBeEnabled();
+  await expect(page.getByTestId("zone-edit-discard")).toBeEnabled();
+  await page
+    .getByRole("button", { name: "Notification History", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog", {
+    name: "Notification History",
+    exact: true,
+  });
+  await expect(
+    dialog.getByText("No notifications match these filters.", { exact: true }),
+  ).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(
+    page.getByText("Editing service area — Hari_Janeesh", { exact: true }),
+  ).toBeVisible();
+  await expect(page.getByTestId("zone-edit-discard")).toBeEnabled();
+  await expect(page.getByTestId("zone-undo")).toBeEnabled();
+  await page.getByTestId("zone-undo").click();
+  await expect(page.getByTestId("zone-undo")).toBeDisabled();
+  expect(
+    requests.every((r) =>
+      ["affected", "affectedBatch", "search"].includes(String(r.action)),
+    ),
+    JSON.stringify(requests),
+  ).toBe(true);
+});
+
+test("notification history filters retain rows and keep modal geometry and scroll stable through delayed and empty results", async ({
+  page,
+}) => {
+  await mockedMap(page, { active: true });
+  const records = Array.from({ length: 31 }, (_, index) => ({
+    id: `stable-history-${index}`,
+    learner_id: index === 1 ? null : learnerId,
+    instructor_id: index === 1 ? replacement : null,
+    learner: index === 1 ? null : { id: learnerId, name: "History learner" },
+    instructor:
+      index === 1
+        ? { id_instructor: replacement, name: "History trainer" }
+        : null,
+    message_type:
+      index === 1 ? "REASSIGNMENT_TRAINER" : "REASSIGNMENT_CUSTOMER",
+    channel: "whatsapp",
+    related_schedule_id: 101,
+    schedule: {
+      id: 101,
+      date: oldSlot.date,
+      start_time: oldSlot.start_time,
+      end_time: oldSlot.end_time,
+    },
+    status: index === 2 ? "failed" : index === 1 ? "sent" : "pending",
+    created_at: "2030-01-01T10:00:00Z",
+    sent_at: null,
+    error_message: index === 2 ? "Synthetic provider failure" : null,
+    provider_ref: null,
+  }));
+  let delay = false,
+    pending = 0;
+  let complete = () => {};
+  await page.route("**/functions/v1/notification-history", async (route) => {
+    const body = route.request().postDataJSON();
+    if (delay) {
+      pending++;
+      await new Promise<void>((resolve) => {
+        complete = resolve;
+      });
+      pending--;
+    }
+    const filtered = records.filter(
+      (row) =>
+        (body.status === "all" || row.status === body.status) &&
+        (body.recipient === "all" ||
+          (body.recipient === "learner" ? row.learner_id : row.instructor_id)),
+    );
+    await route.fulfill({
+      json: {
+        rows: filtered.slice(0, 25),
+        page: 0,
+        page_size: 25,
+        has_next: filtered.length > 25,
+      },
+    });
+  });
+  await page
+    .getByRole("button", { name: "Notification History", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog", {
+    name: "Notification History",
+    exact: true,
+  });
+  const results = dialog.getByRole("region", {
+    name: "Notification results",
+    exact: true,
+  });
+  await expect(dialog.locator("tbody tr")).toHaveCount(25);
+  await page.evaluate(() => document.fonts.ready);
+  await results.evaluate((element) => {
+    element.scrollTop = 80;
+  });
+  const originalDialog = await dialog.elementHandle();
+  const originalResults = await results.elementHandle();
+  const originalTable = await dialog.getByRole("table").elementHandle();
+  const frame = () =>
+    page.evaluate(() => {
+      const modal = document.querySelector<HTMLElement>('[role="dialog"]')!;
+      const viewer = document.querySelector<HTMLElement>(
+        '[aria-label="Notification history viewer"]',
+      )!;
+      const region = document.querySelector<HTMLElement>(
+        '[aria-label="Notification results"]',
+      )!;
+      const bounds = (element: HTMLElement) => {
+        const { x, y, width, height } = element.getBoundingClientRect();
+        return { x, y, width, height };
+      };
+      return {
+        modal: bounds(modal),
+        results: bounds(region),
+        resultWidth: region.clientWidth,
+        status: bounds(document.getElementById("status-filter")!),
+        recipient: bounds(document.getElementById("recipient-filter")!),
+        windowScroll: [window.scrollX, window.scrollY],
+        modalScroll: modal.scrollTop,
+        viewerScroll: viewer.scrollTop,
+      };
+    });
+  try {
+    for (const [label, value, oldCount, newCount] of [
+      ["Status", "failed", 25, 1],
+      ["Recipient type", "instructor", 1, 0],
+    ] as const) {
+      const control = dialog.getByLabel(label, { exact: true });
+      await control.focus();
+      const before = await frame();
+      const scroll = await results.evaluate((element) => element.scrollTop);
+      delay = true;
+      await control.selectOption(value);
+      await expect.poll(() => pending).toBe(1);
+      await expect(
+        dialog.getByText("Updating history…", { exact: true }),
+      ).toBeVisible();
+      await expect(dialog.locator("tbody tr")).toHaveCount(oldCount);
+      await expect(
+        dialog.getByText("Loading notification history…", { exact: true }),
+      ).toHaveCount(0);
+      await expect(
+        dialog.getByRole("navigation", {
+          name: "Notification history pages",
+          exact: true,
+        }),
+      ).toBeVisible();
+      expect(await frame()).toEqual(before);
+      expect(await results.evaluate((element) => element.scrollTop)).toBe(
+        scroll,
+      );
+      expect(
+        await dialog.evaluate(
+          (element, original) => element === original,
+          originalDialog,
+        ),
+      ).toBe(true);
+      expect(
+        await results.evaluate(
+          (element, original) => element === original,
+          originalResults,
+        ),
+      ).toBe(true);
+      expect(
+        await dialog
+          .getByRole("table")
+          .evaluate((element, original) => element === original, originalTable),
+      ).toBe(true);
+      await expect(control).toBeFocused();
+      delay = false;
+      complete();
+      await expect(
+        dialog.getByText("Updating history…", { exact: true }),
+      ).toHaveCount(0);
+      await expect(dialog.locator("tbody tr")).toHaveCount(newCount);
+      if (newCount === 0)
+        await expect(
+          dialog.getByText("No notifications match these filters.", {
+            exact: true,
+          }),
+        ).toBeVisible();
+      expect(await frame()).toEqual(before);
+      expect(
+        await dialog.evaluate(
+          (element, original) => element === original,
+          originalDialog,
+        ),
+      ).toBe(true);
+      await expect(control).toBeFocused();
+    }
+  } finally {
+    delay = false;
+    complete();
+  }
+  await expect(page).toHaveURL(/\/admin\/instructor-zone-map$/);
+});
+
+test("notification history overlay fits mobile and denies unauthorized reads without leaving the map", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await mockedMap(page);
+  await page.route("**/functions/v1/notification-history", (route) =>
+    route.fulfill({
+      status: 403,
+      json: { error: "Trainer Operations access required" },
+    }),
+  );
+  const trigger = page.getByRole("button", {
+    name: "Notification History",
+    exact: true,
+  });
+  await expect(trigger).toBeInViewport();
+  await expect(
+    page.getByLabel("Search an address", { exact: true }),
+  ).toBeInViewport();
+  await trigger.click();
+  const dialog = page.getByRole("dialog", {
+    name: "Notification History",
+    exact: true,
+  });
+  await expect(dialog.getByRole("alert")).toContainText(
+    "Trainer Operations access required",
+  );
+  await expect(dialog.getByRole("table")).toHaveCount(0);
+  const bounds = await dialog.boundingBox();
+  expect(bounds!.x).toBeGreaterThanOrEqual(0);
+  expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(390);
+  await page.mouse.click(2, 2);
+  await expect(dialog).toBeHidden();
+  await expect(page).toHaveURL(/\/admin\/instructor-zone-map$/);
+});
+
 test("global views surface roster failures instead of claiming there are no learners", async ({
   page,
 }) => {
@@ -5536,4 +6088,201 @@ test("global views surface roster failures instead of claiming there are no lear
     panel.getByRole("button", { name: "Retry", exact: true }),
   ).toBeVisible();
   await expect(panel.getByText(/No pending-response/)).toHaveCount(0);
+});
+
+// Phase 3.4: actual map/component integration; all API reads intercepted.
+test("escalation queue integration preserves the map and opens the existing selected coverage case", async ({
+  page,
+}) => {
+  const id = "30000000-0000-4000-8000-000000000070";
+  await mockedMap(page, {
+    queueCases: [
+      {
+        id,
+        schedule_id: oldSlot.id,
+        status: "pending",
+        escalation_reason: null,
+      },
+    ],
+  });
+  const row = {
+    id,
+    learner_id: learnerId,
+    learner_name: learner.name,
+    source_instructor_id: source,
+    previous_trainer_name: "Unavailable",
+    schedule_id: oldSlot.id,
+    class_date: oldSlot.date,
+    start_time: oldSlot.start_time,
+    end_time: oldSlot.end_time,
+    class_status: "booked",
+    level: 2,
+    owner: { name: "Configured Austin", role: "Operations Manager" },
+    status: "pending",
+    unresolved: true,
+    no_replacement: false,
+    reason: "Existing canonical case",
+    created_at: "2029-12-30T00:00:00Z",
+    age_seconds: 200000,
+    escalated_to_level_at: "2030-01-01T00:00:00Z",
+    next_level: 3,
+    next_due_at: "2030-01-01T00:00:00Z",
+    next_due_seconds: -1000,
+  };
+  const reads: Record<string, unknown>[] = [];
+  await page.route("**/functions/v1/trainer-reallocation", async (route) => {
+    const body = route.request().postDataJSON();
+    if (!["escalationQueue", "escalationCase"].includes(body.action))
+      return route.fallback();
+    reads.push(body);
+    await route.fulfill({
+      json:
+        body.action === "escalationCase"
+          ? { row, can_resolve: false, schedule: oldSlot }
+          : {
+              rows: [row],
+              page: 0,
+              page_size: 25,
+              has_next: false,
+              level: body.level,
+              evaluated_at: "2030-01-01T00:00:00Z",
+            },
+    });
+  });
+  await page
+    .getByLabel("Search an address", { exact: true })
+    .fill("12.02, 77.01");
+  const originalMap = await page.evaluateHandle(() => window.__coverageMap);
+  await page.getByTestId("global-escalation-queue").click();
+  await expect(page.getByTestId("escalation-queue-case")).toHaveCount(1);
+  await expect(
+    page.getByText("Configured Austin · Operations Manager", { exact: true }),
+  ).toBeVisible();
+  await page.getByLabel("Escalation level", { exact: true }).selectOption("l2");
+  await expect.poll(() => reads.at(-1)?.level).toBe("l2");
+  await page.getByRole("button", { name: "Review case", exact: true }).click();
+  await expect(page.getByTestId("escalation-case-review")).toBeVisible();
+  await page
+    .getByRole("button", {
+      name: "Open existing coverage workflow",
+      exact: true,
+    })
+    .click();
+  await expect(page.getByTestId("escalation-queue-panel")).toBeHidden();
+  await expect(page.getByTestId("trainer-reallocation-content")).toBeVisible();
+  await expect(page.getByTestId("trainer-reallocation-content")).toContainText(
+    "Current trainer",
+  );
+  await expect(
+    page.getByLabel("Search an address", { exact: true }),
+  ).toHaveValue("12.02, 77.01");
+  expect(
+    await page.evaluate(
+      (original) => window.__coverageMap === original,
+      originalMap,
+    ),
+  ).toBe(true);
+  await expect(page).toHaveURL(/\/admin\/instructor-zone-map$/);
+  await page
+    .getByRole("button", { name: "Close Affected Learners", exact: true })
+    .click();
+  await expect(page.getByTestId("escalation-queue-panel")).toBeVisible();
+  await expect(
+    page.getByLabel("Escalation level", { exact: true }),
+  ).toHaveValue("l2");
+});
+test("escalation queue integration denies a view-only admin without fetching queue data", async ({
+  page,
+}) => {
+  const requests = await mockedMap(page, {
+    coveragePermissions: ["trainer_coverage_view"],
+  });
+  await expect(page.getByTestId("global-affected")).toBeVisible();
+  await expect(page.getByTestId("global-escalation-queue")).toHaveCount(0);
+  expect(
+    requests.some((r) =>
+      ["escalationQueue", "escalationCase"].includes(String(r.action)),
+    ),
+  ).toBe(false);
+  await expect(
+    page.getByRole("button", { name: "Notification History", exact: true }),
+  ).toBeVisible();
+});
+
+test("bulk reallocation entry: selected trainer opens one multi-learner workspace and commits through existing actions without remounting the map", async ({
+  page,
+}) => {
+  const requests = await mockedMap(page, { learnerCount: 3 });
+  await page.locator('button[title="Zoom to Unavailable"]').click();
+  await page
+    .getByLabel("Search an address", { exact: true })
+    .fill("12.02, 77.01");
+  const map = await page.evaluateHandle(() => window.__coverageMap);
+  await page.getByTestId("info-card-bulk-reallocate").click();
+  const dialog = page.getByRole("dialog", {
+    name: "Bulk Reallocate — Unavailable",
+    exact: true,
+  });
+  await expect(dialog.getByTestId("bulk-row")).toHaveCount(3);
+  await expect(dialog.getByTestId("bulk-suggestion")).toHaveCount(3);
+  await dialog
+    .getByLabel("Shared reassignment reason")
+    .fill("Reviewed multiple learners for this trainer");
+  await dialog
+    .getByRole("button", {
+      name: "Apply reason to unfinished rows",
+      exact: true,
+    })
+    .click();
+  await dialog
+    .getByRole("button", { name: "Confirm all valid row choices", exact: true })
+    .click();
+  await dialog
+    .getByRole("button", {
+      name: "Review selected assignments (3)",
+      exact: true,
+    })
+    .click();
+  await expect(dialog.getByTestId("bulk-reviewed-row")).toHaveCount(3);
+  await dialog
+    .getByRole("button", {
+      name: "Commit 3 valid reviewed assignments",
+      exact: true,
+    })
+    .click();
+  await expect(dialog.getByTestId("bulk-summary")).toContainText(
+    "3 completed · 0 need attention",
+  );
+  expect(requests.filter((r) => r.action === "reschedule")).toHaveLength(3);
+  expect(
+    new Set(
+      requests
+        .filter((r) => r.action === "reschedule")
+        .map((r) => r.scheduleId),
+    ).size,
+  ).toBe(3);
+  await dialog
+    .getByRole("button", { name: "Close bulk workspace", exact: true })
+    .click();
+  await expect(dialog).toHaveCount(0);
+  await expect(
+    page.getByLabel("Search an address", { exact: true }),
+  ).toHaveValue("12.02, 77.01");
+  expect(await page.evaluate((old) => window.__coverageMap === old, map)).toBe(
+    true,
+  );
+  await expect(
+    page.getByRole("button", { name: "Notification History", exact: true }),
+  ).toBeVisible();
+});
+test("bulk reallocation entry: view-only user cannot open bulk, while existing individual/map access stays intact", async ({
+  page,
+}) => {
+  const requests = await mockedMap(page, {
+    coveragePermissions: ["trainer_coverage_view"],
+  });
+  await page.locator('button[title="Zoom to Unavailable"]').click();
+  await expect(page.getByTestId("info-card-bulk-reallocate")).toHaveCount(0);
+  await expect(page.getByTestId("info-card-affected-learners")).toBeVisible();
+  expect(requests.some((r) => r.action === "reschedule")).toBe(false);
 });

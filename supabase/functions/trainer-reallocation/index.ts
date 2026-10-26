@@ -3,6 +3,12 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.47.10?target=denonext&bundle";
 
 import {
+  canUseTrainerCoverage,
+  trainerCoveragePermissions,
+} from "../_shared/trainer-coverage-permissions.ts";
+import { escalationQueueReply } from "./escalation-queue.ts";
+import { afterCommittedReassignment } from "./reassignment-notifications.ts";
+import {
   affectedLearners,
   buildCoverageProgress,
   findOverrideReplacements,
@@ -102,6 +108,19 @@ Deno.serve(async (req) => {
     return response({ error: "Method not allowed" }, 405);
   try {
     const url = env("SUPABASE_URL");
+    // Internal pg_cron/pg_net delivery only. Human routes retain ALL of their
+    // existing auth/Operations/Phase-3.1 checks below. No browser role claim is
+    // accepted in place of the exact existing service credential.
+    if (req.headers.get("X-Trainer-Escalation-Job") === "1") {
+      const { escalationJobRequest } = await import(
+        "./escalation-notifications.ts"
+      );
+      const serviceKey = env("SUPABASE_SERVICE_ROLE_KEY");
+      const service = createClient(url, serviceKey, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+      return escalationJobRequest(req, serviceKey, service);
+    }
     const caller = createClient(url, env("SUPABASE_ANON_KEY"), {
       global: {
         headers: { Authorization: req.headers.get("Authorization") ?? "" },
@@ -149,6 +168,40 @@ Deno.serve(async (req) => {
     const service = createClient(url, env("SUPABASE_SERVICE_ROLE_KEY"), {
       auth: { persistSession: false, autoRefreshToken: false },
     });
+    const coveragePermissions = await trainerCoveragePermissions(
+      service,
+      auth.user,
+    );
+    if (!canUseTrainerCoverage(coveragePermissions, input.action))
+      return response({ error: "Trainer Coverage permission required" }, 403);
+    if (["escalationQueue", "escalationCase"].includes(input.action)) {
+      const reply = await escalationQueueReply(
+        input,
+        async (params) => {
+          const { data, error } = await service.rpc(
+            "trainer_coverage_escalation_queue",
+            params,
+          );
+          if (error) throw error;
+          return data;
+        },
+        async (scheduleId) => {
+          const { data, error } = await service.rpc(
+            "get_trainer_reallocation_context",
+            {
+              p_schedule_id: scheduleId,
+              p_today: istTodayISO(),
+            },
+          );
+          if (error) throw error;
+          return data;
+        },
+      );
+      const result = response(reply.body, reply.status);
+      result.headers.set("Cache-Control", "no-store");
+      result.headers.set("Vary", "Authorization");
+      return result;
+    }
     const affected = async (instructorId: string) => {
       const { data, error } = await service.rpc(
         "get_trainer_reallocation_progress",
@@ -332,6 +385,19 @@ Deno.serve(async (req) => {
         history: [],
       }).learners.length > 0;
     if (ESCALATION_ACTIONS.includes(input.action)) {
+      if (input.caseId !== undefined && !uuid(input.caseId))
+        return response({ error: "Invalid escalation case" }, 400);
+      if (
+        input.caseId !== undefined &&
+        input.caseId !== context.active_case?.id
+      )
+        return response(
+          {
+            error:
+              "This escalation case changed. Refresh the queue before resolving.",
+          },
+          409,
+        );
       if (!actionable || !isOpenNoReplacementCase(context.active_case))
         return response(
           {
@@ -430,6 +496,16 @@ Deno.serve(async (req) => {
           },
         );
         if (error) throw error;
+        await afterCommittedReassignment(service, {
+          result: data,
+          resultKind: "case",
+          scheduleId: input.scheduleId,
+          learnerId: context.schedule.learner_id,
+          previousInstructorId: context.schedule.instructor_id,
+          instructorId: candidate.id,
+          actorId: auth.user.id,
+          slot: context.schedule,
+        });
         return response({
           id: data?.id,
           schedule_id: data?.schedule_id,
@@ -465,6 +541,16 @@ ${note}`,
         p_fingerprint: snapshot.fingerprint,
       });
       if (error) throw error;
+      await afterCommittedReassignment(service, {
+        result: data,
+        resultKind: "event",
+        scheduleId: input.scheduleId,
+        learnerId: context.schedule.learner_id,
+        previousInstructorId: context.schedule.instructor_id,
+        instructorId: candidate.id,
+        actorId: auth.user.id,
+        slot,
+      });
       return response(data);
     }
     const ranked = findReplacements(context);
@@ -545,6 +631,16 @@ ${note}`,
         p_fingerprint: snapshot.fingerprint,
       });
       if (error) throw error;
+      await afterCommittedReassignment(service, {
+        result: data,
+        resultKind: "event",
+        scheduleId: input.scheduleId,
+        learnerId: context.schedule.learner_id,
+        previousInstructorId: context.schedule.instructor_id,
+        instructorId: input.replacementId,
+        actorId: auth.user.id,
+        slot,
+      });
       return response(data);
     }
     if (

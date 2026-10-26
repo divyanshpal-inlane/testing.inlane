@@ -78,8 +78,20 @@ function summarize<T>(results: UseQueryResult<T, Error>[]) {
 
 // One query identity and request implementation for background classification
 // and the selected class detail. No second search API or eligibility engine.
-export const replacementQueryOptions = (scheduleId: number) => ({
-  queryKey: ["trainer-replacements", scheduleId],
+export const coverageQueryKey = (id: string, accountId?: string) => [
+  "trainer-coverage",
+  id,
+  ...(accountId ? [accountId] : []),
+];
+export const replacementQueryOptions = (
+  scheduleId: number,
+  accountId?: string,
+) => ({
+  queryKey: [
+    "trainer-replacements",
+    scheduleId,
+    ...(accountId ? [accountId] : []),
+  ],
   queryFn: ({ signal }: { signal: AbortSignal }) =>
     fetchQueued(
       () =>
@@ -98,6 +110,7 @@ export const replacementQueryOptions = (scheduleId: number) => ({
 export function useTrainerCoverage(
   instructorIds: readonly string[],
   enabled = true,
+  accountId?: string,
 ) {
   const ids = useMemo(
     () => [...new Set(instructorIds)].sort(),
@@ -106,7 +119,7 @@ export function useTrainerCoverage(
   const queries = useMemo(
     () =>
       ids.map((id) => ({
-        queryKey: ["trainer-coverage", id],
+        queryKey: coverageQueryKey(id, accountId),
         queryFn: ({ signal }: { signal: AbortSignal }) =>
           fetchAffectedLearners(id, signal),
         staleTime: 20000,
@@ -114,7 +127,7 @@ export function useTrainerCoverage(
         enabled,
         refetchInterval: 20000,
       })),
-    [ids, enabled],
+    [ids, enabled, accountId],
   );
   const results = useQueries({ queries, combine: summarize<AffectedResponse> });
   const contexts = useMemo(
@@ -139,10 +152,10 @@ export function useTrainerCoverage(
   const searchQueries = useMemo(
     () =>
       scheduleIds.map((id) => ({
-        ...replacementQueryOptions(id),
+        ...replacementQueryOptions(id, accountId),
         enabled,
       })),
-    [scheduleIds, enabled],
+    [scheduleIds, enabled, accountId],
   );
   const searches = useQueries({
     queries: searchQueries,

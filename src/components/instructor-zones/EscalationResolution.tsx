@@ -17,6 +17,9 @@ import type {
 import ReplacementSlots, {
   slotLabel as replacementSlotLabel,
 } from "./ReplacementSlots";
+import TrainerCoveragePermissionGate, {
+  useTrainerCoveragePermissions,
+} from "./TrainerCoveragePermissionGate";
 
 type Mode = "override" | "reschedule";
 // Mirrors the server: a justification of 3-480 characters is mandatory.
@@ -39,13 +42,28 @@ const sameSlot = (a: ReplacementSlot, b: ReplacementSlot) =>
  * Nothing is written until Support confirms with a reason. Eligibility is
  * always re-derived server-side; this component only displays and submits.
  */
-export default function EscalationResolution({
+export default function EscalationResolution(
+  props: Parameters<typeof EscalationResolutionContent>[0],
+) {
+  return (
+    <TrainerCoveragePermissionGate permission="trainer_coverage_view">
+      <TrainerCoveragePermissionGate permission="trainer_coverage_escalations">
+        <EscalationResolutionContent {...props} />
+      </TrainerCoveragePermissionGate>
+    </TrainerCoveragePermissionGate>
+  );
+}
+
+function EscalationResolutionContent({
   schedule,
+  caseId,
   onResolved,
 }: {
   schedule: CoverageSchedule;
+  caseId?: string;
   onResolved: (status: string | undefined) => void;
 }) {
+  const access = useTrainerCoveragePermissions();
   const queryClient = useQueryClient();
   // A cancelled recovery class cannot be reassigned in place: only the
   // reschedule path (which re-books it) applies there. The server enforces the
@@ -60,7 +78,12 @@ export default function EscalationResolution({
   const submitting = useRef(false);
 
   const search = useQuery({
-    queryKey: ["trainer-replacements", mode, schedule.id],
+    queryKey: [
+      "trainer-replacements",
+      mode,
+      schedule.id,
+      ...(caseId ? [caseId] : []),
+    ],
     queryFn: ({ signal }) =>
       trainerRequest<ReplacementResponse>(
         {
@@ -69,6 +92,7 @@ export default function EscalationResolution({
               ? "overrideSearch"
               : "escalationRescheduleSearch",
           scheduleId: schedule.id,
+          ...(caseId ? { caseId } : {}),
         },
         signal,
       ),
@@ -77,9 +101,18 @@ export default function EscalationResolution({
   });
   const mutation = useMutation({
     retry: false,
-    mutationFn: (body: Record<string, unknown>) =>
-      trainerRequest<{ status?: string }>(body),
+    mutationFn: (body: Record<string, unknown>) => {
+      if (!access.canEscalate)
+        throw new Error("Trainer Coverage escalation permission required");
+      return trainerRequest<{ status?: string }>(body);
+    },
     onSuccess: async (data) => {
+      void queryClient.invalidateQueries({
+        queryKey: ["trainer-escalation-queue"],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["trainer-escalation-case"],
+      });
       // Completion comes only from the refreshed committed records. A booked
       // slot must never reappear, so cached candidate searches are cleared.
       await Promise.all(
@@ -136,6 +169,7 @@ export default function EscalationResolution({
       await mutation.mutateAsync({
         action: mode === "override" ? "overrideAssign" : "escalationReschedule",
         scheduleId: schedule.id,
+        ...(caseId ? { caseId } : {}),
         replacementId: candidate.id,
         ...(mode === "reschedule" ? { slot: chosenSlot } : {}),
         reason: trimmed,

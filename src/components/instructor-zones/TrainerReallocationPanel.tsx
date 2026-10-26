@@ -27,6 +27,9 @@ import ReplacementSlots, {
   orderSlots,
   slotLabel as replacementSlotLabel,
 } from "./ReplacementSlots";
+import TrainerCoveragePermissionGate, {
+  useTrainerCoveragePermissions,
+} from "./TrainerCoveragePermissionGate";
 import {
   prioritizeReplacementSearch,
   replacementQueryOptions,
@@ -94,7 +97,25 @@ export const slotLabel = (slot: {
 }) =>
   `${slot.date} · ${slot.start_time?.slice(0, 5) ?? "Unknown"}–${slot.end_time?.slice(0, 5) ?? "Unknown"} IST`;
 
-export default function TrainerReallocationPanel({
+export default function TrainerReallocationPanel(
+  props: Parameters<typeof TrainerReallocationPanelContent>[0],
+) {
+  const content = <TrainerReallocationPanelContent {...props} />;
+  return (
+    <TrainerCoveragePermissionGate permission="trainer_coverage_view">
+      {props.view === "no_replacement" ? (
+        <TrainerCoveragePermissionGate permission="trainer_coverage_escalations">
+          {content}
+        </TrainerCoveragePermissionGate>
+      ) : (
+        content
+      )}
+    </TrainerCoveragePermissionGate>
+  );
+}
+
+function TrainerReallocationPanelContent({
+  initialCase,
   instructorId,
   instructorIds,
   instructorRoster,
@@ -108,6 +129,11 @@ export default function TrainerReallocationPanel({
   onVisualization,
   onClose,
 }: {
+  initialCase?: {
+    caseId: string;
+    learnerId: string;
+    scheduleId: number | null;
+  };
   instructorId?: string;
   instructorIds?: readonly string[];
   instructorRoster: readonly { id: string; name: string; status: string }[];
@@ -121,6 +147,7 @@ export default function TrainerReallocationPanel({
   onVisualization: (state: CoverageVisualization | null) => void;
   onClose: () => void;
 }) {
+  const access = useTrainerCoveragePermissions();
   const [learnerId, setLearnerId] = useState<string | null>(null);
   const [selectedInstructorId, setSelectedInstructorId] = useState<
     string | null
@@ -146,10 +173,19 @@ export default function TrainerReallocationPanel({
   }, []);
   const mutation = useMutation({
     retry: false,
-    mutationFn: (body: Record<string, unknown>) =>
-      trainerRequest<{ status?: string }>(body),
+    mutationFn: (body: Record<string, unknown>) => {
+      if (!access.canReassign)
+        throw new Error("Trainer Coverage reassignment permission required");
+      return trainerRequest<{ status?: string }>(body);
+    },
     onSuccess: async (data) => {
       // Status comes only from refreshed committed audit/Schedule evidence.
+      void queryClient.invalidateQueries({
+        queryKey: ["trainer-escalation-queue"],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: ["trainer-escalation-case"],
+      });
       await Promise.all(
         schedulingQueryKeys.map((key) =>
           queryClient.invalidateQueries({ queryKey: [key] }),
@@ -210,6 +246,20 @@ export default function TrainerReallocationPanel({
   const runLearnerSearch = () => {
     if (contentRef.current) contentRef.current.scrollTop = 0;
   };
+  const entryApplied = useRef<string | null>(null);
+  useEffect(() => {
+    if (!initialCase || entryApplied.current === initialCase.caseId) return;
+    const row = actionableLearners.find(
+      (entry) =>
+        entry.item.learner.id === initialCase.learnerId &&
+        entry.cases.some((c) => c.id === initialCase.caseId),
+    );
+    if (!row) return;
+    entryApplied.current = initialCase.caseId;
+    setLearnerId(initialCase.learnerId);
+    setSelectedInstructorId(row.context.instructor.id_instructor);
+    setScheduleId(initialCase.scheduleId);
+  }, [initialCase, actionableLearners]);
   const selectedRow = actionableLearners.find(
     (row) =>
       row.context.instructor.id_instructor === selectedInstructorId &&
@@ -384,6 +434,7 @@ export default function TrainerReallocationPanel({
       : []),
   ];
   const canReschedule =
+    access.canReassign &&
     canSearch &&
     !!candidate &&
     !!selectedSlot &&
@@ -1051,56 +1102,61 @@ export default function TrainerReallocationPanel({
                   </section>
                 ))}
                 {candidates.length > 0 && (
-                  <div
-                    data-testid="reschedule-class-actions"
-                    className="space-y-2 rounded border p-3"
-                  >
-                    {selectedSlot && (
-                      <>
-                        <p className="text-xs">
-                          Selected: {candidate?.name} ·{" "}
-                          {replacementSlotLabel(selectedSlot)}
-                        </p>
-                        <label className="block text-xs">
-                          Reason (required)
-                          <textarea
-                            aria-label="Reason"
-                            required
-                            maxLength={480}
-                            disabled={mutation.isPending}
-                            value={reason}
-                            onChange={(e) =>
-                              setChoice((current) =>
-                                current?.subject === subject
-                                  ? { ...current, reason: e.target.value }
-                                  : current,
-                              )
-                            }
-                            className="mt-1 w-full rounded border bg-background p-2"
-                          />
-                        </label>
-                      </>
-                    )}
-                    <Button
-                      type="button"
-                      disabled={!canReschedule}
-                      onClick={() => void rescheduleClass()}
+                  <TrainerCoveragePermissionGate permission="trainer_coverage_reassign">
+                    <div
+                      data-testid="reschedule-class-actions"
+                      className="space-y-2 rounded border p-3"
                     >
-                      {mutation.isPending
-                        ? "Rescheduling…"
-                        : "Reschedule Class"}
-                    </Button>
-                  </div>
+                      {selectedSlot && (
+                        <>
+                          <p className="text-xs">
+                            Selected: {candidate?.name} ·{" "}
+                            {replacementSlotLabel(selectedSlot)}
+                          </p>
+                          <label className="block text-xs">
+                            Reason (required)
+                            <textarea
+                              aria-label="Reason"
+                              required
+                              maxLength={480}
+                              disabled={mutation.isPending}
+                              value={reason}
+                              onChange={(e) =>
+                                setChoice((current) =>
+                                  current?.subject === subject
+                                    ? { ...current, reason: e.target.value }
+                                    : current,
+                                )
+                              }
+                              className="mt-1 w-full rounded border bg-background p-2"
+                            />
+                          </label>
+                        </>
+                      )}
+                      <Button
+                        type="button"
+                        disabled={!canReschedule}
+                        onClick={() => void rescheduleClass()}
+                      >
+                        {mutation.isPending
+                          ? "Rescheduling…"
+                          : "Reschedule Class"}
+                      </Button>
+                    </div>
+                  </TrainerCoveragePermissionGate>
                 )}
               </>
             )}
-            {canSearch && schedule && hasOpenEscalation && (
-              <EscalationResolution
-                key={schedule.id}
-                schedule={schedule}
-                onResolved={escalationResolved}
-              />
-            )}
+            {canSearch &&
+              schedule &&
+              hasOpenEscalation &&
+              access.canEscalate && (
+                <EscalationResolution
+                  key={schedule.id}
+                  schedule={schedule}
+                  onResolved={escalationResolved}
+                />
+              )}
           </div>
         )}
       </div>
