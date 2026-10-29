@@ -255,6 +255,13 @@ export const ADMIN_PERMISSIONS = {
     description: "View and edit instructor service-area polygons on a map",
     route: "/admin/instructor-zone-map",
   },
+  sales_issue_tickets: {
+    key: "sales_issue_tickets",
+    label: "Escalate Issue Tracker",
+    description:
+      "View, search and update escalated issue tickets, with analytics",
+    route: "/admin/sales-issue-tickets",
+  },
 } as const;
 
 export type PermissionKey = keyof typeof ADMIN_PERMISSIONS;
@@ -452,7 +459,18 @@ export function useCreateAdmin() {
         });
 
       if (authError) {
-        throw new Error(authError.message || "Failed to create admin");
+        // supabase-js hides the JSON body behind "non-2xx"; surface the real reason.
+        let serverMessage: string | null = null;
+        try {
+          const res = (authError as { context?: Response }).context;
+          const body = res ? await res.json() : null;
+          if (body?.error) serverMessage = String(body.error);
+        } catch {
+          /* body was not JSON: fall back to the generic message */
+        }
+        throw new Error(
+          serverMessage || authError.message || "Failed to create admin",
+        );
       }
 
       // Check if the function returned an error in the response
