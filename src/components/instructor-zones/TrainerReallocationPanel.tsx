@@ -1014,12 +1014,6 @@ function TrainerReallocationPanelContent({
             {canSearch && search.error && (
               <p role="alert">{search.error.message}</p>
             )}
-            {!isReallocated && filteredQueue && (
-              <p className="text-xs text-muted-foreground">
-                The class selector only shows {viewLabel} classes. See the full
-                affected-class breakdown above for other classes.
-              </p>
-            )}
             {canSearch && searchResult && (
               <>
                 <h3 className="font-medium">

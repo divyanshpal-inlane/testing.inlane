@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
 const { build } = createRequire(require.resolve("vite"))("esbuild");
-const bundle = await build({
+const buildOptions = {
   entryPoints: [
     fileURLToPath(
       new URL("../../src/lib/trainer-reallocation/client.ts", import.meta.url),
@@ -33,10 +33,31 @@ const bundle = await build({
       },
     },
   ],
-});
+};
+const bundle = await build(buildOptions);
 const { trainerRequest } = await import(
   `data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString("base64")}`
 );
+
+for (const [url, expected] of [
+  ["http://127.0.0.1:54321", true],
+  ["http://localhost:54321", true],
+  ["http://[::1]:54321", true],
+  ["https://csnzgfzxnscumvjefpon.supabase.co", false],
+  ["https://localhost.example.com", false],
+  ["", false],
+]) {
+  test(`local database notice is ${expected ? "enabled" : "hidden"} for ${url || "an unset endpoint"}`, async () => {
+    const result = await build({
+      ...buildOptions,
+      define: { "import.meta.env.VITE_SUPABASE_URL": JSON.stringify(url) },
+    });
+    const client = await import(
+      `data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString("base64")}`
+    );
+    assert.equal(client.usesLocalTrainerData, expected);
+  });
+}
 
 test("successful list requests pass their source and cancellation signal to the existing endpoint", async () => {
   globalThis.__trainerTransport = async (name, options) => {

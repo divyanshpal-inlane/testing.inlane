@@ -1,6 +1,8 @@
 import { AlertTriangle, Loader2, X } from "lucide-react";
+import { useMemo, useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import type { CoverageSlaCase } from "@/lib/trainer-reallocation/types";
 
 import { caseClassLabel, caseStatusLabel } from "./TrainerReallocationPanel";
@@ -45,6 +47,20 @@ export default function BreachedSlaPanel({
   onRetry: () => void;
   onClose: () => void;
 }) {
+  const [searchDraft, setSearchDraft] = useState("");
+  const learnerSearch = searchDraft.trim().toLowerCase();
+  const matchingCases = useMemo(
+    () =>
+      cases.filter((c) =>
+        (c.learner_name ?? "").toLowerCase().includes(learnerSearch),
+      ),
+    [cases, learnerSearch],
+  );
+  const contentRef = useRef<HTMLDivElement>(null);
+  const resetScroll = () => {
+    if (contentRef.current) contentRef.current.scrollTop = 0;
+  };
+
   return (
     <section
       aria-label="Breached SLA"
@@ -77,7 +93,49 @@ export default function BreachedSlaPanel({
           <X className="h-4 w-4" />
         </Button>
       </div>
-      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain p-3 text-sm">
+      <div
+        role="search"
+        aria-label="Search Breached SLA"
+        className="relative border-b p-3"
+      >
+        <Input
+          type="search"
+          aria-label="Search learner name"
+          placeholder="Search learner name"
+          className="h-9 w-full py-2 pr-10 text-sm [&::-webkit-search-cancel-button]:appearance-none"
+          value={searchDraft}
+          onChange={(e) => {
+            setSearchDraft(e.target.value);
+            resetScroll();
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              resetScroll();
+            }
+          }}
+        />
+        {searchDraft && (
+          <Button
+            type="button"
+            size="icon"
+            variant="ghost"
+            className="absolute right-3 top-3 h-9 w-9"
+            aria-label="Clear learner search"
+            onClick={() => {
+              setSearchDraft("");
+              resetScroll();
+            }}
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </Button>
+        )}
+      </div>
+      <div
+        ref={contentRef}
+        aria-busy={isLoading}
+        className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain p-3 text-sm"
+      >
         {isLoading && (
           <p role="status" className="flex items-center gap-2">
             <Loader2 className="h-4 w-4 animate-spin" />
@@ -95,9 +153,16 @@ export default function BreachedSlaPanel({
         {!isLoading && !error && cases.length === 0 && (
           <p role="status">No open reallocation case is past its SLA.</p>
         )}
+        {learnerSearch && !isLoading && !error && cases.length > 0 && (
+          <p role="status" className="text-xs text-muted-foreground">
+            {matchingCases.length > 0
+              ? `Showing ${matchingCases.length} of ${cases.length} cases`
+              : "No learners match your search."}
+          </p>
+        )}
         {!isLoading &&
           !error &&
-          cases.map((c) => (
+          matchingCases.map((c) => (
             <div
               key={c.id}
               data-testid="breached-sla-case"

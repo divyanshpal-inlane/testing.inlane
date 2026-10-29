@@ -4411,6 +4411,151 @@ test("Breached SLA report shows only cases whose configured SLA has elapsed, mos
   await expect(panel).not.toContainText(withinSlaCase.schedule_id.toString());
 });
 
+test("Breached SLA learner search filters while typing without changing case totals, overdue order or backend requests", async ({
+  page,
+}) => {
+  await page.clock.install();
+  const second = {
+    ...breachedCase,
+    id: "case-search-second",
+    learner_id: "20000000-0000-4000-8000-000000000002",
+    learner_name: "Second Learner",
+    schedule_id: 103,
+    overdue_seconds: 1.5 * 86400,
+  };
+  const anotherClass = {
+    ...breachedCase,
+    id: "case-search-another-class",
+    schedule_id: 104,
+    overdue_seconds: 2 * 86400,
+  };
+  const requests = await mockedMap(page, {
+    empty: true,
+    getStuckProjection: () => ({
+      evaluated_at: "2030-01-01T00:00:00Z",
+      policy: { reallocation_sla_hours: 24 },
+      learners: [],
+      cases: [breachedCase, second, anotherClass, withinSlaCase],
+    }),
+  });
+  await expect(page.getByTestId("global-no_replacement")).toHaveText(
+    "No Replacement Found (1)",
+  );
+  await page.getByTestId("global-breached").click();
+  const panel = page.getByTestId("breached-sla-panel");
+  const rows = panel.getByTestId("breached-sla-case");
+  const input = panel.getByRole("searchbox", { name: "Search learner name" });
+  const clear = panel.getByRole("button", { name: "Clear learner search" });
+  const heading = panel.getByRole("heading", { name: "Breached SLA (3)" });
+  await expect(rows).toHaveCount(3);
+  await expect(heading).toBeVisible();
+  await expect(
+    panel.getByRole("button", { name: "Search", exact: true }),
+  ).toHaveCount(0);
+  const widths = await input.evaluate((element) => {
+    const parent = element.parentElement!;
+    const style = getComputedStyle(parent);
+    return {
+      input: element.getBoundingClientRect().width,
+      available:
+        parent.clientWidth -
+        parseFloat(style.paddingLeft) -
+        parseFloat(style.paddingRight),
+    };
+  });
+  expect(widths.input).toBeCloseTo(widths.available, 1);
+  const before = requests.length;
+  await input.fill("  aFFeCTed LEARNER  ");
+  await expect(rows).toHaveCount(2);
+  await expect(rows.nth(0).getByTestId("breached-sla-overdue")).toHaveText(
+    "2d 0h overdue",
+  );
+  await expect(rows.nth(1).getByTestId("breached-sla-overdue")).toHaveText(
+    "1d 0h overdue",
+  );
+  await expect(panel.getByRole("status")).toHaveText("Showing 2 of 3 cases");
+  await expect(heading).toBeVisible();
+  await expect(page.getByTestId("global-breached")).toHaveText(
+    "Breached SLA (3)",
+  );
+  await expect(clear).toBeVisible();
+  expect(
+    await input.evaluate((element) => element.getBoundingClientRect().width),
+  ).toBe(widths.input);
+  await input.fill("Unavailable"); // Trainer names are not learner-name matches.
+  await expect(rows).toHaveCount(0);
+  await expect(panel.getByRole("status")).toHaveText(
+    "No learners match your search.",
+  );
+  await clear.click();
+  await expect(input).toHaveValue("");
+  await expect(rows).toHaveCount(3);
+  await input.fill("  ");
+  await expect(rows).toHaveCount(3);
+  await expect(panel.getByRole("status")).toHaveCount(0);
+  await input.fill("second");
+  await expect(rows).toHaveCount(1);
+  await expect(rows.getByTestId("breached-sla-learner")).toHaveText(
+    "Second Learner",
+  );
+  await input.press("Enter");
+  await expect(rows).toHaveCount(1);
+  expect(requests.length).toBe(before);
+  await panel.getByRole("button", { name: "Close Breached SLA" }).click();
+  await page.getByTestId("global-breached").click();
+  await expect(input).toHaveValue("");
+  await expect(rows).toHaveCount(3);
+  await input.fill("second");
+  await page.getByTestId("global-affected").click();
+  await page.getByTestId("global-breached").click();
+  await expect(input).toHaveValue("");
+  await expect(rows).toHaveCount(3);
+});
+
+test("Breached SLA learner search follows refreshed cases without retaining resolved matches", async ({
+  page,
+}) => {
+  await page.clock.install();
+  let refreshed = false;
+  const second = {
+    ...breachedCase,
+    id: "case-search-refresh",
+    learner_name: "Second Learner",
+    schedule_id: 103,
+  };
+  await mockedMap(page, {
+    empty: true,
+    getStuckProjection: () => ({
+      evaluated_at: "2030-01-01T00:00:00Z",
+      policy: { reallocation_sla_hours: 24 },
+      learners: [],
+      cases: refreshed
+        ? [second, withinSlaCase]
+        : [breachedCase, second, withinSlaCase],
+    }),
+  });
+  await page.getByTestId("global-breached").click();
+  const panel = page.getByTestId("breached-sla-panel");
+  const input = panel.getByRole("searchbox", { name: "Search learner name" });
+  await expect(panel.getByTestId("breached-sla-case")).toHaveCount(2);
+  await input.fill("affected");
+  await expect(panel.getByTestId("breached-sla-case")).toHaveCount(1);
+  refreshed = true;
+  await page.clock.runFor(21000);
+  await expect(
+    panel.getByRole("heading", { name: "Breached SLA (1)" }),
+  ).toBeVisible();
+  await expect(panel.getByTestId("breached-sla-case")).toHaveCount(0);
+  await expect(input).toHaveValue("affected");
+  await expect(panel.getByRole("status")).toHaveText(
+    "No learners match your search.",
+  );
+  await panel.getByRole("button", { name: "Clear learner search" }).click();
+  await expect(panel.getByTestId("breached-sla-learner")).toHaveText(
+    "Second Learner",
+  );
+});
+
 test("Breached SLA report is empty when every open case is still within SLA", async ({
   page,
 }) => {
@@ -4430,6 +4575,13 @@ test("Breached SLA report is empty when every open case is still within SLA", as
   await expect(
     page.getByText("No open reallocation case is past its SLA."),
   ).toBeVisible();
+  const panel = page.getByTestId("breached-sla-panel");
+  await panel
+    .getByRole("searchbox", { name: "Search learner name" })
+    .fill("someone");
+  await expect(panel.getByRole("status")).toHaveText(
+    "No open reallocation case is past its SLA.",
+  );
 });
 
 test("Breached SLA report never shows a resolved or reallocated case", async ({
@@ -4499,6 +4651,14 @@ test("Breached SLA report falls back to the existing discovery retry on a failed
   await page.getByTestId("global-breached").click();
   await expect(page.getByRole("alert")).toBeVisible();
   await expect(page.getByTestId("breached-sla-case")).toHaveCount(0);
+  await page
+    .getByTestId("breached-sla-panel")
+    .getByRole("searchbox", { name: "Search learner name" })
+    .fill("affected");
+  await expect(page.getByRole("alert")).toBeVisible();
+  await expect(
+    page.getByText("No learners match your search.", { exact: true }),
+  ).toHaveCount(0);
   shouldFail = false;
   await page.getByRole("button", { name: "Retry", exact: true }).click();
   await expect(page.getByTestId("breached-sla-case")).toHaveCount(1);
@@ -4659,6 +4819,9 @@ test("mixed affected classes appear only in the queue matching each class search
     const selector = page.getByLabel("Affected class", { exact: true });
     await expect(selector).toHaveValue(id);
     await expect(selector.locator("option:not([disabled])")).toHaveCount(1);
+    await expect(page.getByText(/The class selector only shows/)).toHaveCount(
+      0,
+    );
     const breakdown = page.getByTestId("coverage-class-breakdown");
     await expect(breakdown).toContainText(
       "Total affected classes with this trainer: 2",
@@ -5292,6 +5455,7 @@ test("map exposes the existing coverage and escalation queues, the Breached SLA 
   const actions = page.getByTestId("global-learner-actions");
   await expect(actions.getByRole("button")).toHaveText([
     "Breached SLA (0)",
+    "Escalation Queue",
     "Affected Learners (1)",
     "Reallocation Pending (1)",
     "Reallocated (0)",
