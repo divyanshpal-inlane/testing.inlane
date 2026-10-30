@@ -22,6 +22,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { useAuth } from "@/context/auth-context";
 import { supabase } from "@/lib/supabaseClient";
 import { cn } from "@/lib/utils";
+import { uuid } from "@/lib/uuid";
 import { useLearner, useLearnerUpdate } from "@/queries/learner";
 
 const TERMS_VERSION = "rto-signature-2026-09-07";
@@ -166,7 +167,7 @@ export default function OnboardingSignature() {
         mode === "draw" ? await canvasBlob(canvasRef.current!) : uploadedFile!;
       const mimeType = mode === "draw" ? "image/png" : signatureFile.type;
       const extension = mimeType === "image/jpeg" ? "jpg" : "png";
-      storagePath = `${user.id}/${learner.id}/${crypto.randomUUID()}.${extension}`;
+      storagePath = `${user.id}/${learner.id}/${uuid()}.${extension}`;
 
       const { error: uploadError } = await supabase.storage
         .from("learner-signatures")

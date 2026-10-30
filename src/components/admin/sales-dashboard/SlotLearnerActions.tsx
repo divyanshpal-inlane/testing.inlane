@@ -15,7 +15,7 @@ import {
   serviceLabel,
 } from "@/components/admin/learner/additionalServices";
 import {
-  CreatedLearnerInfo,
+  type CreatedLearnerInfo,
   CreateLearnerDialog,
 } from "@/components/admin/learner/CreateLearnerDialog";
 import { EditPlanDialog } from "@/components/admin/learner/EditPlanDialog";

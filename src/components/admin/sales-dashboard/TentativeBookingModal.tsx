@@ -21,6 +21,7 @@ import { getTentativePermissions } from "@/lib/sales-dashboard/tentativePermissi
 import { minutesToTime, timeToMinutes } from "@/lib/sales-dashboard/validation";
 import { isValidPhone, normalizePhone } from "@/lib/sales-dashboard/validation";
 import { supabase } from "@/lib/supabaseClient";
+import { uuid } from "@/lib/uuid";
 import { checkInstructorAvailability } from "@/queries/instructor";
 import { maskPhoneNumber } from "@/utils/phoneMasking";
 
@@ -546,14 +547,14 @@ export const TentativeBookingModal: React.FC<TentativeBookingModalProps> = ({
         // single slot) so a later Edit can find all the rows booked together
         // without guessing from phone/name. Legacy rows created before this
         // field existed have none -- the Edit lookup falls back to phone+name.
-        batch_id: crypto.randomUUID(),
+        batch_id: uuid(),
         created_at: new Date().toISOString(),
       };
 
       if (editContext) {
         // Edit an existing tentative booking in place. The shared customer
         // fields apply to every row; the per-row date/time comes from `slots`.
-        const batchId = editContext.batchId ?? crypto.randomUUID();
+        const batchId = editContext.batchId ?? uuid();
         const editDetails: Record<string, unknown> = {
           ...(editContext.baseDetails ?? {}),
           // An older booking has no created_by_id. When its real creator
