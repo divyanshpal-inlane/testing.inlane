@@ -197,6 +197,11 @@ export default function GameAnalytics() {
                         these filters. Expand a learner to view their games.
                         Totals follow the selected game filter.
                       </p>
+                      <p className="text-xs text-gray-500">
+                        Repeat clicks count launches beyond each learner’s first
+                        click on a game. Dates and rows include all recorded
+                        activity.
+                      </p>
                       <div className="overflow-x-auto rounded-lg border bg-white">
                         <table className="w-full text-left text-sm">
                           <caption className="sr-only">
@@ -208,7 +213,8 @@ export default function GameAnalytics() {
                                 "Learner",
                                 "Phone",
                                 "Games opened",
-                                "Total openings",
+                                "Game mix · Play clicks",
+                                "Repeat clicks",
                                 "First opened",
                                 "Last opened",
                               ].map((label) => (
@@ -268,9 +274,37 @@ export default function GameAnalytics() {
                                       {row.games_opened} / {row.total_games}
                                     </td>
                                     <td className="p-3">
-                                      {row.opens > 0
-                                        ? row.opens
-                                        : "No recorded activity"}
+                                      {row.games_opened > 0 ? (
+                                        <div className="flex max-w-sm flex-wrap gap-1.5">
+                                          {row.games
+                                            .filter((item) => item.opens > 0)
+                                            .sort((a, b) => b.opens - a.opens)
+                                            .map((item) => (
+                                              <span
+                                                key={item.game_id}
+                                                className="rounded-full bg-violet-100 px-2 py-1 text-xs text-violet-900"
+                                              >
+                                                {PREP_GAMES.find(
+                                                  (gameItem) =>
+                                                    gameItem.id ===
+                                                    item.game_id,
+                                                )?.title.replace(/:$/, "") ??
+                                                  item.game_id}{" "}
+                                                <strong>×{item.opens}</strong>
+                                              </span>
+                                            ))}
+                                        </div>
+                                      ) : (
+                                        <span className="text-gray-500">
+                                          No recorded clicks
+                                        </span>
+                                      )}
+                                    </td>
+                                    <td className="p-3 tabular-nums">
+                                      {Math.max(
+                                        0,
+                                        row.opens - row.games_opened,
+                                      )}
                                     </td>
                                     <td className="whitespace-nowrap p-3">
                                       {dateLabel(row.first_opened_at)}
@@ -281,7 +315,7 @@ export default function GameAnalytics() {
                                   </tr>
                                   <tr id={detailsId} hidden={!expanded}>
                                     <td
-                                      colSpan={6}
+                                      colSpan={7}
                                       className="border-t bg-gray-50 p-4 md:px-8"
                                     >
                                       <table className="w-full text-left text-sm">
@@ -346,7 +380,7 @@ export default function GameAnalytics() {
                             {report.data.rows.length === 0 && (
                               <tr>
                                 <td
-                                  colSpan={6}
+                                  colSpan={7}
                                   className="p-8 text-center text-gray-500"
                                 >
                                   No learners match these filters.
