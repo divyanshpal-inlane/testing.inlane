@@ -28,7 +28,7 @@ BEGIN
   ), by_day AS (
     SELECT day, count(*) AS launches, count(DISTINCT learner_id) AS learners
     FROM filtered GROUP BY day
-  ), returning AS (
+  ), repeat_visitors AS (
     SELECT count(*) AS learners FROM (
       SELECT learner_id FROM filtered GROUP BY learner_id HAVING count(DISTINCT day) > 1
     ) r
@@ -39,7 +39,7 @@ BEGIN
   SELECT jsonb_build_object(
     'total_launches', (SELECT count(*) FROM filtered),
     'unique_learners', (SELECT count(DISTINCT learner_id) FROM filtered),
-    'returning_learners', (SELECT learners FROM returning),
+    'returning_learners', (SELECT learners FROM repeat_visitors),
     'games', coalesce((SELECT jsonb_agg(jsonb_build_object(
       'game_id', g.game_id, 'launches', coalesce(b.launches, 0), 'learners', coalesce(b.learners, 0)
     ) ORDER BY coalesce(b.launches, 0) DESC, g.game_id)
