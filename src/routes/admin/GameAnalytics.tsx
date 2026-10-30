@@ -3,6 +3,7 @@ import { ArrowLeft, ChevronDown, RefreshCw } from "lucide-react";
 import { Fragment, useState } from "react";
 import { Link } from "react-router-dom";
 
+import GameAnalyticsOverview from "@/components/admin/GameAnalyticsOverview";
 import LearningAnalytics from "@/components/admin/LearningAnalytics";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -97,10 +98,14 @@ export default function GameAnalytics() {
             </div>
             {tab === "learning" ? (
               <LearningAnalytics
-                accessKey={`${admin?.id ?? ""}/${member?.id ?? ""}`}
+                cacheKey={`${admin?.id ?? ""}/${member?.id ?? ""}`}
               />
             ) : (
               <>
+                <GameAnalyticsOverview
+                  cacheKey={`${admin?.id ?? ""}/${member?.id ?? ""}`}
+                  game={game}
+                />
                 <form
                   className="flex flex-wrap items-end gap-3"
                   onSubmit={(event) => {
