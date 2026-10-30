@@ -34,6 +34,27 @@ export interface GameAnalyticsReport {
   tracking_since: string;
 }
 
+export interface GameAnalyticsOverview {
+  total_launches: number;
+  unique_learners: number;
+  returning_learners: number;
+  games: { game_id: PrepGameId; launches: number; learners: number }[];
+  daily: { day: string; launches: number; learners: number }[];
+  tracking_since: string;
+}
+
+export async function fetchGameAnalyticsOverview(
+  days: number,
+  game: string,
+): Promise<GameAnalyticsOverview> {
+  const { data, error } = await supabase.rpc("get_game_analytics_overview", {
+    p_days: days,
+    p_game_id: game,
+  });
+  if (error) throw error;
+  return data as unknown as GameAnalyticsOverview;
+}
+
 export async function fetchGameAnalytics(
   search: string,
   game: string,

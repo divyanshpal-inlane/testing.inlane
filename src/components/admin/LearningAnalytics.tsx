@@ -22,11 +22,7 @@ const accuracy = (right: number, total: number) =>
   total ? percent(right / total) : "—";
 const selectClass = "h-10 rounded-md border bg-white px-3 text-sm";
 
-export default function LearningAnalytics({
-  accessKey,
-}: {
-  accessKey: string;
-}) {
+export default function LearningAnalytics({ cacheKey }: { cacheKey: string }) {
   const [input, setInput] = useState("");
   const [search, setSearch] = useState("");
   const [activity, setActivity] = useState("all");
@@ -37,7 +33,7 @@ export default function LearningAnalytics({
   const report = useQuery({
     queryKey: [
       "learningAnalytics",
-      accessKey,
+      cacheKey,
       search,
       activity,
       course,
@@ -78,9 +74,10 @@ export default function LearningAnalytics({
           reset();
         }}
       >
-        <label className="grid gap-1 text-sm">
+        <label className="grid gap-1 text-sm" htmlFor="learning-search">
           Learner name or permitted phone
           <Input
+            id="learning-search"
             value={input}
             onChange={(e) => setInput(e.target.value)}
             placeholder="Search learners"
@@ -250,7 +247,7 @@ export default function LearningAnalytics({
                                     key={`${item.course_id}/${item.lesson_number}/${item.content_id}`}
                                     learnerId={row.learner_id}
                                     item={item}
-                                    accessKey={accessKey}
+                                    cacheKey={cacheKey}
                                   />
                                 ))
                               )}
@@ -309,11 +306,11 @@ export default function LearningAnalytics({
 function ContentActivity({
   learnerId,
   item,
-  accessKey,
+  cacheKey,
 }: {
   learnerId: string;
   item: LearningItem;
-  accessKey: string;
+  cacheKey: string;
 }) {
   const [open, setOpen] = useState(false);
   const isVideo = item.kind === "video";
@@ -398,11 +395,7 @@ function ContentActivity({
         </Button>
       )}
       {open && (
-        <AttemptHistory
-          learnerId={learnerId}
-          item={item}
-          accessKey={accessKey}
-        />
+        <AttemptHistory learnerId={learnerId} item={item} cacheKey={cacheKey} />
       )}
     </article>
   );
@@ -410,17 +403,17 @@ function ContentActivity({
 function AttemptHistory({
   learnerId,
   item,
-  accessKey,
+  cacheKey,
 }: {
   learnerId: string;
   item: LearningItem;
-  accessKey: string;
+  cacheKey: string;
 }) {
   const [page, setPage] = useState(0);
   const report = useQuery({
     queryKey: [
       "learningAttempts",
-      accessKey,
+      cacheKey,
       learnerId,
       item.course_id,
       item.lesson_number,

@@ -1489,6 +1489,10 @@ export type Database = {
         };
         Returns: Json;
       };
+      get_game_analytics_overview: {
+        Args: { p_days: number; p_game_id: string };
+        Returns: Json;
+      };
       calculate_reschedule_fee: {
         Args: {
           lesson_ids: string[];
