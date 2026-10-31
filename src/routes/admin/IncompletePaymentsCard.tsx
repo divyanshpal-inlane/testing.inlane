@@ -2,7 +2,6 @@ import { useMutation } from "@tanstack/react-query";
 import { ArrowBigLeft, Delete, Pencil, RefreshCcw, Send } from "lucide-react";
 import React, { useEffect, useState } from "react";
 
-import { AdditionalServiceDialog } from "@/components/admin/learner/AdditionalServiceDialog";
 import { EditPlanDialog } from "@/components/admin/learner/EditPlanDialog";
 import {
   deleteLearnerCascade,
@@ -10,6 +9,7 @@ import {
   getPayableAmount,
   sendEnrollmentPaymentLink,
 } from "@/components/admin/learner/enrollmentActions";
+import { PaidInfoDialog } from "@/components/admin/learner/PaidInfoDialog";
 import {
   CopyableId,
   displayPaymentId,
@@ -67,9 +67,9 @@ export function IncompletePaymentsCard() {
   const [editDialogOpen, setEditDialogOpen] = useState(false);
   const [editDialogData, setEditDialogData] = useState<any>(null);
 
-  // --- Additional service / top-up for the row's customer ---
-  const [serviceDialogOpen, setServiceDialogOpen] = useState(false);
-  const [serviceDialogLearner, setServiceDialogLearner] = useState<any>(null);
+  // --- "Add payment info": record paid installments for the row's customer ---
+  const [paidInfoDialogOpen, setPaidInfoDialogOpen] = useState(false);
+  const [paidInfoDialogData, setPaidInfoDialogData] = useState<any>(null);
 
   const { toast } = useToast();
 
@@ -583,13 +583,13 @@ export function IncompletePaymentsCard() {
                                 variant="outline"
                                 size="sm"
                                 onClick={() => {
-                                  setServiceDialogLearner(enrollment.Learner);
-                                  setServiceDialogOpen(true);
+                                  setPaidInfoDialogData(enrollment);
+                                  setPaidInfoDialogOpen(true);
                                 }}
                                 className="whitespace-nowrap"
                               >
                                 <Send size={14} className="mr-1" />
-                                Additional service
+                                Add payment info
                               </Button>
                             </td>
                           </tr>
@@ -636,11 +636,11 @@ export function IncompletePaymentsCard() {
             )}
           </>
         )}
-        <AdditionalServiceDialog
-          open={serviceDialogOpen}
-          onOpenChange={setServiceDialogOpen}
-          learner={serviceDialogLearner}
-          onDone={fetchIncompletePayments}
+        <PaidInfoDialog
+          open={paidInfoDialogOpen}
+          onOpenChange={setPaidInfoDialogOpen}
+          enrollment={paidInfoDialogData}
+          onSaved={fetchIncompletePayments}
         />
 
         {/* Edit plan + regenerate link */}
