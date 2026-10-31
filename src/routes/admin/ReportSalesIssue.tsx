@@ -26,6 +26,7 @@ import {
   validateDescription,
   validatePhone,
 } from "@/lib/sales-issue-tickets/validation";
+import { uuid } from "@/lib/uuid";
 import {
   type SalesIssueTicket,
   useCreateSalesIssueTicket,
@@ -47,9 +48,9 @@ export default function ReportSalesIssue() {
   // One id per distinct submission: a double click or a network retry of the
   // SAME content reuses it (the server then returns the existing ticket); a
   // changed form gets a fresh one.
-  const requestId = useRef(crypto.randomUUID());
+  const requestId = useRef(uuid());
   const newRequestId = () => {
-    requestId.current = crypto.randomUUID();
+    requestId.current = uuid();
   };
 
   const busy = create.isPending;

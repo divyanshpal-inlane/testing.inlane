@@ -1,9 +1,10 @@
 import type { PrepGameId } from "@/constants/prepGames";
 import { supabase } from "@/lib/supabaseClient";
+import { uuid } from "@/lib/uuid";
 
 export async function recordGameLaunch(gameId: PrepGameId) {
   const { error } = await supabase.rpc("record_game_launch", {
-    p_event_id: crypto.randomUUID(),
+    p_event_id: uuid(),
     p_game_id: gameId,
   });
   if (error) throw error;
