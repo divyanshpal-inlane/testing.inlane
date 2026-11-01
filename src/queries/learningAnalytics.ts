@@ -65,6 +65,45 @@ export interface LearningReport {
   total_rows: number;
   tracking_since: string;
 }
+export interface LearningAnalyticsOverview {
+  total_sessions: number;
+  active_learners: number;
+  video_sessions: number;
+  quiz_sessions: number;
+  completed_sessions: number;
+  active_ms: number;
+  video_plays: number;
+  video_pauses: number;
+  video_seeks: number;
+  video_errors: number;
+  first_correct: number;
+  first_total: number;
+  avg_video_coverage: number;
+  assigned_videos: number;
+  completed_videos: number;
+  assigned_quizzes: number;
+  completed_quizzes: number;
+  correct: number;
+  wrong: number;
+  timeouts: number;
+  daily: {
+    day: string;
+    video_sessions: number;
+    quiz_sessions: number;
+    learners: number;
+  }[];
+  content: {
+    course_id: string;
+    course_title: string;
+    lesson_number: number;
+    content_id: string;
+    title: string;
+    kind: "video" | "quiz";
+    sessions: number;
+    learners: number;
+  }[];
+  tracking_since: string;
+}
 export interface LearningAttempt {
   id: string;
   started_at: string;
@@ -100,6 +139,22 @@ export async function fetchLearningAnalytics(
   });
   if (error) throw error;
   return data as unknown as LearningReport;
+}
+export async function fetchLearningAnalyticsOverview(
+  days: number,
+  course: string,
+  lesson: string,
+) {
+  const { data, error } = await supabase.rpc(
+    "get_learning_analytics_overview",
+    {
+      p_days: days,
+      p_course_id: course || null,
+      p_lesson_number: lesson ? Number(lesson) : null,
+    },
+  );
+  if (error) throw error;
+  return data as unknown as LearningAnalyticsOverview;
 }
 export async function fetchLearningAttempts(
   learnerId: string,
