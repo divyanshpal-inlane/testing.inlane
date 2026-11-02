@@ -2,6 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { ChevronDown, RefreshCw } from "lucide-react";
 import { Fragment, useState } from "react";
 
+import LearningAnalyticsOverview from "@/components/admin/LearningAnalyticsOverview";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { COURSES_DATA } from "@/constants/courses";
@@ -30,6 +31,7 @@ export default function LearningAnalytics({ cacheKey }: { cacheKey: string }) {
   const [lesson, setLesson] = useState("");
   const [page, setPage] = useState(0);
   const [expanded, setExpanded] = useState<string | null>(null);
+  const [showDetails, setShowDetails] = useState(false);
   const report = useQuery({
     queryKey: [
       "learningAnalytics",
@@ -42,6 +44,7 @@ export default function LearningAnalytics({ cacheKey }: { cacheKey: string }) {
     ],
     queryFn: () =>
       fetchLearningAnalytics(search, activity, course, lesson, page),
+    enabled: showDetails,
     retry: false,
   });
   const reset = () => {
@@ -66,6 +69,11 @@ export default function LearningAnalytics({ cacheKey }: { cacheKey: string }) {
           </p>
         )}
       </div>
+      <LearningAnalyticsOverview
+        cacheKey={cacheKey}
+        course={course}
+        lesson={lesson}
+      />
       <form
         className="flex flex-wrap items-end gap-3"
         onSubmit={(e) => {
@@ -151,236 +159,267 @@ export default function LearningAnalytics({ cacheKey }: { cacheKey: string }) {
           Refresh
         </Button>
       </form>
-      {report.isPending ? (
-        <p role="status">Loading learning activity…</p>
-      ) : report.isError ? (
-        <p role="alert" className="rounded-lg bg-red-50 p-4 text-red-800">
-          Unable to load learning activity. Check access and apply the learning
-          analytics migrations, then refresh.
-        </p>
-      ) : (
-        report.data && (
-          <>
-            <p className="text-sm text-gray-600">
-              {report.data.total_rows}{" "}
-              {report.data.total_rows === 1
-                ? "learner matches"
-                : "learners match"}
-              . Expand a learner for each video and quiz.
+      <Button
+        type="button"
+        variant="outline"
+        aria-expanded={showDetails}
+        aria-controls="learning-learner-details"
+        onClick={() => setShowDetails((visible) => !visible)}
+      >
+        {showDetails ? "Hide learner details" : "Show learner details"}
+      </Button>
+      {showDetails && (
+        <div id="learning-learner-details" className="space-y-4">
+          {report.isPending ? (
+            <p role="status">Loading learning activity…</p>
+          ) : report.isError ? (
+            <p role="alert" className="rounded-lg bg-red-50 p-4 text-red-800">
+              Unable to load learning activity. Check access and apply the
+              learning analytics migrations, then refresh.
             </p>
-            <div className="overflow-x-auto rounded-xl border bg-white">
-              <table className="w-full text-left text-sm">
-                <thead className="bg-gray-100">
-                  <tr>
-                    {[
-                      "Learner",
-                      "Overall progress",
-                      "Videos",
-                      "Quizzes",
-                      "Quiz outcomes",
-                      "First-try accuracy",
-                      "Active time",
-                      "Status · last activity",
-                    ].map((h) => (
-                      <th key={h} scope="col" className="whitespace-nowrap p-3">
-                        {h}
-                      </th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {report.data.rows.map((row) => {
-                    const totalContent = row.videos_total + row.quizzes_total;
-                    const completedContent =
-                      row.videos_completed + row.quizzes_completed;
-                    const startedContent = row.items.filter(
-                      (item) => item.sessions > 0,
-                    ).length;
-                    const progressPercent = totalContent
-                      ? Math.round((completedContent / totalContent) * 100)
-                      : 0;
-                    const status =
-                      totalContent === 0
-                        ? "No content assigned"
-                        : completedContent === totalContent
-                          ? "Complete"
-                          : startedContent > 0
-                            ? "In progress"
-                            : "No activity recorded";
-                    const statusClass =
-                      status === "Complete"
-                        ? "bg-green-100 text-green-800"
-                        : status === "In progress"
-                          ? "bg-amber-100 text-amber-900"
-                          : "bg-gray-100 text-gray-700";
-                    return (
-                      <Fragment key={row.learner_id}>
-                        <tr className="border-t align-top">
-                          <td className="p-3">
-                            <button
-                              className="flex items-center gap-2 text-left font-medium"
-                              aria-expanded={expanded === row.learner_id}
-                              onClick={() =>
-                                setExpanded(
-                                  expanded === row.learner_id
-                                    ? null
-                                    : row.learner_id,
-                                )
-                              }
-                            >
-                              <ChevronDown
-                                className={`h-4 w-4 ${expanded === row.learner_id ? "rotate-180" : ""}`}
-                              />
-                              {row.name || "Unnamed learner"}
-                            </button>
-                            <p className="mt-1 pl-6 text-xs text-gray-500">
-                              {row.phone}
-                            </p>
-                          </td>
-                          <td className="min-w-48 p-3">
-                            {totalContent > 0 ? (
-                              <>
-                                <div className="mb-1 flex justify-between gap-2 text-xs">
-                                  <span className="font-medium">
-                                    {completedContent} / {totalContent} complete
-                                  </span>
-                                  <span className="text-gray-600">
-                                    {progressPercent}%
-                                  </span>
-                                </div>
-                                <div
-                                  className="h-2 overflow-hidden rounded-full bg-gray-200"
-                                  role="progressbar"
-                                  aria-label={`Content completed for ${row.name || "learner"}`}
-                                  aria-valuemin={0}
-                                  aria-valuemax={100}
-                                  aria-valuenow={progressPercent}
+          ) : (
+            report.data && (
+              <>
+                <p className="text-sm text-gray-600">
+                  {report.data.total_rows}{" "}
+                  {report.data.total_rows === 1
+                    ? "learner matches"
+                    : "learners match"}
+                  . Expand a learner for each video and quiz.
+                </p>
+                <div className="overflow-x-auto rounded-xl border bg-white">
+                  <table className="w-full text-left text-sm">
+                    <thead className="bg-gray-100">
+                      <tr>
+                        {[
+                          "Learner",
+                          "Overall progress",
+                          "Videos",
+                          "Quizzes",
+                          "Quiz outcomes",
+                          "First-try accuracy",
+                          "Active time",
+                          "Status · last activity",
+                        ].map((h) => (
+                          <th
+                            key={h}
+                            scope="col"
+                            className="whitespace-nowrap p-3"
+                          >
+                            {h}
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {report.data.rows.map((row) => {
+                        const totalContent =
+                          row.videos_total + row.quizzes_total;
+                        const completedContent =
+                          row.videos_completed + row.quizzes_completed;
+                        const startedContent = row.items.filter(
+                          (item) => item.sessions > 0,
+                        ).length;
+                        const progressPercent = totalContent
+                          ? Math.round((completedContent / totalContent) * 100)
+                          : 0;
+                        const status =
+                          totalContent === 0
+                            ? "No content assigned"
+                            : completedContent === totalContent
+                              ? "Complete"
+                              : startedContent > 0
+                                ? "In progress"
+                                : "No activity recorded";
+                        const statusClass =
+                          status === "Complete"
+                            ? "bg-green-100 text-green-800"
+                            : status === "In progress"
+                              ? "bg-amber-100 text-amber-900"
+                              : "bg-gray-100 text-gray-700";
+                        return (
+                          <Fragment key={row.learner_id}>
+                            <tr className="border-t align-top">
+                              <td className="p-3">
+                                <button
+                                  className="flex items-center gap-2 text-left font-medium"
+                                  aria-expanded={expanded === row.learner_id}
+                                  onClick={() =>
+                                    setExpanded(
+                                      expanded === row.learner_id
+                                        ? null
+                                        : row.learner_id,
+                                    )
+                                  }
                                 >
-                                  <div
-                                    className="h-full rounded-full bg-violet-600"
-                                    style={{ width: `${progressPercent}%` }}
+                                  <ChevronDown
+                                    className={`h-4 w-4 ${expanded === row.learner_id ? "rotate-180" : ""}`}
                                   />
-                                </div>
-                                <p className="mt-1 text-xs text-gray-500">
-                                  {startedContent} / {totalContent} started
+                                  {row.name || "Unnamed learner"}
+                                </button>
+                                <p className="mt-1 pl-6 text-xs text-gray-500">
+                                  {row.phone}
                                 </p>
-                              </>
-                            ) : (
-                              <span className="text-gray-500">No content</span>
+                              </td>
+                              <td className="min-w-48 p-3">
+                                {totalContent > 0 ? (
+                                  <>
+                                    <div className="mb-1 flex justify-between gap-2 text-xs">
+                                      <span className="font-medium">
+                                        {completedContent} / {totalContent}{" "}
+                                        complete
+                                      </span>
+                                      <span className="text-gray-600">
+                                        {progressPercent}%
+                                      </span>
+                                    </div>
+                                    <div
+                                      className="h-2 overflow-hidden rounded-full bg-gray-200"
+                                      role="progressbar"
+                                      aria-label={`Content completed for ${row.name || "learner"}`}
+                                      aria-valuemin={0}
+                                      aria-valuemax={100}
+                                      aria-valuenow={progressPercent}
+                                    >
+                                      <div
+                                        className="h-full rounded-full bg-violet-600"
+                                        style={{ width: `${progressPercent}%` }}
+                                      />
+                                    </div>
+                                    <p className="mt-1 text-xs text-gray-500">
+                                      {startedContent} / {totalContent} started
+                                    </p>
+                                  </>
+                                ) : (
+                                  <span className="text-gray-500">
+                                    No content
+                                  </span>
+                                )}
+                              </td>
+                              <td className="p-3">
+                                {ratio(row.videos_completed, row.videos_total)}
+                              </td>
+                              <td className="p-3">
+                                {ratio(
+                                  row.quizzes_completed,
+                                  row.quizzes_total,
+                                )}
+                              </td>
+                              <td className="whitespace-nowrap p-3">
+                                <span className="text-green-700">
+                                  {row.correct} correct
+                                </span>
+                                <span className="text-gray-400"> · </span>
+                                <span className="text-red-700">
+                                  {row.wrong} wrong
+                                </span>
+                                <span className="text-gray-400"> · </span>
+                                <span className="text-amber-800">
+                                  {row.timeouts} timed out
+                                </span>
+                              </td>
+                              <td className="p-3">
+                                {accuracy(row.first_correct, row.first_total)}
+                                {row.first_total > 0 && (
+                                  <p className="text-xs text-gray-500">
+                                    {row.first_correct} / {row.first_total}{" "}
+                                    first answers
+                                  </p>
+                                )}
+                              </td>
+                              <td className="whitespace-nowrap p-3">
+                                {duration(row.active_ms)}
+                              </td>
+                              <td className="min-w-44 p-3">
+                                <span
+                                  className={`rounded-full px-2 py-1 text-xs font-medium ${statusClass}`}
+                                >
+                                  {status}
+                                </span>
+                                <p className="mt-2 whitespace-nowrap text-xs text-gray-600">
+                                  {date(row.last_seen)}
+                                </p>
+                              </td>
+                            </tr>
+                            {expanded === row.learner_id && (
+                              <tr>
+                                <td
+                                  colSpan={8}
+                                  className="border-t bg-gray-50 p-4"
+                                >
+                                  <div className="space-y-3">
+                                    <h3 className="font-semibold">
+                                      Learning activity for{" "}
+                                      {row.name || row.phone}
+                                    </h3>
+                                    {row.items.length === 0 ? (
+                                      <p>
+                                        No configured content for this learner’s
+                                        enrolled courses.
+                                      </p>
+                                    ) : (
+                                      row.items.map((item) => (
+                                        <ContentActivity
+                                          key={`${item.course_id}/${item.lesson_number}/${item.content_id}`}
+                                          learnerId={row.learner_id}
+                                          item={item}
+                                          cacheKey={cacheKey}
+                                        />
+                                      ))
+                                    )}
+                                  </div>
+                                </td>
+                              </tr>
                             )}
-                          </td>
-                          <td className="p-3">
-                            {ratio(row.videos_completed, row.videos_total)}
-                          </td>
-                          <td className="p-3">
-                            {ratio(row.quizzes_completed, row.quizzes_total)}
-                          </td>
-                          <td className="whitespace-nowrap p-3">
-                            <span className="text-green-700">
-                              {row.correct} correct
-                            </span>
-                            <span className="text-gray-400"> · </span>
-                            <span className="text-red-700">
-                              {row.wrong} wrong
-                            </span>
-                            <span className="text-gray-400"> · </span>
-                            <span className="text-amber-800">
-                              {row.timeouts} timed out
-                            </span>
-                          </td>
-                          <td className="p-3">
-                            {accuracy(row.first_correct, row.first_total)}
-                            {row.first_total > 0 && (
-                              <p className="text-xs text-gray-500">
-                                {row.first_correct} / {row.first_total} first
-                                answers
-                              </p>
-                            )}
-                          </td>
-                          <td className="whitespace-nowrap p-3">
-                            {duration(row.active_ms)}
-                          </td>
-                          <td className="min-w-44 p-3">
-                            <span
-                              className={`rounded-full px-2 py-1 text-xs font-medium ${statusClass}`}
-                            >
-                              {status}
-                            </span>
-                            <p className="mt-2 whitespace-nowrap text-xs text-gray-600">
-                              {date(row.last_seen)}
-                            </p>
+                          </Fragment>
+                        );
+                      })}
+                      {report.data.rows.length === 0 && (
+                        <tr>
+                          <td
+                            colSpan={8}
+                            className="p-8 text-center text-gray-500"
+                          >
+                            No learners match these filters.
                           </td>
                         </tr>
-                        {expanded === row.learner_id && (
-                          <tr>
-                            <td colSpan={8} className="border-t bg-gray-50 p-4">
-                              <div className="space-y-3">
-                                <h3 className="font-semibold">
-                                  Learning activity for {row.name || row.phone}
-                                </h3>
-                                {row.items.length === 0 ? (
-                                  <p>
-                                    No configured content for this learner’s
-                                    enrolled courses.
-                                  </p>
-                                ) : (
-                                  row.items.map((item) => (
-                                    <ContentActivity
-                                      key={`${item.course_id}/${item.lesson_number}/${item.content_id}`}
-                                      learnerId={row.learner_id}
-                                      item={item}
-                                      cacheKey={cacheKey}
-                                    />
-                                  ))
-                                )}
-                              </div>
-                            </td>
-                          </tr>
-                        )}
-                      </Fragment>
-                    );
-                  })}
-                  {report.data.rows.length === 0 && (
-                    <tr>
-                      <td colSpan={8} className="p-8 text-center text-gray-500">
-                        No learners match these filters.
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-            <nav
-              className="flex items-center gap-3"
-              aria-label="Learning report pages"
-            >
-              <Button
-                variant="outline"
-                disabled={page === 0}
-                onClick={() => {
-                  setPage(page - 1);
-                  setExpanded(null);
-                }}
-              >
-                Previous
-              </Button>
-              <span className="text-sm">
-                Page {page + 1} of{" "}
-                {Math.max(1, Math.ceil(report.data.total_rows / 50))}
-              </span>
-              <Button
-                variant="outline"
-                disabled={(page + 1) * 50 >= report.data.total_rows}
-                onClick={() => {
-                  setPage(page + 1);
-                  setExpanded(null);
-                }}
-              >
-                Next
-              </Button>
-            </nav>
-          </>
-        )
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+                <nav
+                  className="flex items-center gap-3"
+                  aria-label="Learning report pages"
+                >
+                  <Button
+                    variant="outline"
+                    disabled={page === 0}
+                    onClick={() => {
+                      setPage(page - 1);
+                      setExpanded(null);
+                    }}
+                  >
+                    Previous
+                  </Button>
+                  <span className="text-sm">
+                    Page {page + 1} of{" "}
+                    {Math.max(1, Math.ceil(report.data.total_rows / 50))}
+                  </span>
+                  <Button
+                    variant="outline"
+                    disabled={(page + 1) * 50 >= report.data.total_rows}
+                    onClick={() => {
+                      setPage(page + 1);
+                      setExpanded(null);
+                    }}
+                  >
+                    Next
+                  </Button>
+                </nav>
+              </>
+            )
+          )}
+        </div>
       )}
     </section>
   );

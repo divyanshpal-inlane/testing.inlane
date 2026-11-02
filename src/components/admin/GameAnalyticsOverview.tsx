@@ -26,6 +26,10 @@ export default function GameAnalyticsOverview({
     retry: false,
   });
   const data = overview.data;
+  const repeatClicks = data
+    ? data.total_launches -
+      data.games.reduce((total, item) => total + item.learners, 0)
+    : 0;
   const maxLaunches = Math.max(
     1,
     ...(data?.games.map((item) => item.launches) ?? []),
@@ -37,7 +41,9 @@ export default function GameAnalyticsOverview({
   const points = (data?.daily ?? [])
     .map((item, index) => {
       const x =
-        data!.daily.length < 2 ? 50 : (index / (data!.daily.length - 1)) * 100;
+        data!.daily.length < 2
+          ? 55
+          : 10 + (index / (data!.daily.length - 1)) * 90;
       const y = 95 - (item.launches / maxDaily) * 85;
       return `${x},${y}`;
     })
@@ -84,14 +90,28 @@ export default function GameAnalyticsOverview({
         </p>
       ) : data ? (
         <>
-          <div className="grid gap-4 sm:grid-cols-3">
+          <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
             {[
-              { label: "Total launches", value: data.total_launches },
+              {
+                label: "Play now clicks",
+                value: data.total_launches,
+                note: "Clicks recorded in Prep",
+              },
               {
                 label: "Learners who opened a game",
                 value: data.unique_learners,
+                note: "Distinct learners in this range",
               },
-              { label: "Returning learners", value: data.returning_learners },
+              {
+                label: "Returning learners",
+                value: data.returning_learners,
+                note: `${data.unique_learners ? Math.round((data.returning_learners / data.unique_learners) * 100) : 0}% opened a game on 2+ different days`,
+              },
+              {
+                label: "Repeat clicks",
+                value: repeatClicks,
+                note: "Clicks after the first click on each game in this range",
+              },
             ].map((item) => (
               <Card key={item.label}>
                 <CardHeader className="pb-2">
@@ -103,6 +123,7 @@ export default function GameAnalyticsOverview({
                   <p className="text-3xl font-semibold">
                     {item.value.toLocaleString()}
                   </p>
+                  <p className="mt-1 text-xs text-gray-500">{item.note}</p>
                 </CardContent>
               </Card>
             ))}
@@ -112,8 +133,8 @@ export default function GameAnalyticsOverview({
             {new Date(data.tracking_since).toLocaleDateString()}.
           </p>
           <p className="text-xs text-gray-500">
-            The date range filters this overview. Learner history below includes
-            all recorded dates.
+            Counts use clicks recorded in the selected date range. Learner
+            history below includes all recorded dates.
           </p>
 
           <div className="grid gap-4 lg:grid-cols-2">
@@ -122,6 +143,9 @@ export default function GameAnalyticsOverview({
                 <CardTitle>Which games were opened?</CardTitle>
               </CardHeader>
               <CardContent className="space-y-4">
+                <p className="text-xs text-gray-500">
+                  Bar length compares Play now clicks across games.
+                </p>
                 {data.games.map((item) => {
                   const title =
                     PREP_GAMES.find(
@@ -166,24 +190,31 @@ export default function GameAnalyticsOverview({
                 <div
                   className="h-48 w-full"
                   role="img"
-                  aria-label="Daily game launch counts"
+                  aria-label={`Daily Play now clicks, from 0 to ${maxDaily} clicks per day`}
                 >
                   <svg
-                    viewBox="0 0 100 100"
+                    viewBox="0 0 110 100"
                     preserveAspectRatio="none"
                     className="h-full w-full overflow-visible"
                   >
-                    {[10, 35, 60, 85].map((y) => (
-                      <line
-                        key={y}
-                        x1="0"
-                        x2="100"
-                        y1={y}
-                        y2={y}
-                        stroke="#e5e7eb"
-                        strokeWidth="0.5"
-                      />
-                    ))}
+                    {[10, 38, 66, 95].map((y, index) => {
+                      const value = Math.round(maxDaily * (1 - index / 3));
+                      return (
+                        <g key={y}>
+                          <line
+                            x1="10"
+                            x2="100"
+                            y1={y}
+                            y2={y}
+                            stroke="#e5e7eb"
+                            strokeWidth="0.5"
+                          />
+                          <text x="0" y={y + 1.5} fontSize="3" fill="#6b7280">
+                            {value}
+                          </text>
+                        </g>
+                      );
+                    })}
                     {data.daily.length > 1 && (
                       <polyline
                         points={points}
@@ -196,8 +227,8 @@ export default function GameAnalyticsOverview({
                     {data.daily.map((item, index) => {
                       const x =
                         data.daily.length < 2
-                          ? 50
-                          : (index / (data.daily.length - 1)) * 100;
+                          ? 55
+                          : 10 + (index / (data.daily.length - 1)) * 90;
                       const y = 95 - (item.launches / maxDaily) * 85;
                       return (
                         <circle
@@ -221,8 +252,8 @@ export default function GameAnalyticsOverview({
                   <span>{data.daily[data.daily.length - 1]?.day}</span>
                 </div>
                 <p className="mt-2 text-xs text-gray-500">
-                  Each point is one day. Hover a point to see launches and
-                  learners.
+                  Vertical scale: Play now clicks per day. Each point is one
+                  day; hover a point to see clicks and distinct learners.
                 </p>
               </CardContent>
             </Card>

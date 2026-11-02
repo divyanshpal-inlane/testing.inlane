@@ -1457,6 +1457,14 @@ export type Database = {
         };
         Returns: Json;
       };
+      get_learning_analytics_overview: {
+        Args: {
+          p_days: number;
+          p_course_id: string | null;
+          p_lesson_number: number | null;
+        };
+        Returns: Json;
+      };
       get_learning_attempts: {
         Args: {
           p_learner_id: string;
