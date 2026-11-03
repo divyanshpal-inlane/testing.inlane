@@ -457,7 +457,10 @@ export default function App() {
                     element={<InstructorPerformance />}
                   />
                   <Route path="control-tower" element={<ControlTower />} />
-                  <Route path="lesson-alerts" element={<LessonAlertDashboard />} />
+                  <Route
+                    path="lesson-alerts"
+                    element={<LessonAlertDashboard />}
+                  />
                 </Route>
                 <Route path="/payment" element={<PaymentPage />} />
                 <Route path="/payment/callback" element={<PaymentCallback />} />
