@@ -27,6 +27,7 @@ export function invalidateSchedulingRequestQueries(
         ? ["learnerRescheduleRequests", learnerId]
         : ["learnerRescheduleRequests"],
     }),
+    queryClient.invalidateQueries({ queryKey: ["scheduling-request-stats"] }),
   ]);
 }
 
@@ -302,6 +303,38 @@ export type SchedulingRequests = Exclude<
   Awaited<ReturnType<typeof useSchedulingRequests>>["data"],
   null | undefined
 >;
+
+export type SchedulingRequestStats = {
+  new_today: number;
+  new_pending: number;
+  new_resolved_today: number;
+};
+
+// Live counters for the Schedule Management header: new student requests
+// that came in today, how many of those are still pending, and how many
+// were resolved (scheduled) today. Computed in Postgres (same de-dup rule
+// as the "New Schedules" queue) so it can't drift from what admins see
+// in the list.
+export function useSchedulingRequestStats() {
+  return useQuery({
+    queryKey: ["scheduling-request-stats"],
+    queryFn: async () => {
+      // Cast: `supabase.rpc` typings come from generated database.types.ts,
+      // which is regenerated after a migration is applied to the DB. This
+      // RPC ships in the same PR as its migration, so the generated types
+      // won't know about it until the next type-gen pass post-deploy.
+      const { data, error } = await (
+        supabase.rpc as unknown as (
+          fn: "scheduling_request_stats",
+        ) => Promise<{ data: unknown; error: { message: string } | null }>
+      )("scheduling_request_stats");
+      if (error) throw error;
+      return data as unknown as SchedulingRequestStats;
+    },
+    staleTime: 30 * 1000,
+    refetchInterval: 30 * 1000,
+  });
+}
 
 type Preference = Database["public"]["Tables"]["schedule_preferences"]["Row"];
 

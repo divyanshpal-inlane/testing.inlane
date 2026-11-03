@@ -7,7 +7,10 @@ import { useQuery } from "@tanstack/react-query";
 import { format } from "date-fns";
 import {
   ArrowLeft,
+  CheckCircle2,
+  Clock,
   Download,
+  Inbox,
   Loader2,
   MoreHorizontal,
   RefreshCcw,
@@ -15,7 +18,14 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useNavigate } from "react-router-dom";
 
 import InstructorAnalytics from "@/components/admin/InstructorAnalytics";
@@ -67,6 +77,7 @@ import {
   useEnrollmentTypesByLearner,
   useInfiniteSchedulingRequests,
   useSchedulingRequests,
+  useSchedulingRequestStats,
 } from "@/queries/preferences";
 import {
   DAYS_OF_WEEK,
@@ -180,6 +191,37 @@ function useInfiniteScrollSentinel(
   return sentinelRef;
 }
 
+// Small header metric card for the live new-student-request counters.
+function RequestStatCard({
+  icon,
+  label,
+  value,
+  loading,
+  tone,
+}: {
+  icon: ReactNode;
+  label: string;
+  value: number | undefined;
+  loading: boolean;
+  tone: string;
+}) {
+  return (
+    <div className="flex items-center gap-3 rounded-lg border bg-white p-3">
+      <div className="rounded-full bg-muted p-2 text-muted-foreground">
+        {icon}
+      </div>
+      <div>
+        <div className="text-xs text-muted-foreground">{label}</div>
+        {loading ? (
+          <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
+        ) : (
+          <div className={`text-xl font-bold ${tone}`}>{value ?? "—"}</div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export default function AdminSchedules() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -195,6 +237,12 @@ export default function AdminSchedules() {
     hasNextPage: hasNextRequestsPage,
     isFetchingNextPage: isFetchingNextRequestsPage,
   } = useInfiniteSchedulingRequests();
+
+  // Live header counters: new student requests today, still pending, and
+  // resolved today. Independent of the paginated queue above so they stay
+  // accurate even before later pages have loaded.
+  const { data: requestStats, isLoading: requestStatsLoading } =
+    useSchedulingRequestStats();
 
   // Log any query errors
   useEffect(() => {
@@ -1240,6 +1288,35 @@ export default function AdminSchedules() {
             Scheduling requests could not be loaded. Please refresh to retry.
           </p>
         )}
+
+        {/* Live new-student-request counters: today's intake, what's still
+            pending, and what got resolved (scheduled) today. Refreshes every
+            30s and whenever a request is created/completed anywhere. */}
+        <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
+          <RequestStatCard
+            icon={<Inbox className="h-4 w-4" />}
+            label="New requests today"
+            value={requestStats?.new_today}
+            loading={requestStatsLoading}
+            tone="text-foreground"
+          />
+          <RequestStatCard
+            icon={<Clock className="h-4 w-4" />}
+            label="New requests pending"
+            value={requestStats?.new_pending}
+            loading={requestStatsLoading}
+            tone={
+              requestStats?.new_pending ? "text-amber-700" : "text-foreground"
+            }
+          />
+          <RequestStatCard
+            icon={<CheckCircle2 className="h-4 w-4" />}
+            label="Resolved today"
+            value={requestStats?.new_resolved_today}
+            loading={requestStatsLoading}
+            tone="text-emerald-700"
+          />
+        </div>
       </div>
 
       <Tabs
