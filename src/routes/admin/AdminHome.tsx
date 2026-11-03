@@ -17,6 +17,7 @@ import {
   Loader2,
   Lock,
   LogOut,
+  MailCheck,
   Map,
   MessageSquare,
   PhoneCall,
@@ -689,6 +690,33 @@ export default function AdminHome() {
                 <CardContent>
                   <Button className="w-full" variant="ghost">
                     Access User Management
+                  </Button>
+                </CardContent>
+              </Link>
+            </Card>
+          )}
+
+          {(currentAdmin?.is_admin || currentAdmin?.is_super_admin) && (
+            <Card className="border-emerald-200 transition-all hover:shadow-lg">
+              <Link to="/admin/lesson-alerts">
+                <CardHeader>
+                  <div className="flex items-center gap-4">
+                    <div className="rounded-lg bg-emerald-100 p-2 text-emerald-700">
+                      <MailCheck size={24} />
+                    </div>
+                    <div>
+                      <CardTitle className="text-xl">
+                        Lesson Alert Tests
+                      </CardTitle>
+                      <CardDescription className="mt-1">
+                        Send test emails for all 16 lesson alert scenarios
+                      </CardDescription>
+                    </div>
+                  </div>
+                </CardHeader>
+                <CardContent>
+                  <Button className="w-full" variant="ghost">
+                    Open Alert Test Dashboard
                   </Button>
                 </CardContent>
               </Link>
