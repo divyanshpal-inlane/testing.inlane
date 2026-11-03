@@ -76,6 +76,7 @@ import {
   SchedulingRequests,
   useEnrollmentTypesByLearner,
   useInfiniteSchedulingRequests,
+  useResolvedTodayRequests,
   useSchedulingRequests,
   useSchedulingRequestStats,
 } from "@/queries/preferences";
@@ -192,21 +193,32 @@ function useInfiniteScrollSentinel(
 }
 
 // Small header metric card for the live new-student-request counters.
+// Optionally clickable to drill into the underlying list (used by "Resolved
+// today").
 function RequestStatCard({
   icon,
   label,
   value,
   loading,
   tone,
+  onClick,
 }: {
   icon: ReactNode;
   label: string;
   value: number | undefined;
   loading: boolean;
   tone: string;
+  onClick?: () => void;
 }) {
+  const Tag = onClick ? "button" : "div";
   return (
-    <div className="flex items-center gap-3 rounded-lg border bg-white p-3">
+    <Tag
+      type={onClick ? "button" : undefined}
+      onClick={onClick}
+      className={`flex items-center gap-3 rounded-lg border bg-white p-3 text-left ${
+        onClick ? "cursor-pointer transition hover:shadow-md" : ""
+      }`}
+    >
       <div className="rounded-full bg-muted p-2 text-muted-foreground">
         {icon}
       </div>
@@ -218,7 +230,7 @@ function RequestStatCard({
           <div className={`text-xl font-bold ${tone}`}>{value ?? "—"}</div>
         )}
       </div>
-    </div>
+    </Tag>
   );
 }
 
@@ -243,6 +255,13 @@ export default function AdminSchedules() {
   // accurate even before later pages have loaded.
   const { data: requestStats, isLoading: requestStatsLoading } =
     useSchedulingRequestStats();
+
+  // "Resolved today" drill-down dialog: fetched lazily, only once the admin
+  // actually clicks the card.
+  const [showResolvedTodayDialog, setShowResolvedTodayDialog] =
+    useState(false);
+  const { data: resolvedTodayRequests, isLoading: resolvedTodayLoading } =
+    useResolvedTodayRequests(showResolvedTodayDialog);
 
   // Log any query errors
   useEffect(() => {
@@ -1315,9 +1334,56 @@ export default function AdminSchedules() {
             value={requestStats?.new_resolved_today}
             loading={requestStatsLoading}
             tone="text-emerald-700"
+            onClick={() => setShowResolvedTodayDialog(true)}
           />
         </div>
       </div>
+
+      <Dialog
+        open={showResolvedTodayDialog}
+        onOpenChange={setShowResolvedTodayDialog}
+      >
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>
+              Resolved today ({requestStats?.new_resolved_today ?? 0})
+            </DialogTitle>
+            <DialogDescription>
+              New requests that were scheduled (resolved) today.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="max-h-[60vh] space-y-2 overflow-y-auto">
+            {resolvedTodayLoading ? (
+              <div className="flex justify-center py-6">
+                <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
+              </div>
+            ) : resolvedTodayRequests && resolvedTodayRequests.length > 0 ? (
+              resolvedTodayRequests.map((r) => (
+                <div
+                  key={r.id}
+                  className="flex items-center justify-between rounded-lg border p-3"
+                >
+                  <div>
+                    <div className="font-medium">
+                      {r.Learner?.name || "Unknown learner"}
+                    </div>
+                    <div className="text-sm text-muted-foreground">
+                      {r.Learner?.phone || "—"}
+                    </div>
+                  </div>
+                  <div className="text-right text-sm text-muted-foreground">
+                    {format(new Date(r.updated_at), "dd MMM, hh:mm a")}
+                  </div>
+                </div>
+              ))
+            ) : (
+              <p className="py-6 text-center text-sm text-muted-foreground">
+                No requests resolved yet today.
+              </p>
+            )}
+          </div>
+        </DialogContent>
+      </Dialog>
 
       <Tabs
         defaultValue="active"

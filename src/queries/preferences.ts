@@ -336,6 +336,47 @@ export function useSchedulingRequestStats() {
   });
 }
 
+// Asia/Kolkata has no DST, so a fixed +5:30 offset is enough to find "today"
+// without pulling in a timezone library — matches the p_tz default used by
+// scheduling_request_stats() in Postgres.
+function startOfTodayIST(): string {
+  const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+  const istNow = new Date(Date.now() + IST_OFFSET_MS);
+  const y = istNow.getUTCFullYear();
+  const m = istNow.getUTCMonth();
+  const d = istNow.getUTCDate();
+  return new Date(Date.UTC(y, m, d) - IST_OFFSET_MS).toISOString();
+}
+
+export type ResolvedTodayRequest = {
+  id: string;
+  learner_id: string;
+  updated_at: string;
+  Learner: { name: string | null; phone: string | null } | null;
+};
+
+// Drill-down list behind the "Resolved today" stat card: the actual new
+// requests that were completed (scheduled) today, newest first.
+export function useResolvedTodayRequests(enabled: boolean) {
+  return useQuery({
+    queryKey: ["scheduling-requests-resolved-today"],
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from("reschedule_requests")
+        .select("id, learner_id, updated_at, Learner(name, phone)")
+        .eq("type", "new")
+        .eq("status", "completed")
+        .gte("updated_at", startOfTodayIST())
+        .order("updated_at", { ascending: false });
+
+      if (error) throw error;
+      return (data ?? []) as unknown as ResolvedTodayRequest[];
+    },
+    enabled,
+    staleTime: 30 * 1000,
+  });
+}
+
 type Preference = Database["public"]["Tables"]["schedule_preferences"]["Row"];
 
 export function usePreferences(learnerId: string) {
