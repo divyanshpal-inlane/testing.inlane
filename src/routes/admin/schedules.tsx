@@ -7,7 +7,10 @@ import { useQuery } from "@tanstack/react-query";
 import { format } from "date-fns";
 import {
   ArrowLeft,
+  CheckCircle2,
+  Clock,
   Download,
+  Inbox,
   Loader2,
   MoreHorizontal,
   RefreshCcw,
@@ -15,7 +18,14 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useNavigate } from "react-router-dom";
 
 import InstructorAnalytics from "@/components/admin/InstructorAnalytics";
@@ -66,7 +76,9 @@ import {
   SchedulingRequests,
   useEnrollmentTypesByLearner,
   useInfiniteSchedulingRequests,
+  useResolvedTodayRequests,
   useSchedulingRequests,
+  useSchedulingRequestStats,
 } from "@/queries/preferences";
 import {
   DAYS_OF_WEEK,
@@ -180,6 +192,48 @@ function useInfiniteScrollSentinel(
   return sentinelRef;
 }
 
+// Small header metric card for the live new-student-request counters.
+// Optionally clickable to drill into the underlying list (used by "Resolved
+// today").
+function RequestStatCard({
+  icon,
+  label,
+  value,
+  loading,
+  tone,
+  onClick,
+}: {
+  icon: ReactNode;
+  label: string;
+  value: number | undefined;
+  loading: boolean;
+  tone: string;
+  onClick?: () => void;
+}) {
+  const Tag = onClick ? "button" : "div";
+  return (
+    <Tag
+      type={onClick ? "button" : undefined}
+      onClick={onClick}
+      className={`flex items-center gap-3 rounded-lg border bg-white p-3 text-left ${
+        onClick ? "cursor-pointer transition hover:shadow-md" : ""
+      }`}
+    >
+      <div className="rounded-full bg-muted p-2 text-muted-foreground">
+        {icon}
+      </div>
+      <div>
+        <div className="text-xs text-muted-foreground">{label}</div>
+        {loading ? (
+          <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
+        ) : (
+          <div className={`text-xl font-bold ${tone}`}>{value ?? "—"}</div>
+        )}
+      </div>
+    </Tag>
+  );
+}
+
 export default function AdminSchedules() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -195,6 +249,19 @@ export default function AdminSchedules() {
     hasNextPage: hasNextRequestsPage,
     isFetchingNextPage: isFetchingNextRequestsPage,
   } = useInfiniteSchedulingRequests();
+
+  // Live header counters: new student requests today, still pending, and
+  // resolved today. Independent of the paginated queue above so they stay
+  // accurate even before later pages have loaded.
+  const { data: requestStats, isLoading: requestStatsLoading } =
+    useSchedulingRequestStats();
+
+  // "Resolved today" drill-down dialog: fetched lazily, only once the admin
+  // actually clicks the card.
+  const [showResolvedTodayDialog, setShowResolvedTodayDialog] =
+    useState(false);
+  const { data: resolvedTodayRequests, isLoading: resolvedTodayLoading } =
+    useResolvedTodayRequests(showResolvedTodayDialog);
 
   // Log any query errors
   useEffect(() => {
@@ -1240,7 +1307,83 @@ export default function AdminSchedules() {
             Scheduling requests could not be loaded. Please refresh to retry.
           </p>
         )}
+
+        {/* Live new-student-request counters: today's intake, what's still
+            pending, and what got resolved (scheduled) today. Refreshes every
+            30s and whenever a request is created/completed anywhere. */}
+        <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
+          <RequestStatCard
+            icon={<Inbox className="h-4 w-4" />}
+            label="New requests today"
+            value={requestStats?.new_today}
+            loading={requestStatsLoading}
+            tone="text-foreground"
+          />
+          <RequestStatCard
+            icon={<Clock className="h-4 w-4" />}
+            label="New requests pending"
+            value={requestStats?.new_pending}
+            loading={requestStatsLoading}
+            tone={
+              requestStats?.new_pending ? "text-amber-700" : "text-foreground"
+            }
+          />
+          <RequestStatCard
+            icon={<CheckCircle2 className="h-4 w-4" />}
+            label="Resolved today"
+            value={requestStats?.new_resolved_today}
+            loading={requestStatsLoading}
+            tone="text-emerald-700"
+            onClick={() => setShowResolvedTodayDialog(true)}
+          />
+        </div>
       </div>
+
+      <Dialog
+        open={showResolvedTodayDialog}
+        onOpenChange={setShowResolvedTodayDialog}
+      >
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>
+              Resolved today ({requestStats?.new_resolved_today ?? 0})
+            </DialogTitle>
+            <DialogDescription>
+              New requests that were scheduled (resolved) today.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="max-h-[60vh] space-y-2 overflow-y-auto">
+            {resolvedTodayLoading ? (
+              <div className="flex justify-center py-6">
+                <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
+              </div>
+            ) : resolvedTodayRequests && resolvedTodayRequests.length > 0 ? (
+              resolvedTodayRequests.map((r) => (
+                <div
+                  key={r.id}
+                  className="flex items-center justify-between rounded-lg border p-3"
+                >
+                  <div>
+                    <div className="font-medium">
+                      {r.Learner?.name || "Unknown learner"}
+                    </div>
+                    <div className="text-sm text-muted-foreground">
+                      {r.Learner?.phone || "—"}
+                    </div>
+                  </div>
+                  <div className="text-right text-sm text-muted-foreground">
+                    {format(new Date(r.updated_at), "dd MMM, hh:mm a")}
+                  </div>
+                </div>
+              ))
+            ) : (
+              <p className="py-6 text-center text-sm text-muted-foreground">
+                No requests resolved yet today.
+              </p>
+            )}
+          </div>
+        </DialogContent>
+      </Dialog>
 
       <Tabs
         defaultValue="active"
