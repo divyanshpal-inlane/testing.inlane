@@ -45,6 +45,7 @@ import {
   Loader2,
   Map,
   MapPin,
+  Phone,
   Plus,
   PlusCircle,
   Search,
@@ -72,6 +73,7 @@ import {
 } from "react-router-dom";
 
 import { SearchInstructorScheduleInfo } from "@/components/admin/InstructorScheduleInfo";
+import { SendSlotsWhatsApp } from "@/components/admin/sales-dashboard/SendSlotsWhatsApp";
 import { CalendarImport } from "@/components/instructor/CalendarImport";
 import type { ZoneCoordinate } from "@/components/instructor-zones/types";
 import ZoneDrawingEditor from "@/components/instructor-zones/ZoneDrawingEditor";
@@ -113,6 +115,7 @@ import {
 import { usePhoneVisibility } from "@/context/phone-visibility-context";
 import { useAdminImportedCalendar } from "@/hooks/useAdminImportedCalendar";
 import { fetchInstructorModuleSchedules } from "@/lib/admin-schedules";
+import { istTodayISO, normalizePhone } from "@/lib/sales-dashboard/validation";
 import {
   deleteZoneById,
   insertZone,
@@ -2929,14 +2932,6 @@ function WeeklyScheduleView({
       return false;
     }
 
-    if (formDataSchedule.tentative_details.paid_info.length === 0) {
-      toast({
-        title: "Error",
-        description: "Paid/Unpaid information is required",
-        variant: "destructive",
-      });
-      return false;
-    }
 
     if (formDataSchedule.tentative_details.pickup_location.length === 0) {
       toast({
@@ -2992,19 +2987,6 @@ function WeeklyScheduleView({
 
     copyTentativeMutation.mutate(tentativeScheduleCopy);
     // tentativeScheduleMutation.mutate(tentativeScheduleCopy);
-  };
-
-  const handlePaidInfoChange = (
-    value: "Unpaid" | "Half paid" | "Full paid" | null,
-  ) => {
-    setTentativeSchedule({
-      ...tentativeSchedule,
-      // Correctly update the nested 'tentative_details' object
-      tentative_details: {
-        ...tentativeSchedule.tentative_details,
-        paid_info: value,
-      },
-    });
   };
 
   // Handle address change with coordinates - Tentative Schedule
@@ -3464,11 +3446,15 @@ function WeeklyScheduleView({
       : schedules.filter((schedule) => {
           // console.log("Filtering schedule:", schedule, "with searchQuery:", searchQuery);
           let nameMatch = false;
+          let phoneMatch = false;
           if (!schedule?.isTentative) {
             nameMatch = schedule?.learner?.name
               ?.toLowerCase()
               .includes(searchQuery.toLowerCase());
-            return nameMatch;
+            phoneMatch = schedule?.learner?.phone
+              ?.toLowerCase()
+              .includes(searchQuery.toLowerCase());
+            return nameMatch || phoneMatch;
           } else {
             const tentativeDetails = schedule.tentative_details || {};
             // console.log("Filtering tentativeDetails:", tentativeDetails);
@@ -3489,6 +3475,9 @@ function WeeklyScheduleView({
               schedule?.learner?.phone
                 ?.toLowerCase()
                 .includes(searchQuery.toLowerCase());
+            phoneMatch = tentativeDetails?.phone
+              ?.toLowerCase()
+              .includes(searchQuery.toLowerCase());
             const descriptionMatch = tentativeDetails?.description
               ?.toLowerCase()
               .includes(searchQuery.toLowerCase());
@@ -4024,6 +4013,13 @@ function WeeklyScheduleView({
                                       </div>
                                       <div className="text-xs">
                                         <span className="font-semibold">
+                                          Phone:
+                                        </span>{" "}
+                                        {schedule.tentative_details?.phone ||
+                                          "N/A"}
+                                      </div>
+                                      <div className="text-xs">
+                                        <span className="font-semibold">
                                           Desc:
                                         </span>{" "}
                                         {schedule.tentative_details
@@ -4059,6 +4055,12 @@ function WeeklyScheduleView({
                                           Learner:
                                         </span>{" "}
                                         {schedule.learner?.name || "N/A"}
+                                      </div>
+                                      <div className="text-xs">
+                                        <span className="font-semibold">
+                                          Phone:
+                                        </span>{" "}
+                                        {schedule.learner?.phone || "N/A"}
                                       </div>
 
                                       {/* Map Link */}
@@ -4197,31 +4199,14 @@ function WeeklyScheduleView({
                 />
               </div>
               <div className="grid grid-cols-4 items-center gap-4">
-                <Label
-                  htmlFor="tentative_details-paid_info"
-                  className="text-right"
-                >
-                  Paid information
-                </Label>
-                <Select
-                  value={
-                    tentativeSchedule.tentative_details.paid_info || undefined
-                  }
-                  onValueChange={(value) =>
-                    handlePaidInfoChange(
-                      value as "Unpaid" | "Half paid" | "Full paid" | null,
-                    )
-                  }
-                >
-                  <SelectTrigger className="col-span-3">
-                    <SelectValue placeholder="Select Paid info" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="Unpaid">Unpaid</SelectItem>
-                    <SelectItem value="Half paid">Half Paid</SelectItem>
-                    <SelectItem value="Full paid">Full Paid</SelectItem>
-                  </SelectContent>
-                </Select>
+                <span className="text-right text-sm font-medium">Payment</span>
+                <p className="col-span-3 text-sm text-muted-foreground">
+                  {tentativeSchedule.tentative_details.paid_info || "Unpaid"}{" "}
+                  <span className="text-xs">
+                    (set automatically; the customer pays through a payment
+                    link)
+                  </span>
+                </p>
               </div>
             </div>
             <div className="grid grid-cols-4 items-center gap-4">
@@ -4775,7 +4760,6 @@ export const AddTentativeSchedule = ({
         address: customer.address ?? prev.address,
         pickup_location: customer.address ?? prev.pickup_location,
         course_id: matchCourseId(customer.course, courses) ?? prev.course_id,
-        paid_info: customer.payment ?? prev.paid_info,
       }));
       setCrmFilled(true);
       toast({
@@ -5090,30 +5074,10 @@ export const AddTentativeSchedule = ({
                 }
               />
             </div>
-            <div className="space-y-1">
-              <Label className="text-xs">Payment Status</Label>
-              <Select
-                value={tentativeDetails.paid_info}
-                onValueChange={(v) =>
-                  setTentativeDetails({ ...tentativeDetails, paid_info: v })
-                }
-              >
-                <SelectTrigger className="h-8 text-xs">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="Unpaid" className="text-xs">
-                    Unpaid
-                  </SelectItem>
-                  <SelectItem value="Half paid" className="text-xs">
-                    Half paid
-                  </SelectItem>
-                  <SelectItem value="Full paid" className="text-xs">
-                    Full paid
-                  </SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
+            <p className="text-xs text-muted-foreground">
+              Payment: Unpaid. It is set automatically; the customer pays
+              through a payment link.
+            </p>
           </div>
 
           <div className="max-w-md space-y-1">
@@ -5543,7 +5507,6 @@ export const EditTentativeSchedule = ({
         address: customer.address ?? prev.address,
         pickup_location: customer.address ?? prev.pickup_location,
         course_id: matchCourseId(customer.course, courses) ?? prev.course_id,
-        paid_info: customer.payment ?? prev.paid_info,
       }));
       setCrmFilled(true);
       toast({
@@ -6435,19 +6398,6 @@ export const InstructorSchedulePage = () => {
     return () => window.removeEventListener("mouseup", handleUp);
   }, []);
 
-  const updatePaidInfoMutation = useMutation({
-    mutationFn: async ({ scheduleId, paidInfo }) => {
-      const { error } = await supabase
-        .from("Schedule")
-        .update({ paid_info: paidInfo }) // Ensure this column exists in your DB
-        .eq("id", scheduleId);
-      if (error) throw error;
-    },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["instructor-full"] });
-    },
-  });
-
   // Calendar import functionality
   const {
     calendarEvents: importedCalendarEvents,
@@ -6856,6 +6806,20 @@ export const InstructorSchedulePage = () => {
                             </span>
                           </div>
 
+                          {/* 2b. PHONE -- arrives masked from the server unless
+                              the viewer holds "View Unmasked Customer Phone
+                              Numbers" (or is a super admin). */}
+                          <div className="flex items-center gap-2 text-slate-700">
+                            <Phone className="h-3.5 w-3.5 text-slate-400" />
+                            <span className="text-xs font-semibold tracking-tight">
+                              {display(
+                                isTentative
+                                  ? details.phone
+                                  : schedule.learner?.phone,
+                              )}
+                            </span>
+                          </div>
+
                           {/* 3. LOCATION (Conditional Link) */}
                           {mapUrl && pickupLocation !== "N/A" ? (
                             <a
@@ -6945,6 +6909,80 @@ export const InstructorSchedulePage = () => {
                               {display(paidInfoValue)}
                             </span>
                           </div>
+
+                          {/* 8. WHATSAPP -- send this customer's upcoming
+                              tentative slots (on this instructor) through the
+                              integrated WhatsApp system. The phone arrives
+                              masked for viewers without the customer-phone
+                              permission, and holds made here often have none,
+                              so a missing/masked number is typed in. */}
+                          {isTentative &&
+                            (() => {
+                              const phoneKey = normalizePhone(details.phone);
+                              const nameKey = String(details.name ?? "")
+                                .trim()
+                                .toLowerCase();
+                              const todayIso = istTodayISO();
+                              const hhmm = (t: string) =>
+                                String(t ?? "").slice(0, 5);
+                              type TentativeRow = {
+                                id: number;
+                                isTentative?: boolean | null;
+                                date: string;
+                                start_time: string;
+                                end_time: string;
+                                tentative_details?: Record<
+                                  string,
+                                  unknown
+                                > | null;
+                              };
+                              const maskedKey = String(details.phone ?? "");
+                              const toSlot = (s: {
+                                date: string;
+                                start_time: string;
+                                end_time: string;
+                              }) => ({
+                                date: s.date,
+                                startTime: hhmm(s.start_time),
+                                endTime: hhmm(s.end_time),
+                              });
+                              // Same customer = same phone (real, or the
+                              // identical masked value this viewer sees) and
+                              // the same name. The card shows the exact slot
+                              // list; the real number stays on the server.
+                              const same = (
+                                (instructor?.schedules ??
+                                  []) as unknown as TentativeRow[]
+                              ).filter((s) => {
+                                if (!s.isTentative || s.date < todayIso)
+                                  return false;
+                                const d = s.tentative_details ?? {};
+                                return phoneKey
+                                  ? normalizePhone(d.phone) === phoneKey
+                                  : nameKey !== "" &&
+                                      String(d.phone ?? "") === maskedKey &&
+                                      String(d.name ?? "")
+                                        .trim()
+                                        .toLowerCase() === nameKey;
+                              });
+                              return (
+                                <SendSlotsWhatsApp
+                                  variant="card"
+                                  customerName={String(details.name ?? "")}
+                                  slots={(same.length > 0
+                                    ? same
+                                    : [schedule]
+                                  ).map(toSlot)}
+                                  target={{
+                                    scheduleIds: (same.length > 0
+                                      ? same
+                                      : [schedule]
+                                    ).map((s: { id: number }) => s.id),
+                                  }}
+                                  hasPhone={Boolean(maskedKey.trim())}
+                                />
+                              );
+                            })()}
                         </div>
                       );
                     })}

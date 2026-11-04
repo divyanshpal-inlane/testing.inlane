@@ -7,13 +7,14 @@ import {
   ChevronsRight,
   Clock,
 } from "lucide-react";
-import type { CSSProperties, KeyboardEvent, RefObject } from "react";
+import type { KeyboardEvent, RefObject } from "react";
 import {
   Fragment,
   lazy,
   memo,
   Suspense,
   useCallback,
+  useDeferredValue,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -22,7 +23,19 @@ import {
   useTransition,
 } from "react";
 
+import {
+  FindLearnerResult,
+  FindLearnerSearch,
+  type LookupTarget,
+} from "@/components/admin/sales-dashboard/FindLearnerPanel";
 import type { LocateStatus } from "@/components/admin/sales-dashboard/LocationSearch";
+import { useOrderBudget } from "@/components/admin/sales-dashboard/orderBudget";
+import { SendSlotsWhatsApp } from "@/components/admin/sales-dashboard/SendSlotsWhatsApp";
+import {
+  SlotCustomer,
+  SlotLearnerActions,
+} from "@/components/admin/sales-dashboard/SlotLearnerActions";
+import type { ServiceChoice } from "@/components/admin/sales-dashboard/SlotServiceLink";
 import type {
   CustomerFormValues,
   SlotPick,
@@ -33,6 +46,7 @@ import {
   TentativeBookingModal,
 } from "@/components/admin/sales-dashboard/TentativeBookingModal";
 import { LoadingSpinner } from "@/components/ui/loading-spinner";
+import { useCanSeeCustomerPhone } from "@/hooks/useCanSeeCustomerPhone";
 import type {
   BlockDetail,
   InstructorRow,
@@ -51,13 +65,42 @@ import {
   bufferWaivedForCustomer,
   classifySlotConflict,
 } from "@/lib/sales-dashboard/conflict";
+import { isActiveInstructor } from "@/lib/sales-dashboard/instructorStatus";
 import { pointInPolygon } from "@/lib/sales-dashboard/kml";
+import { deriveMapAdded, locationRank } from "@/lib/sales-dashboard/mapAdded";
+import {
+  DEFAULT_NEARBY_MAX_RESULTS,
+  DEFAULT_NEARBY_RADIUS_KM,
+  distanceToPolygonKm,
+} from "@/lib/sales-dashboard/nearby";
+import {
+  dateRangeOf,
+  moreAllowed,
+  type OrderSlot,
+  slotPaymentStatus,
+} from "@/lib/sales-dashboard/orderSlots";
+import {
+  type BookingIntent,
+  describeIntent,
+  intentToFormFields,
+  serviceLinkPatch,
+} from "@/lib/sales-dashboard/serviceBooking";
+import {
+  fmtStamp,
+  pauseRows,
+  sentenceCase,
+} from "@/lib/sales-dashboard/slotCardRows";
+import {
+  getTentativePermissions,
+  type TentativeActor,
+} from "@/lib/sales-dashboard/tentativePermissions";
 import {
   addDaysISO,
   dateToWeekdayLower,
   istTodayISO,
   minutesTo12Hour,
   minutesToTime,
+  normalizePhone,
   timeToMinutes,
 } from "@/lib/sales-dashboard/validation";
 import type { InstructorWorkingHours } from "@/lib/sales-dashboard/workingHours";
@@ -72,6 +115,7 @@ import { supabase } from "@/lib/supabaseClient";
 import { cn } from "@/lib/utils";
 import { useCurrentAdmin } from "@/queries/adminPermissions";
 import { useCurrentUser } from "@/queries/userManagement";
+import { maskPhoneNumber } from "@/utils/phoneMasking";
 
 const LocationSearch = lazy(
   () => import("@/components/admin/sales-dashboard/LocationSearch"),
@@ -87,6 +131,7 @@ const SLOT_KIND_LABELS: Record<SlotInfo["kind"], string> = {
   unavailable: "Unavailable",
   pending: "In this booking",
   "pending-blocked": "Blocked",
+  idle: "Not bookable",
   default: "Slot",
 };
 
@@ -124,6 +169,8 @@ interface SlotInfo {
     | "unavailable"
     | "pending"
     | "pending-blocked"
+    // Not free, but with no reason to shade it (e.g. outside booking hours).
+    | "idle"
     | "default";
   // Set for any non-buffer tentative slot regardless of payment status --
   // a wrong entry can be deleted no matter who's already paid something
@@ -163,9 +210,15 @@ interface SlotInfo {
   // lost when `card` takes over (e.g. a tentative hold's delete
   // notes). The popover never reads this.
   panelDetail?: string[];
+  // Who a tentative hold is for, so the panel can offer "Create New Learner" /
+  // "Send Payment Link". Only set when the booking has a phone number.
+  customer?: SlotCustomer;
+  // Schedule row id of a tentative hold, so "Send Tentative Slots on WhatsApp"
+  // can tell the server which booking to message (the phone stays server-side).
+  scheduleId?: number;
 }
 
-type SortKey = "freeDesc" | "freeAsc" | "alpha";
+type SortKey = "distance" | "freeDesc" | "freeAsc" | "alpha";
 
 const LOCATION_COLORS = [
   "#1a73e8",
@@ -185,28 +238,23 @@ const LOCATION_COLORS = [
 function isBookable(
   instructor: Pick<InstructorRow, "status" | "enabled">,
 ): boolean {
-  return (
-    !isDisabled(instructor) && (instructor.status ?? "active") === "active"
-  );
+  return isActiveInstructor(instructor);
 }
 
-// Distinct from isBookable: a disabled instructor has been
-// deactivated/removed and must never appear anywhere — not in the roster, not
-// in the grid, not in a name search, and never as a location match. status !==
-// "active" with `enabled !== false` (e.g. "on_break") is a *temporary* state —
-// that instructor still exists and a sales rep searching for them by name
-// should be able to find them, same as the existing behavior for
-// location-matched on-break instructors (see workingOnMap below).
+// The dashboard shows ACTIVE instructors only. "On break" and "inactive"
+// instructors must not appear anywhere on it: not in the roster, the grid,
+// name search, location matches, the map polygons or the "near" chips (see
+// instructorStatus.ts, which the data loaders also use so such rows never
+// enter state at all). This guard keeps every check below consistent with
+// that rule.
 //
 // Both columns are checked because they are only kept in sync by the admin UI
-// (`instructors.tsx` writes status and enabled together). A row carrying
-// status='inactive' with enabled=true — reachable via a direct write, an older
-// script, or a partially-applied migration — would otherwise be picked up by
-// workingOnMap and shown in the grid, which is exactly what must never happen.
+// (`instructors.tsx` writes status and enabled together), so a direct write,
+// an older script or a partially-applied migration can leave them disagreeing.
 function isDisabled(
   instructor: Pick<InstructorRow, "status" | "enabled">,
 ): boolean {
-  return instructor.enabled === false || instructor.status === "inactive";
+  return !isActiveInstructor(instructor);
 }
 
 // Short label shown next to an instructor's name wherever they can appear
@@ -266,14 +314,6 @@ function cap(s: string): string {
   return s ? s.charAt(0).toUpperCase() + s.slice(1) : s;
 }
 
-function monthLabel(m: string): string {
-  const [y, mm] = m.split("-").map(Number);
-  return new Date(Date.UTC(y, mm - 1, 1)).toLocaleDateString("en-GB", {
-    month: "short",
-    year: "numeric",
-  });
-}
-
 function formatPanelRange(days: string[]): string {
   if (days.length === 0) return "";
   const base: Intl.DateTimeFormatOptions = {
@@ -304,10 +344,24 @@ function shortDate(iso: string): {
   };
 }
 
-function initialTheme(): "light" | "dark" {
-  const stored = localStorage.getItem("lane-sales-dashboard-theme");
-  return stored === "light" || stored === "dark" ? stored : "light";
+// Returns the previous value while the new one is structurally identical, so a
+// prop that is rebuilt on every data commit (but unchanged in content) does
+// not make a memoized child -- the map -- redraw.
+function useStableJson<T>(value: T): T {
+  const ref = useRef<{ key: string; value: T } | null>(null);
+  const key = JSON.stringify(value);
+  if (ref.current === null || ref.current.key !== key) {
+    ref.current = { key, value };
+  }
+  return ref.current.value;
 }
+
+// Shared empties so the map's props keep the same identity between renders.
+const EMPTY_MATCHED_NAMES: string[] = [];
+const EMPTY_ZONE_INFO: Record<
+  string,
+  { color: string; instructorName: string; rawName: string }
+> = {};
 
 function showDetailTitle(
   instructor: InstructorRow,
@@ -347,28 +401,22 @@ export interface SalesErrorRow {
 interface GridProps {
   instructors: InstructorRow[];
   freeGrid: Map<string, Map<string, number[]>>;
-  freeSets: Map<string, Set<number>>;
   windowTotals: Map<string, number>;
-  timeCols: string[];
-  timeStarts: number[];
   dates: string[];
   selectedDate: string;
-  // The rolling 7-day window the expanded Schedule timetable shows, plus its
-  // Instructor-Management-style navigation (<< < Today > >>) and the visible
-  // date-range label.
+  // The rolling 7-day window every instructor's timetable shows. Navigated by
+  // the single shared control above the grid.
   weekDates: string[];
-  panelRangeLabel: string;
-  canPanelPrev: boolean;
-  canPanelNext: boolean;
-  gridMinutes: number;
   slotStart: string;
   slotEnd: string;
-  expanded: Set<string>;
+  // Rows the user has collapsed; every other row is expanded by default.
+  collapsed: Set<string>;
   // The one row (if any) whose expand/collapse toggle is still being
   // applied via startTransition -- see toggleExpand/isExpandPending.
   pendingExpandId: string | null;
   selectedRows: Set<string>;
   rowColors: ReadonlyMap<string, string>;
+  rowTags: ReadonlyMap<string, { label: string; nearby: boolean }>;
   loadingRows: LightInstructor[];
   // Instructors whose schedule fetch failed, shown as in-grid rows with a
   // Retry so a load failure is visible instead of being swallowed into the
@@ -376,11 +424,6 @@ interface GridProps {
   errorRows: SalesErrorRow[];
   onRetryLoad: (id: string) => void;
   onToggleExpand: (id: string) => void;
-  onPanelPrevWeek: () => void;
-  onPanelNextWeek: () => void;
-  onPanelPrevDay: () => void;
-  onPanelNextDay: () => void;
-  onPanelToday: () => void;
   onToggleSelectRow: (id: string) => void;
   onRemove?: (id: string) => void;
   onSelect?: (
@@ -399,259 +442,6 @@ interface GridProps {
     free: boolean,
   ) => SlotInfo;
 }
-
-interface SlotCellProps {
-  instrId: string;
-  date: string;
-  minute: number;
-  free: boolean;
-  band: boolean;
-  timeLabel: string;
-  canBook1Hour?: boolean;
-  expandedCalendar?: boolean;
-  onSelect?: (
-    instrId: string,
-    date: string,
-    minute: number,
-    free: boolean,
-    info: SlotInfo,
-  ) => void;
-  onDeleteTentative?: (action: NonNullable<SlotInfo["deleteAction"]>) => void;
-  onEditBooking?: (action: NonNullable<SlotInfo["editAction"]>) => void;
-  resolveInfo: (
-    instrId: string,
-    date: string,
-    minute: number,
-    free: boolean,
-  ) => SlotInfo;
-}
-
-// Where a slot popover has to sit so its scroll container does not clip it.
-// Both grids live inside an `overflow: auto` box (.grid-wrap for the main
-// grid, .detail for the expanded calendar), so a popover anchored below a cell
-// near the bottom edge, or a wide one beside the first/last column, used to be
-// cut off. Measured once per hover in SlotCellInner; CSS applies the result.
-interface PopPlacement {
-  // Render above the cell instead of below it (flipped for lack of room).
-  above: boolean;
-  // Horizontal nudge, in px, applied on top of the normal centring.
-  shiftX: number;
-  // Where the little arrow sits, measured from the popover's left edge, so it
-  // keeps pointing at the cell even when the popover has been shifted.
-  arrowX: number;
-  // Cap on the popover's height; anything taller scrolls instead of clipping.
-  maxH: number;
-}
-
-function SlotCellInner({
-  instrId,
-  date,
-  minute,
-  free,
-  band,
-  timeLabel,
-  canBook1Hour,
-  expandedCalendar = false,
-  onSelect,
-  onDeleteTentative,
-  onEditBooking,
-  resolveInfo,
-}: SlotCellProps) {
-  const [isHovered, setIsHovered] = useState(false);
-  const popRef = useRef<HTMLDivElement>(null);
-  const [pop, setPop] = useState<PopPlacement | null>(null);
-  // Computed on every render, not just while hovered — kind drives the
-  // cell's background color (yellow tentative / purple booked), which
-  // must be visible at a glance, not only on hover.
-  const info = resolveInfo(instrId, date, minute, free);
-  // Stable string key for the popover's contents, so the measurement effect
-  // below re-runs when the text changes but not on every unrelated render.
-  const popKey = `${info.title}\u0000${info.detail.join("\u0000")}`;
-
-  // Runs after the popover mounts (it is only rendered while hovered), so its
-  // real size is known. Cheap: one hovered cell at a time, and the state
-  // update is skipped entirely when nothing would move.
-  useLayoutEffect(() => {
-    const popEl = popRef.current;
-    if (!isHovered || !popEl) {
-      setPop(null);
-      return;
-    }
-    const cellEl = popEl.parentElement;
-    if (!cellEl) return;
-    const cellRect = cellEl.getBoundingClientRect();
-    // Fall back to the viewport if this cell is somehow outside both boxes.
-    const clipEl = popEl.closest<HTMLElement>(".detail, .grid-wrap");
-    const view = clipEl
-      ? clipEl.getBoundingClientRect()
-      : {
-          top: 0,
-          left: 0,
-          right: window.innerWidth,
-          bottom: window.innerHeight,
-        };
-    const gap = 8;
-    const pad = 6;
-    const roomBelow = view.bottom - cellRect.bottom - gap;
-    const roomAbove = cellRect.top - view.top - gap;
-    const above = popEl.offsetHeight > roomBelow && roomAbove > roomBelow;
-    const centred = cellRect.left + cellRect.width / 2 - popEl.offsetWidth / 2;
-    const minLeft = view.left + pad;
-    // maxLeft can be < minLeft on a very narrow container; the Math.max keeps
-    // the clamp from pushing the popover back outside the left edge.
-    const maxLeft = Math.max(minLeft, view.right - pad - popEl.offsetWidth);
-    const left = Math.min(Math.max(centred, minLeft), maxLeft);
-    const next: PopPlacement = {
-      above,
-      shiftX: Math.round(left - centred),
-      arrowX: Math.round(cellRect.left + cellRect.width / 2 - left),
-      maxH: Math.max(140, Math.round(above ? roomAbove : roomBelow)),
-    };
-    setPop((prev) =>
-      prev &&
-      prev.above === next.above &&
-      prev.shiftX === next.shiftX &&
-      prev.arrowX === next.arrowX &&
-      prev.maxH === next.maxH
-        ? prev
-        : next,
-    );
-  }, [isHovered, popKey]);
-  const cls = ["cell"];
-  // info.kind's pending states take priority over the plain free/busy
-  // look — they reflect the in-progress multi-class batch (Task 19),
-  // which the DB-derived `free` flag has no way to know about.
-  if (info.kind === "pending") {
-    cls.push("cell-pending");
-  } else if (info.kind === "pending-blocked") {
-    cls.push("cell-pending-blocked");
-  } else if (free) {
-    cls.push("cell-free");
-    if (canBook1Hour === false) cls.push("cell-half");
-  } else if (info.kind === "tentative") {
-    cls.push("cell-tentative");
-  } else if (info.kind === "booked") {
-    cls.push("cell-booked");
-  } else if (expandedCalendar && info.kind === "paused") {
-    cls.push("cell-paused");
-  } else if (expandedCalendar && info.kind === "unavailable") {
-    cls.push("cell-unavailable");
-  } else if (band) {
-    cls.push("cell-band");
-  }
-  if (expandedCalendar && info.scheduleBlock) {
-    cls.push("cell-schedule-anchor");
-  }
-  if (isHovered) cls.push("cell-hovered");
-  return (
-    <td
-      className={cls.join(" ")}
-      title={
-        info.kind === "pending"
-          ? info.title
-          : info.kind === "pending-blocked"
-            ? "Overlaps a class already in this booking — can't be selected"
-            : free
-              ? canBook1Hour === false
-                ? `Free ${timeLabel} — adjacent slot booked, can't book 1hr`
-                : `Free ${timeLabel} — click to book 1hr`
-              : "Hover for details"
-      }
-      onMouseEnter={() => setIsHovered(true)}
-      onMouseLeave={() => setIsHovered(false)}
-      onClick={() => {
-        // Single click selects the slot: a free one opens the booking form in
-        // the side panel, a taken one (booked / tentative / paused /
-        // unavailable) shows its details there. Replaces the old double-click.
-        if (onSelect) onSelect(instrId, date, minute, free, info);
-      }}
-    >
-      {expandedCalendar && info.scheduleBlock && (
-        <div
-          className={`mini-schedule-card mini-schedule-card-${info.kind}`}
-          style={{
-            // Transposed grid: a class spans vertically (its slots are now
-            // consecutive ROWS), so the block grows by height, not width.
-            height: `calc(${info.scheduleBlock.span} * var(--mini-slot-height) - 4px)`,
-          }}
-          aria-label={`${info.scheduleBlock.customerName}, ${info.scheduleBlock.statusLabel}, ${minutesToTime(info.scheduleBlock.startMinute)} to ${minutesToTime(info.scheduleBlock.endMinute)}`}
-        >
-          <div className="mini-schedule-name">
-            <span>{info.scheduleBlock.customerName}</span>
-            {info.scheduleBlock.lessonNumber != null && (
-              <span className="mini-schedule-number">
-                ({info.scheduleBlock.lessonNumber})
-              </span>
-            )}
-          </div>
-          <div className="mini-schedule-meta">
-            <span>
-              {minutesToTime(info.scheduleBlock.startMinute)} -{` `}
-              {minutesToTime(info.scheduleBlock.endMinute)}
-            </span>
-            <span>{info.scheduleBlock.statusLabel}</span>
-          </div>
-        </div>
-      )}
-      {isHovered && (
-        <div
-          ref={popRef}
-          className={pop?.above ? "slot-pop above" : "slot-pop"}
-          style={
-            pop
-              ? ({
-                  "--pop-shift-x": `${pop.shiftX}px`,
-                  "--pop-arrow-x": `${pop.arrowX}px`,
-                  "--pop-max-h": `${pop.maxH}px`,
-                } as CSSProperties)
-              : undefined
-          }
-        >
-          <div className={free ? "pop-title free" : "pop-title busy"}>
-            {info.title}
-          </div>
-          {info.detail
-            .filter((line) => !line.startsWith(ADDRESS_DETAIL_PREFIX))
-            .map((line, i) => (
-              <div key={i} className="pop-line">
-                {line}
-              </div>
-            ))}
-          {info.deleteAction && (
-            <button
-              type="button"
-              className="slot-pop-delete-btn"
-              onClick={(e) => {
-                e.stopPropagation();
-                onDeleteTentative?.(info.deleteAction!);
-              }}
-            >
-              Delete Slot
-            </button>
-          )}
-          {info.editAction && (
-            <button
-              type="button"
-              className="slot-pop-edit-btn"
-              onClick={(e) => {
-                e.stopPropagation();
-                onEditBooking?.(info.editAction!);
-              }}
-            >
-              Edit Slot
-            </button>
-          )}
-        </div>
-      )}
-    </td>
-  );
-}
-
-// Memoized with stable props (see SlotCellProps) so that opening/closing one
-// popover only re-renders the (at most two) cells whose isOpen actually
-// changed, instead of every cell in the table — critical once several
-// instructors with expanded monthly schedules are open at once.
-const SlotCell = memo(SlotCellInner);
 
 // ---------------------------------------------------------------------------
 // Expanded instructor timetable.
@@ -703,7 +493,7 @@ function ttBlockClass(kind: SlotInfo["kind"], statusLabel: string): string {
 // neutral so a taken slot is never mistaken for an open one even when it has
 // no drawn class block (buffer zones, engine unavailability).
 function ttHalfFill(kind: SlotInfo["kind"], free: boolean): string {
-  if (free) return "transparent";
+  if (free || kind === "idle") return "transparent";
   if (kind === "tentative") return "#fef3c7";
   if (kind === "booked") return "#e0e7ff";
   if (kind === "pending" || kind === "pending-blocked") return "#dbeafe";
@@ -725,11 +515,20 @@ function buildSlotCard(row: {
   instructor: string;
   learner: string;
   lessonNumber: number | null;
+  // Already masked (or not) by the caller according to the viewer's
+  // "View Unmasked Customer Phone Numbers" permission.
+  phone: string;
   location: string;
   course: string;
   description: string;
   lead: string;
   payment: string;
+  /** Tentative holds only: the service (order) the class belongs to. */
+  service?: string;
+  /** The class's state in words: Booked, Completed, Paused, Tentative... */
+  status?: string;
+  /** Anything else worth showing: pause reason, notes, start / end times. */
+  extra?: SlotCardRow[];
 }): SlotCardRow[] {
   const learnerWithClass =
     row.learner && row.lessonNumber != null
@@ -742,12 +541,35 @@ function buildSlotCard(row: {
     },
     { label: "Instructor", value: row.instructor || "N/A" },
     { label: "Learner", value: learnerWithClass || "N/A" },
+    { label: "Phone", value: row.phone || "N/A" },
     { label: "Location", value: row.location || "N/A" },
     { label: "Course", value: row.course || "N/A" },
     { label: "Description", value: row.description || "N/A" },
     { label: "Lead", value: row.lead || "N/A" },
     { label: "Payment", value: row.payment || "N/A" },
+    ...(row.service ? [{ label: "Service", value: row.service }] : []),
+    ...(row.status ? [{ label: "Status", value: row.status }] : []),
+    ...(row.extra ?? []),
   ];
+}
+
+/**
+ * The learner of a CONFIRMED class (booked, completed, paused, any other
+ * status), shaped for the slot panel's Learner + History & orders section, so
+ * every kind of slot with a learner shows the same lookups a tentative hold
+ * does. `confirmedClass` hides "Delete" there (it wipes the learner and every
+ * order). There is no `scheduleId`, so no service link row is shown either:
+ * linking is for tentative holds. Undefined when the class has no learner.
+ */
+function realClassCustomer(block: BlockDetail): SlotCustomer | undefined {
+  if (!block.learnerName && !block.learnerPhone) return undefined;
+  return {
+    name: block.learnerName,
+    phone: block.learnerPhone,
+    course: block.courseName,
+    paymentStatus: "unpaid",
+    confirmedClass: true,
+  };
 }
 
 interface WeekTimetableProps {
@@ -772,6 +594,19 @@ interface WeekTimetableProps {
   ) => SlotInfo;
 }
 
+interface TimetableCell {
+  h0: number;
+  h1: number;
+  free0: boolean;
+  free1: boolean;
+  info0: SlotInfo;
+  info1: SlotInfo;
+  blocks: {
+    block: NonNullable<SlotInfo["scheduleBlock"]>;
+    kind: SlotInfo["kind"];
+  }[];
+}
+
 function WeekTimetable({
   instrId,
   weekDates,
@@ -783,13 +618,61 @@ function WeekTimetable({
   const [hoveredRow, setHoveredRow] = useState<number | null>(null);
   const [hoveredCol, setHoveredCol] = useState<number | null>(null);
   const todayIso = new Date().toISOString().slice(0, 10);
-  const freeAt = (date: string, minute: number) =>
-    dayFree?.get(date)?.includes(minute) ?? false;
+  // Every cell's slot info is derived once per data change. Hovering only
+  // changes hoveredRow/hoveredCol, so without this each mouse move re-ran
+  // resolveInfo for all ~250 cells of every open timetable.
+  //
+  // Computed per DAY COLUMN and kept while the data is unchanged, so moving the
+  // week by one day only builds the one new column instead of all seven.
+  const columnCacheRef = useRef<{
+    resolveInfo: unknown;
+    dayFree: unknown;
+    instrId: string;
+    columns: Map<string, TimetableCell[]>;
+  } | null>(null);
+  const cells = useMemo(() => {
+    let cache = columnCacheRef.current;
+    if (
+      !cache ||
+      cache.resolveInfo !== resolveInfo ||
+      cache.dayFree !== dayFree ||
+      cache.instrId !== instrId
+    ) {
+      cache = { resolveInfo, dayFree, instrId, columns: new Map() };
+      columnCacheRef.current = cache;
+    }
+    const buildColumn = (d: string): TimetableCell[] =>
+      TT_HOURS.map((h) => {
+        const h0 = h * 60;
+        const h1 = h0 + 30;
+        const free0 = dayFree?.get(d)?.includes(h0) ?? false;
+        const free1 = dayFree?.get(d)?.includes(h1) ?? false;
+        const info0 = resolveInfo(instrId, d, h0, free0);
+        const info1 = resolveInfo(instrId, d, h1, free1);
+        const blocks: TimetableCell["blocks"] = [];
+        if (info0.scheduleBlock) {
+          blocks.push({ block: info0.scheduleBlock, kind: info0.kind });
+        }
+        if (info1.scheduleBlock) {
+          blocks.push({ block: info1.scheduleBlock, kind: info1.kind });
+        }
+        return { h0, h1, free0, free1, info0, info1, blocks };
+      });
+    const columns = weekDates.map((d) => {
+      let column = cache.columns.get(d);
+      if (!column) {
+        column = buildColumn(d);
+        cache.columns.set(d, column);
+      }
+      return column;
+    });
+    return TT_HOURS.map((_, rowIdx) => columns.map((col) => col[rowIdx]));
+  }, [instrId, weekDates, dayFree, resolveInfo]);
   return (
     <div className="week-timetable flex flex-row font-sans">
       {/* TIME AXIS */}
       <div className="z-20 flex w-14 shrink-0 flex-col border-r bg-slate-50">
-        <div className="h-10 border-b bg-white" />
+        <div className="week-axis-corner h-10 border-b bg-white" />
         <div
           className="grid"
           style={{
@@ -822,7 +705,7 @@ function WeekTimetable({
       {/* GRID */}
       <div className="flex min-w-0 flex-1 flex-col">
         {/* DAY HEADERS */}
-        <div className="grid shrink-0 grid-cols-7 border-b bg-white">
+        <div className="week-day-head grid shrink-0 grid-cols-7 border-b bg-white">
           {weekDates.map((d, colIdx) => {
             const dt = new Date(`${d}T00:00:00Z`);
             const isToday = d === todayIso;
@@ -872,34 +755,8 @@ function WeekTimetable({
           {TT_HOURS.map((h, rowIdx) => (
             <Fragment key={h}>
               {weekDates.map((d, colIdx) => {
-                const h0 = h * 60;
-                const h1 = h0 + 30;
-                const free0 = freeAt(d, h0);
-                const free1 = freeAt(d, h1);
-                const info0 = resolveInfo(instrId, d, h0, free0);
-                const info1 = resolveInfo(instrId, d, h1, free1);
-                const blocks: {
-                  block: NonNullable<SlotInfo["scheduleBlock"]>;
-                  kind: SlotInfo["kind"];
-                  del: SlotInfo["deleteAction"];
-                  edit: SlotInfo["editAction"];
-                }[] = [];
-                if (info0.scheduleBlock) {
-                  blocks.push({
-                    block: info0.scheduleBlock,
-                    kind: info0.kind,
-                    del: info0.deleteAction,
-                    edit: info0.editAction,
-                  });
-                }
-                if (info1.scheduleBlock) {
-                  blocks.push({
-                    block: info1.scheduleBlock,
-                    kind: info1.kind,
-                    del: info1.deleteAction,
-                    edit: info1.editAction,
-                  });
-                }
+                const { h0, h1, free0, free1, info0, info1, blocks } =
+                  cells[rowIdx][colIdx];
                 const isSelected = d === selectedDate;
                 // Highlight only the 30-minute halves that are actually pending.
                 // A cell is a full hour, so outlining the whole cell for either
@@ -996,7 +853,6 @@ function WeekTimetable({
 
 interface InstructorRowGroupProps {
   instr: InstructorRow;
-  freeSet: Set<number> | undefined;
   windowTotal: number;
   isExpanded: boolean;
   // True only while THIS row's own expand/collapse is the one still being
@@ -1005,24 +861,14 @@ interface InstructorRowGroupProps {
   isExpandPending: boolean;
   isSelected: boolean;
   rowColor: string | undefined;
-  timeCols: string[];
-  timeStarts: number[];
+  locTag: { label: string; nearby: boolean } | undefined;
   dates: string[];
   selectedDate: string;
   weekDates: string[];
-  panelRangeLabel: string;
-  canPanelPrev: boolean;
-  canPanelNext: boolean;
-  gridMinutes: number;
   slotStart: string;
   slotEnd: string;
   freeGrid: Map<string, Map<string, number[]>>;
   onToggleExpand: (id: string) => void;
-  onPanelPrevWeek: () => void;
-  onPanelNextWeek: () => void;
-  onPanelPrevDay: () => void;
-  onPanelNextDay: () => void;
-  onPanelToday: () => void;
   onToggleSelectRow: (id: string) => void;
   onRemove?: (id: string) => void;
   onSelect?: (
@@ -1045,33 +891,22 @@ interface InstructorRowGroupProps {
 function InstructorRowGroupInner(props: InstructorRowGroupProps) {
   const {
     instr,
-    freeSet,
     windowTotal,
     isExpanded,
     isExpandPending,
     isSelected,
     rowColor,
-    timeCols,
-    timeStarts,
+    locTag,
     dates,
     selectedDate,
     weekDates,
-    panelRangeLabel,
-    canPanelPrev,
-    canPanelNext,
     onSelect,
     onDeleteTentative,
     onEditBooking,
-    gridMinutes,
     slotStart,
     slotEnd,
     freeGrid,
     onToggleExpand,
-    onPanelPrevWeek,
-    onPanelNextWeek,
-    onPanelPrevDay,
-    onPanelNextDay,
-    onPanelToday,
     onToggleSelectRow,
     onRemove,
     resolveInfo,
@@ -1091,173 +926,92 @@ function InstructorRowGroupInner(props: InstructorRowGroupProps) {
 
   return (
     <Fragment>
-      <tr className={isSelected ? "row row-selected" : "row"}>
-        <td className="instructor-cell" title={detailTitle}>
-          <div className="instructor-cell-inner">
-            <button
-              type="button"
-              className="row-select"
-              aria-label={
-                isSelected
-                  ? `Un-highlight ${instr.name}'s row`
-                  : `Highlight ${instr.name}'s row`
-              }
-              title="Highlight this row"
-              onClick={() => onToggleSelectRow(instr.id)}
-            >
-              {isSelected ? "●" : "○"}
-            </button>
-            {rowColor && (
-              <span
-                className="loc-swatch"
-                style={{ background: rowColor }}
-                title={`${instr.name}’s zone colour on the map`}
-              />
-            )}
-            <button
-              type="button"
-              className={isExpanded ? "expand open" : "expand"}
-              aria-expanded={isExpanded}
-              aria-label={
-                isExpanded
-                  ? `Hide ${instr.name}'s expanded timetable`
-                  : `Show ${instr.name}'s expanded timetable`
-              }
-              title={
-                isExpanded
-                  ? "Hide this instructor's full timetable"
-                  : "Show this instructor's monthly schedule"
-              }
-              onClick={() => onToggleExpand(instr.id)}
-            >
-              <span className="expand-chev" aria-hidden="true">
-                {isExpanded ? "▲" : "▼"}
-              </span>
-              <span className="expand-label">Schedule</span>
-            </button>
-            <button
-              type="button"
-              className="instructor-name"
-              title={detailTitle}
-              onClick={() => onToggleExpand(instr.id)}
-            >
-              {instr.name}
-              {statusNote(instr) && (
-                <span className="break-badge">{statusNote(instr)}</span>
-              )}
-            </button>
-            {onRemove && (
-              <button
-                type="button"
-                className="remove-instr"
-                title={`Remove ${instr.name} from the grid`}
-                aria-label={`Remove ${instr.name} from the grid`}
-                onClick={() => onRemove(instr.id)}
-              >
-                ×
-              </button>
-            )}
-          </div>
-        </td>
-        {timeCols.map((t, ti) => {
-          const m = timeStarts[ti];
-          const free = freeSet?.has(m) ?? false;
-          const band = Math.floor(ti / 2) % 2 === 1;
-          const canBook1Hour =
-            free && validateOneHourBlock(instr.id, selectedDate, m, freeGrid);
-          return (
-            <SlotCell
-              key={t}
-              instrId={instr.id}
-              date={selectedDate}
-              free={free}
-              band={band}
-              minute={m}
-              timeLabel={`${t}–${minutesToTime(m + gridMinutes)}`}
-              canBook1Hour={canBook1Hour}
-              onSelect={onSelect}
-              onDeleteTentative={onDeleteTentative}
-              onEditBooking={onEditBooking}
-              resolveInfo={resolveInfo}
-            />
-          );
-        })}
-      </tr>
-      {(isExpanded || isExpandPending) && (
-        <tr className="detail-row">
-          <td colSpan={timeCols.length + 1}>
-            <div className="detail">
-              <div className="detail-header">
-                <span className="detail-title">
-                  <span className="detail-chev" aria-hidden="true">
-                    ▲
-                  </span>
-                  {instr.name}
-                  <span className="detail-badge">weekly timetable</span>
-                </span>
-                <span className="detail-sub">
-                  {weekDates.length} days · {windowTotal} free slots
-                </span>
-                <div
-                  className="detail-month-nav"
-                  aria-label={`${instr.name} schedule week navigation`}
+      <tr className="instr-group">
+        <td>
+          <div
+            className={
+              isSelected ? "row row-selected instr-plate" : "row instr-plate"
+            }
+          >
+            <div className="instructor-cell" title={detailTitle}>
+              <div className="instructor-cell-inner">
+                <button
+                  type="button"
+                  className="row-select"
+                  aria-label={
+                    isSelected
+                      ? `Un-highlight ${instr.name}'s row`
+                      : `Highlight ${instr.name}'s row`
+                  }
+                  title="Highlight this row"
+                  onClick={() => onToggleSelectRow(instr.id)}
                 >
-                  <button
-                    type="button"
-                    className="detail-month-btn"
-                    onClick={onPanelPrevWeek}
-                    disabled={!canPanelPrev}
-                    aria-label={`Show previous week in ${instr.name}'s expanded schedule`}
-                    title="Previous week"
+                  {isSelected ? "●" : "○"}
+                </button>
+                {rowColor && (
+                  <span
+                    className="loc-swatch"
+                    style={{ background: rowColor }}
+                    title={`${instr.name}’s zone colour on the map`}
+                  />
+                )}
+                <button
+                  type="button"
+                  className={isExpanded ? "expand open" : "expand"}
+                  aria-expanded={isExpanded}
+                  aria-label={
+                    isExpanded
+                      ? `Hide ${instr.name}'s expanded timetable`
+                      : `Show ${instr.name}'s expanded timetable`
+                  }
+                  title={
+                    isExpanded
+                      ? "Hide this instructor's full timetable"
+                      : "Show this instructor's monthly schedule"
+                  }
+                  onClick={() => onToggleExpand(instr.id)}
+                >
+                  <span className="expand-chev" aria-hidden="true">
+                    {isExpanded ? "▲" : "▼"}
+                  </span>
+                  <span className="expand-label">Schedule</span>
+                </button>
+                <button
+                  type="button"
+                  className="instructor-name"
+                  title={detailTitle}
+                  onClick={() => onToggleExpand(instr.id)}
+                >
+                  {instr.name}
+                  {statusNote(instr) && (
+                    <span className="break-badge">{statusNote(instr)}</span>
+                  )}
+                </button>
+                {locTag && (
+                  <span
+                    className={
+                      locTag.nearby ? "loc-tag loc-tag-nearby" : "loc-tag"
+                    }
                   >
-                    <ChevronsLeft aria-hidden="true" />
-                  </button>
-                  <button
-                    type="button"
-                    className="detail-month-btn"
-                    onClick={onPanelPrevDay}
-                    disabled={!canPanelPrev}
-                    aria-label={`Show previous day in ${instr.name}'s expanded schedule`}
-                    title="Previous day"
-                  >
-                    <ChevronLeft aria-hidden="true" />
-                  </button>
-                  <button
-                    type="button"
-                    className="detail-today-btn"
-                    onClick={onPanelToday}
-                    title="Jump to today"
-                  >
-                    Today
-                  </button>
-                  <button
-                    type="button"
-                    className="detail-month-btn"
-                    onClick={onPanelNextDay}
-                    disabled={!canPanelNext}
-                    aria-label={`Show next day in ${instr.name}'s expanded schedule`}
-                    title="Next day"
-                  >
-                    <ChevronRight aria-hidden="true" />
-                  </button>
-                  <button
-                    type="button"
-                    className="detail-month-btn"
-                    onClick={onPanelNextWeek}
-                    disabled={!canPanelNext}
-                    aria-label={`Show next week in ${instr.name}'s expanded schedule`}
-                    title="Next week"
-                  >
-                    <ChevronsRight aria-hidden="true" />
-                  </button>
-                  <span className="detail-month-label">{panelRangeLabel}</span>
-                </div>
-                {instr.areas.length > 0 && (
-                  <span className="detail-areas">
-                    Areas: {instr.areas.join(", ")}
+                    {locTag.label}
                   </span>
                 )}
+                {onRemove && (
+                  <button
+                    type="button"
+                    className="remove-instr"
+                    title={`Remove ${instr.name} from the grid`}
+                    aria-label={`Remove ${instr.name} from the grid`}
+                    onClick={() => onRemove(instr.id)}
+                  >
+                    ×
+                  </button>
+                )}
               </div>
+            </div>
+          </div>
+          {(isExpanded || isExpandPending) && (
+            <div className="detail">
               {isExpandPending && !isExpanded ? (
                 // Keep immediate feedback while React renders the selected
                 // month's rows. The transition is also used by collapse, so
@@ -1282,52 +1036,40 @@ function InstructorRowGroupInner(props: InstructorRowGroupProps) {
                 />
               )}
             </div>
-          </td>
-        </tr>
-      )}
+          )}
+        </td>
+      </tr>
       <tr className="row-gap" aria-hidden="true">
-        <td colSpan={timeCols.length + 1} />
+        <td />
       </tr>
     </Fragment>
   );
 }
 
-// Memoized: since `openPop` is `null` (referentially stable) for every
-// instructor except the one whose popover just changed, this bails out
-// entirely for all other instructors on every click — including skipping
-// their expanded monthly table.
+// Memoized: props are referentially stable for every instructor whose own
+// data did not change, so a click or hover elsewhere skips re-rendering this
+// instructor's expanded weekly timetable.
 const InstructorRowGroup = memo(InstructorRowGroupInner);
 
 function AvailabilityGridInner(props: GridProps) {
   const {
     instructors,
     freeGrid,
-    freeSets,
     windowTotals,
-    timeCols,
-    timeStarts,
     dates,
     selectedDate,
     weekDates,
-    panelRangeLabel,
-    canPanelPrev,
-    canPanelNext,
-    gridMinutes,
     slotStart,
     slotEnd,
-    expanded,
+    collapsed,
     pendingExpandId,
     selectedRows,
     rowColors,
+    rowTags,
     loadingRows,
     errorRows,
     onRetryLoad,
     onToggleExpand,
-    onPanelPrevWeek,
-    onPanelNextWeek,
-    onPanelPrevDay,
-    onPanelNextDay,
-    onPanelToday,
     onToggleSelectRow,
     onRemove,
     onSelect,
@@ -1338,16 +1080,6 @@ function AvailabilityGridInner(props: GridProps) {
 
   return (
     <table className="roster grid">
-      <thead>
-        <tr>
-          <th className="col-instructor">Instructor</th>
-          {timeCols.map((t) => (
-            <th key={t} className="col-time-h">
-              <span className="time-label">{t}</span>
-            </th>
-          ))}
-        </tr>
-      </thead>
       <tbody>
         {instructors.map((instr) => (
           <InstructorRowGroup
@@ -1355,28 +1087,17 @@ function AvailabilityGridInner(props: GridProps) {
             slotStart={slotStart}
             slotEnd={slotEnd}
             instr={instr}
-            freeSet={freeSets.get(instr.id)}
             windowTotal={windowTotals.get(instr.id) ?? 0}
-            isExpanded={expanded.has(instr.id)}
+            isExpanded={!collapsed.has(instr.id)}
             isExpandPending={pendingExpandId === instr.id}
             isSelected={selectedRows.has(instr.id)}
             rowColor={rowColors.get(instr.id)}
-            timeCols={timeCols}
-            timeStarts={timeStarts}
+            locTag={rowTags.get(instr.id)}
             dates={dates}
             selectedDate={selectedDate}
             weekDates={weekDates}
-            panelRangeLabel={panelRangeLabel}
-            canPanelPrev={canPanelPrev}
-            canPanelNext={canPanelNext}
-            gridMinutes={gridMinutes}
             freeGrid={freeGrid}
             onToggleExpand={onToggleExpand}
-            onPanelPrevWeek={onPanelPrevWeek}
-            onPanelNextWeek={onPanelNextWeek}
-            onPanelPrevDay={onPanelPrevDay}
-            onPanelNextDay={onPanelNextDay}
-            onPanelToday={onPanelToday}
             onToggleSelectRow={onToggleSelectRow}
             onRemove={onRemove}
             onSelect={onSelect}
@@ -1388,29 +1109,29 @@ function AvailabilityGridInner(props: GridProps) {
         {loadingRows.map((li) => (
           <tr key={li.id} className="row row-loading">
             <td className="instructor-cell">
-              <div className="instructor-cell-inner">{li.name}</div>
-            </td>
-            <td colSpan={timeCols.length}>
-              <span className="row-loading-msg">Loading schedule…</span>
+              <div className="instructor-cell-inner">
+                {li.name}
+                <span className="row-loading-msg">Loading schedule…</span>
+              </div>
             </td>
           </tr>
         ))}
         {errorRows.map((er) => (
           <tr key={`err-${er.id}`} className="row row-error">
             <td className="instructor-cell">
-              <div className="instructor-cell-inner">{er.name}</div>
-            </td>
-            <td colSpan={timeCols.length}>
-              <span className="row-error-msg">
-                Couldn&apos;t load schedule: {er.message}
-              </span>
-              <button
-                type="button"
-                className="row-error-retry"
-                onClick={() => onRetryLoad(er.id)}
-              >
-                Retry
-              </button>
+              <div className="instructor-cell-inner">
+                {er.name}
+                <span className="row-error-msg">
+                  Couldn&apos;t load schedule: {er.message}
+                </span>
+                <button
+                  type="button"
+                  className="row-error-retry"
+                  onClick={() => onRetryLoad(er.id)}
+                >
+                  Retry
+                </button>
+              </div>
             </td>
           </tr>
         ))}
@@ -1428,6 +1149,7 @@ export default function SalesDashboard() {
     data,
     reload,
     loadInstructors,
+    loadInstructorRange,
     removeInstructor,
     loadInstructorIndex,
     refreshInstructors,
@@ -1442,12 +1164,31 @@ export default function SalesDashboard() {
     useCurrentAdmin();
   const { data: currentUser, isLoading: currentUserLoading } = useCurrentUser();
   const currentUserName = currentAdmin?.name || currentUser?.name || "";
+  // Customer phones show masked unless this account holds "View Unmasked
+  // Customer Phone Numbers" (or is a super admin).
+  const canSeeCustomerPhone = useCanSeeCustomerPhone();
+  const displayPhone = useCallback(
+    (phone: string) =>
+      phone ? (canSeeCustomerPhone ? phone : maskPhoneNumber(phone)) : "",
+    [canSeeCustomerPhone],
+  );
   const rosterIdentityReady = !currentAdminLoading && !currentUserLoading;
   const rosterOwner = currentAdmin?.id
     ? `admin:${currentAdmin.id}`
     : currentUser?.id
       ? `user:${currentUser.id}`
       : null;
+  // Who is acting, for the edit / delete rules on tentative holds. The id
+  // (admin:<id> / user:<id>) is also stamped on new bookings as created_by_id
+  // so ownership no longer depends on a display name being unique.
+  const tentativeActor = useMemo<TentativeActor>(
+    () => ({
+      name: currentUserName,
+      id: rosterOwner,
+      isSuperAdmin: Boolean(currentAdmin?.is_super_admin),
+    }),
+    [currentUserName, rosterOwner, currentAdmin?.is_super_admin],
+  );
   const rosterStorageKey =
     rosterIdentityReady && rosterOwner
       ? `${ROSTER_STORAGE_PREFIX}:${rosterOwner}`
@@ -1455,24 +1196,29 @@ export default function SalesDashboard() {
 
   const [filter, setFilter] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
-  const [dateIndex, setDateIndex] = useState(0);
-  const [sortAnchorDate, setSortAnchorDate] = useState<string | null>(null);
-  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  // Timetables are expanded by default; this tracks the rows the user has
+  // collapsed with their Schedule button.
+  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   // Keep expanding/collapsing the monthly timetable responsive and retain
   // immediate feedback while its slot grid is rendered.
   const [isExpandTransitionPending, startExpandTransition] = useTransition();
   const [pendingExpandId, setPendingExpandId] = useState<string | null>(null);
   const [compareIds, setCompareIds] = useState<string[]>([]);
-  const [sort, setSort] = useState<SortKey>("freeDesc");
-  const [selectedMonth, setSelectedMonth] = useState<string>("");
+  // Instructors added from a map polygon popup. During a location search the
+  // grid shows the matches; these are shown alongside them.
+  const [mapAddedIds, setMapAddedIds] = useState<Set<string>>(new Set());
+  // Default: with a location search, Area instructors first, then Nearby by
+  // distance; with no search it behaves like "most free slots".
+  const [sort, setSort] = useState<SortKey>("distance");
   // Expanded Schedule panel is an independent rolling 7-day window over the
   // full loaded range (past + future), navigated like Instructor Management's
   // "View Schedule". This holds its anchor day (empty = today).
   const [panelAnchorInput, setPanelAnchorInput] = useState<string>("");
   const [selectedRows, setSelectedRows] = useState<Set<string>>(new Set());
-  const [theme, setTheme] = useState<"light" | "dark">(initialTheme);
   const [helpOpen, setHelpOpen] = useState(false);
-  const [dbZones, setDbZones] = useState<DbZone[] | null>(null);
+  // Every zone from the DB. The dashboard uses `dbZones` below, which keeps
+  // only ACTIVE instructors' polygons.
+  const [rawDbZones, setDbZones] = useState<DbZone[] | null>(null);
   const [companyIds, setCompanyIds] = useState<Set<string> | null>(null);
   const [zoneError, setZoneError] = useState<string | null>(null);
   const [locSearch, setLocSearch] = useState<{
@@ -1496,9 +1242,25 @@ export default function SalesDashboard() {
   // survive the modal hiding/reopening while Sales picks each additional
   // class on the grid (see handleAddAnotherSlot / addingSlotMode below).
   const [pendingSlots, setPendingSlots] = useState<SlotPick[]>([]);
+  // The booking that was just saved, kept (name, REAL phone, classes) after the
+  // form clears so the slot panel can offer "Send Tentative Slots on WhatsApp".
+  // Dropped as soon as the agent starts another booking.
+  const [justBooked, setJustBooked] = useState<{
+    name: string;
+    phone: string;
+    email?: string;
+    courseId?: string;
+    paymentStatus: "unpaid" | "half_paid" | "full_paid";
+    /** batch_id the booking's rows were saved with (identifies them server-side). */
+    batchId?: string;
+    slots: { date: string; startTime: string; endTime: string }[];
+  } | null>(null);
   const [customerFormData, setCustomerFormData] = useState<CustomerFormValues>(
     () => DEFAULT_CUSTOMER_FORM(currentUserName),
   );
+  useEffect(() => {
+    if (tentativeModalOpen) setJustBooked(null);
+  }, [tentativeModalOpen]);
   // currentUserName resolves asynchronously (a real DB/edge-function call),
   // so it's almost always still empty at the lazy-init above -- keep
   // salesAgent synced to it as soon as it resolves, and again if it ever
@@ -1565,17 +1327,17 @@ export default function SalesDashboard() {
   // removed), then grew again once the effect expanded the row (via a
   // transition that first showed a short "Loading…" placeholder). Deriving the
   // locked instructor as expanded here folds both into the SAME render, so the
-  // grid's height changes exactly once. The `expanded` set is still updated by
+  // grid's height changes exactly once. The `collapsed` set is still updated by
   // the effect, so cancelling a booking leaves the row open (see the Playwright
   // "hides the other rows" spec).
-  const expandedForRender = useMemo(() => {
-    if (!lockedInstructorId || expanded.has(lockedInstructorId)) {
-      return expanded;
+  const collapsedForRender = useMemo(() => {
+    if (!lockedInstructorId || !collapsed.has(lockedInstructorId)) {
+      return collapsed;
     }
-    const next = new Set(expanded);
-    next.add(lockedInstructorId);
+    const next = new Set(collapsed);
+    next.delete(lockedInstructorId);
     return next;
-  }, [expanded, lockedInstructorId]);
+  }, [collapsed, lockedInstructorId]);
   const [slotNotice, setSlotNotice] = useState<string | null>(null);
   const slotNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [successNotice, setSuccessNotice] = useState<string | null>(null);
@@ -1613,6 +1375,19 @@ export default function SalesDashboard() {
   // useCallback dep array is evaluated during render — referencing it up
   // here would throw a temporal-dead-zone ReferenceError.
 
+  // While editing, adding/removing/moving classes is only saved on Save, so
+  // leaving the form with such changes must ask first. A plain new booking
+  // asks once 2+ classes are picked.
+  const unsavedEditChanges =
+    editContext !== null &&
+    (pendingSlots.some((s) => s.scheduleId == null) ||
+      editContext.rowIds.some(
+        (id) => !pendingSlots.some((s) => s.scheduleId === id),
+      ));
+  const needsDiscardConfirm = editContext
+    ? unsavedEditChanges
+    : pendingSlots.length > 1;
+
   const handleRemoveSlot = useCallback((index: number) => {
     setPendingSlots((prev) => prev.filter((_, i) => i !== index));
   }, []);
@@ -1629,49 +1404,77 @@ export default function SalesDashboard() {
   }, [currentUserName]);
 
   // Closing (X / Cancel / Esc / click-away) throws the whole batch away, so
-  // ask first when more than one class has been picked. Editing an existing
-  // booking is exempt: nothing there is lost, it is already saved.
+  // ask first when more than one class has been picked, or when an edit has
+  // unsaved class changes (added / removed / moved classes).
   const handleCloseTentativeModal = useCallback(() => {
-    if (pendingSlots.length > 1 && !editContext) {
+    if (needsDiscardConfirm) {
       setDiscardPrompt({
         count: pendingSlots.length,
-        title: "Discard these classes?",
-        message: `You have ${pendingSlots.length} classes selected for this customer. Closing the form will remove all of them.`,
-        confirmLabel: "Discard classes",
+        title: editContext ? "Discard your changes?" : "Discard these classes?",
+        message: editContext
+          ? "You have unsaved changes to this booking's classes. Closing the form will throw them away."
+          : `You have ${pendingSlots.length} classes selected for this customer. Closing the form will remove all of them.`,
+        confirmLabel: editContext ? "Discard changes" : "Discard classes",
         run: discardAndCloseTentativeModal,
       });
       return;
     }
     discardAndCloseTentativeModal();
-  }, [pendingSlots.length, editContext, discardAndCloseTentativeModal]);
-
-  const handleTentativeSuccess = useCallback(() => {
-    const message = editContext
-      ? "✅ Tentative booking updated successfully."
-      : pendingSlots.length > 1
-        ? `✅ ${pendingSlots.length} tentative classes booked successfully.`
-        : "✅ Tentative slot booked successfully.";
-    showSuccessNotice(message);
-    // Only the instructor(s) just booked actually changed -- a full
-    // reload() would reset phase to "loading" and re-fetch every OTHER
-    // instructor in the roster too, showing a disruptive full-page loading
-    // screen (which would also hide the success toast above) for no
-    // reason. Targeted refresh keeps this to a brief per-row skeleton on
-    // just the affected instructor(s).
-    const affectedIds = [...new Set(pendingSlots.map((s) => s.instructorId))];
-    setTentativeModalOpen(false);
-    setPendingSlots([]);
-    setCustomerFormData(DEFAULT_CUSTOMER_FORM(currentUserName));
-    setEditContext(null);
-    setAddingSlotMode(false);
-    refreshInstructors(affectedIds);
   }, [
-    refreshInstructors,
+    needsDiscardConfirm,
+    pendingSlots.length,
     editContext,
-    pendingSlots,
-    currentUserName,
-    showSuccessNotice,
+    discardAndCloseTentativeModal,
   ]);
+
+  const handleTentativeSuccess = useCallback(
+    (batchId?: string) => {
+      const message = editContext
+        ? "✅ Tentative booking updated successfully."
+        : pendingSlots.length > 1
+          ? `✅ ${pendingSlots.length} tentative classes booked successfully.`
+          : "✅ Tentative slot booked successfully.";
+      showSuccessNotice(message);
+      // Only the instructor(s) just booked actually changed -- a full
+      // reload() would reset phase to "loading" and re-fetch every OTHER
+      // instructor in the roster too, showing a disruptive full-page loading
+      // screen (which would also hide the success toast above) for no
+      // reason. Targeted refresh keeps this to a brief per-row skeleton on
+      // just the affected instructor(s).
+      const affectedIds = [...new Set(pendingSlots.map((s) => s.instructorId))];
+      setJustBooked({
+        name: customerFormData.customerName,
+        phone: customerFormData.customerPhone,
+        email: customerFormData.customerEmail,
+        courseId:
+          customerFormData.course && customerFormData.course !== NO_COURSE
+            ? customerFormData.course
+            : undefined,
+        paymentStatus: customerFormData.paymentStatus,
+        batchId,
+        slots: pendingSlots.map((p) => ({
+          date: p.date,
+          startTime: p.startTime,
+          endTime: p.endTime,
+        })),
+      });
+      setTentativeModalOpen(false);
+      setPendingSlots([]);
+      setCustomerFormData(DEFAULT_CUSTOMER_FORM(currentUserName));
+      setEditContext(null);
+      setAddingSlotMode(false);
+      setBookingIntent(null);
+      refreshInstructors(affectedIds);
+    },
+    [
+      refreshInstructors,
+      editContext,
+      pendingSlots,
+      customerFormData,
+      currentUserName,
+      showSuccessNotice,
+    ],
+  );
 
   useEffect(() => {
     if (!addingSlotMode) return;
@@ -1694,45 +1497,27 @@ export default function SalesDashboard() {
 
   const config = data?.config ?? null;
   const dates = useMemo(() => data?.dates ?? [], [data]);
-  // Full past+future window (the roster grid's `dates` above stays
-  // forward-only so the main month grid and its totals are unchanged).
+  // Full past+future window the timetables navigate over (`dates` above is
+  // forward-only and feeds the roster's free-slot counts and sort order).
   const windowDates = useMemo(
     () => (data?.windowDates?.length ? data.windowDates : dates),
     [data, dates],
   );
-  const displayGrid = useMemo(
-    () => data?.displayGrid ?? new Map<string, Map<string, number[]>>(),
-    [data],
-  );
-  const timeStarts = data?.timeStarts ?? [];
+  const timeStarts = useMemo(() => data?.timeStarts ?? [], [data]);
 
-  const months = useMemo(() => {
-    const out: string[] = [];
-    for (const d of dates) {
-      const m = d.slice(0, 7);
-      if (out[out.length - 1] !== m) out.push(m);
-    }
-    return out;
-  }, [dates]);
-  const activeMonth = months.includes(selectedMonth)
-    ? selectedMonth
-    : (months[0] ?? "");
-  const monthIdx = months.indexOf(activeMonth);
+  // The roster's free-slot counts and sort order are measured over the first
+  // month of the forward window; the timetables below navigate on their own.
+  const activeMonth = dates[0]?.slice(0, 7) ?? "";
   const visibleDates = useMemo(
     () => dates.filter((d) => d.startsWith(activeMonth)),
     [dates, activeMonth],
   );
-
-  const safeDateIndex = Math.min(
-    dateIndex,
-    Math.max(0, visibleDates.length - 1),
-  );
-  const selectedDate = visibleDates[safeDateIndex] ?? null;
+  const selectedDate = visibleDates[0] ?? null;
 
   // Expanded Schedule panel: an independent rolling 7-day window over the full
   // loaded range (past + future), navigated like Instructor Management's
-  // "View Schedule" (<< < Today > >>). The main roster grid's month nav/day
-  // strip above is untouched.
+  // "View Schedule" (<< < Today > >>). One shared control in the top bar moves
+  // every instructor's timetable at once.
   const today = useMemo(() => istTodayISO(), []);
   const panelMinAnchor = windowDates[0] ?? today;
   const panelMaxAnchor =
@@ -1747,6 +1532,9 @@ export default function SalesDashboard() {
     const start = Math.max(0, windowDates.indexOf(panelAnchor));
     return windowDates.slice(start, start + 7);
   }, [windowDates, panelAnchor]);
+  // The arrows and the date label update immediately; the (heavy) timetables
+  // catch up in a lower-priority render so a click never waits on them.
+  const deferredWeekDates = useDeferredValue(weekDates);
   const panelRangeLabel = useMemo(
     () => formatPanelRange(weekDates),
     [weekDates],
@@ -1769,37 +1557,10 @@ export default function SalesDashboard() {
   const panelPrevDay = useCallback(() => shiftPanel(-1), [shiftPanel]);
   const panelNextDay = useCallback(() => shiftPanel(1), [shiftPanel]);
   const panelToday = useCallback(() => setPanelAnchorInput(today), [today]);
-  const goPrev = useCallback(() => {
-    if (monthIdx > 0) {
-      setSortAnchorDate((current) => current ?? selectedDate);
-      setSelectedMonth(months[monthIdx - 1]);
-      setDateIndex(0);
-    }
-  }, [monthIdx, months, selectedDate]);
-  const goNext = useCallback(() => {
-    if (monthIdx < months.length - 1) {
-      setSortAnchorDate((current) => current ?? selectedDate);
-      setSelectedMonth(months[monthIdx + 1]);
-      setDateIndex(0);
-    }
-  }, [monthIdx, months, selectedDate]);
 
   useOutsideClick(searchRef, () => setSearchOpen(false));
 
-  // Theme is scoped to this component's own wrapper (.sales-dashboard-root),
-  // NOT document.documentElement — toggling it must never reskin the rest of
-  // the admin app. The wrapper also gets a literal "dark" class (alongside
-  // data-theme, which the --gc-* CSS variables key off) purely so
-  // Tailwind's darkMode: ["class"] config activates the dark: variants
-  // already used inside sales-dashboard components (e.g.
-  // TentativeBookingModal) -- those never had a real trigger before, since
-  // Tailwind's dark: only ever responds to an ancestor .dark class, not a
-  // data-theme attribute.
   const rootRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    rootRef.current?.setAttribute("data-theme", theme);
-    localStorage.setItem("lane-sales-dashboard-theme", theme);
-  }, [theme]);
 
   // Entering "pick a slot on the grid" mode (add-another-class) is easy to
   // miss if the grid is scrolled out of view or the user doesn't notice the
@@ -1807,6 +1568,21 @@ export default function SalesDashboard() {
   // highlighted border for as long as picking mode is active, so it's
   // unmistakable where to click next.
   const gridWrapRef = useRef<HTMLDivElement>(null);
+  // Each instructor's nameplate sticks just under the (also sticky) top bar
+  // while its timetable scrolls; the bar's height varies with wrapping, so it
+  // is measured into a CSS var the stylesheet offsets the nameplates by.
+  const topbarRef = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const el = topbarRef.current;
+    const root = rootRef.current;
+    if (!el || !root) return;
+    const apply = () =>
+      root.style.setProperty("--sd-topbar-h", `${el.offsetHeight}px`);
+    apply();
+    const ro = new ResizeObserver(apply);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [config]);
   useEffect(() => {
     if (addingSlotMode) {
       gridWrapRef.current?.scrollIntoView({
@@ -1817,9 +1593,8 @@ export default function SalesDashboard() {
   }, [addingSlotMode]);
 
   // The expanded timetable is a copy of Instructor Management's grid, whose 7
-  // day-columns fill the *visible panel*. The roster grid is far wider than the
-  // viewport (18 slot columns), so expose the viewport width as a CSS var and
-  // let .detail/.week-timetable size to it instead of the full table.
+  // day-columns fill the *visible panel*. Expose the grid's visible width as a CSS
+  // var so .detail/.week-timetable size to the viewport, not the table.
   useLayoutEffect(() => {
     const el = gridWrapRef.current;
     if (!el) return;
@@ -1909,7 +1684,7 @@ export default function SalesDashboard() {
   const toggleExpand = useCallback((id: string) => {
     setPendingExpandId(id);
     startExpandTransition(() => {
-      setExpanded((prev) => {
+      setCollapsed((prev) => {
         const next = new Set(prev);
         if (next.has(id)) next.delete(id);
         else next.add(id);
@@ -1926,14 +1701,19 @@ export default function SalesDashboard() {
   const expandRow = useCallback((id: string) => {
     setPendingExpandId(id);
     startExpandTransition(() => {
-      setExpanded((prev) => (prev.has(id) ? prev : new Set(prev).add(id)));
+      setCollapsed((prev) => {
+        if (!prev.has(id)) return prev;
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
     });
   }, []);
 
   // Opening a booking auto-opens that instructor's "Schedule" view.
   //
   // Every next step of the flow ("+ Add another class", "Change slot") tells
-  // Sales to click a green cell on the schedule, so the FIRST class should be
+  // Sales to click a white (free) cell on the schedule, so the FIRST class should be
   // picked from the same view the later ones are, rather than having to be
   // chosen from a collapsed row and then re-opened mid-booking. Only the locked
   // instructor is on screen at this point (see the gridRows filter), so this
@@ -1990,12 +1770,12 @@ export default function SalesDashboard() {
     // "+ Add another class" snapped the panel to "In this booking / Already
     // added to this booking", i.e. the summary of the class they were in the
     // middle of building. Keeping the form mounted leaves the customer form
-    // and Selected Slots exactly where they were; the next green cell click
+    // and Selected Slots exactly where they were; the next free cell click
     // appends and the form updates in place. See handleSlotSelect's
     // `addingSlotMode` append branch.
     // Reuse the row's existing "Schedule" control so the next class is
     // picked from the same view Sales would reach by hand, and from where
-    // other days and months are reachable via its month arrows. Safe on an
+    // other days are reachable via the shared date navigation. Safe on an
     // already-open row: expandRow only opens, so it can be called
     // unconditionally.
     if (lockedInstructorId) expandRow(lockedInstructorId);
@@ -2018,6 +1798,36 @@ export default function SalesDashboard() {
     setAddingSlotMode(false);
     setTentativeModalOpen(true);
   }, []);
+
+  // "Book classes" on a learner's service: the learner and service are known,
+  // the slot is not. The intent prefills the booking form; the next free slot
+  // the user clicks opens that form (see startFreshBooking). It stays armed
+  // until the booking is saved or the banner is dismissed.
+  const [bookingIntent, setBookingIntent] = useState<BookingIntent | null>(
+    null,
+  );
+  // A learner opened from the panel's "Find learner" search. While set, the
+  // panel shows that learner (and their History & orders) instead of the slot
+  // or booking view; any calendar click, or the close button, clears it.
+  const [lookupTarget, setLookupTarget] = useState<LookupTarget | null>(null);
+  // "Edit slots" on an order in History & orders: the class to open once its
+  // instructor's schedule has loaded into the grid.
+  const [pendingEdit, setPendingEdit] = useState<{
+    blockId: number;
+    instrId: string;
+    details: Record<string, unknown> | null;
+  } | null>(null);
+  const intentForm = useCallback(
+    (intent: BookingIntent, address = "") => ({
+      ...DEFAULT_CUSTOMER_FORM(currentUserName, address),
+      ...intentToFormFields(intent),
+    }),
+    [currentUserName],
+  );
+  const cancelBookingIntent = useCallback(() => {
+    setBookingIntent(null);
+    setCustomerFormData(DEFAULT_CUSTOMER_FORM(currentUserName));
+  }, [currentUserName]);
 
   // Roster persistence is keyed by the account-scoped storage key, which only
   // exists once useCurrentAdmin()/useCurrentUser() have resolved (that
@@ -2075,6 +1885,13 @@ export default function SalesDashboard() {
     (id: string) => {
       updateStoredRoster(id, false);
       removeInstructor(id);
+      // Also stop pinning its polygon on the map (see mapAdded below).
+      setMapAddedIds((prev) => {
+        if (!prev.has(id)) return prev;
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
     },
     [removeInstructor, updateStoredRoster],
   );
@@ -2084,6 +1901,17 @@ export default function SalesDashboard() {
     setCompareIds((prev) => (prev.includes(id) ? prev : [...prev, id]));
     setSearchOpen(false);
   };
+
+  const addFromMap = useCallback(
+    (id: string) => {
+      addRosterInstructor(id);
+      setMapAddedIds((prev) => new Set(prev).add(id));
+      setCompareIds((prev) =>
+        prev.length > 0 && !prev.includes(id) ? [...prev, id] : prev,
+      );
+    },
+    [addRosterInstructor],
+  );
 
   const removeFromCompare = useCallback((id: string) => {
     setCompareIds((prev) => prev.filter((x) => x !== id));
@@ -2106,6 +1934,17 @@ export default function SalesDashboard() {
   }, []);
 
   const allInstructors = data?.allInstructors ?? EMPTY_LIGHT;
+
+  // Polygons of active instructors only: an on-break / inactive instructor's
+  // area must not be drawn on the map, matched by a location search, or added
+  // from a polygon popup. allInstructors (the light index) already holds only
+  // active instructors; until it has loaded the zones stay "loading" rather
+  // than flashing unfiltered.
+  const dbZones = useMemo<DbZone[] | null>(() => {
+    if (rawDbZones === null || allInstructors.length === 0) return null;
+    const activeIds = new Set(allInstructors.map((i) => i.id));
+    return rawDbZones.filter((z) => activeIds.has(z.instructorId));
+  }, [rawDbZones, allInstructors]);
 
   const instructorsById = useMemo(() => {
     const map = new Map<string, InstructorRow>();
@@ -2133,6 +1972,10 @@ export default function SalesDashboard() {
     zones: string[];
     via: "polygon" | "none";
     zoneIds: Map<string, string>;
+    // instructorId -> km from the pin to the edge of their polygon, for the
+    // instructors who are NOT inside it but within the nearby radius. These
+    // are appended after the inside matches in `ids`/`zones`/`zoneIds`.
+    nearbyKm: Map<string, number>;
   } | null>(() => {
     if (!locSearch || !dbZones) return null;
     // Polygon-only by design: an instructor matches when the searched point
@@ -2160,14 +2003,31 @@ export default function SalesDashboard() {
     // authoritative; the name list covers the window before that migration is
     // applied, and any zone whose Instructor.name changed. `z.name` is the
     // authoritative `Instructor.name` (see zones-db.ts), not the KML spelling.
-    const names = dbZones
-      .filter(
-        (z) =>
-          !isCompanyInstructorId(z.instructorId, companyIds) &&
-          !isCompanyInstructor(z.name) &&
-          pointInPolygon({ lat: locSearch.lat, lng: locSearch.lng }, z.coords),
-      )
+    //
+    // Nearby: an instructor whose polygon does NOT contain the pin but whose
+    // nearest edge is within `nearby_radius_km` (app_settings booking_flow)
+    // is listed after the inside matches, closest first. Same eligibility
+    // rules as above (no rough polygons, no company instructors).
+    const pin = { lat: locSearch.lat, lng: locSearch.lng };
+    const radiusKm = config?.nearby_radius_km ?? DEFAULT_NEARBY_RADIUS_KM;
+    const eligible = dbZones.filter(
+      (z) =>
+        !isCompanyInstructorId(z.instructorId, companyIds) &&
+        !isCompanyInstructor(z.name),
+    );
+    const insideNames = eligible
+      .filter((z) => pointInPolygon(pin, z.coords))
       .map((z) => z.name);
+    const insideSet = new Set(insideNames);
+    const nearbyZones = eligible
+      .filter((z) => !insideSet.has(z.name))
+      .map((z) => ({ z, km: distanceToPolygonKm(pin, z.coords) }))
+      .filter(({ km }) => km <= radiusKm)
+      .sort((a, b) => a.km - b.km)
+      .slice(0, config?.nearby_max_results ?? DEFAULT_NEARBY_MAX_RESULTS);
+    const names = [...insideNames, ...nearbyZones.map(({ z }) => z.name)];
+    const nearbyKm = new Map<string, number>();
+    for (const { z, km } of nearbyZones) nearbyKm.set(z.instructorId, km);
     const ids: string[] = [];
     const zoneIds = new Map<string, string>();
     for (const name of names) {
@@ -2181,12 +2041,30 @@ export default function SalesDashboard() {
       zones: names,
       via: names.length ? "polygon" : "none",
       zoneIds,
+      nearbyKm,
     };
-  }, [locSearch, dbZones, companyIds, zoneIdByName]);
+  }, [locSearch, dbZones, companyIds, zoneIdByName, config]);
 
+  // Staged load: Area instructors first, so the most relevant rows appear as
+  // soon as possible; the (capped) Nearby instructors are fetched only after
+  // the area batch has settled, instead of one large simultaneous request.
+  const areaIdsKey = locMatch
+    ? locMatch.ids.filter((id) => !locMatch.nearbyKm.has(id)).join(",")
+    : "";
+  const nearbyIdsKey = locMatch
+    ? locMatch.ids.filter((id) => locMatch.nearbyKm.has(id)).join(",")
+    : "";
   useEffect(() => {
-    if (locMatch && locMatch.ids.length > 0) loadInstructors(locMatch.ids);
-  }, [locMatch, loadInstructors]);
+    if (areaIdsKey) loadInstructors(areaIdsKey.split(","));
+  }, [areaIdsKey, loadInstructors]);
+  const areaBatchSettled = !(data?.loading ?? []).some((li) =>
+    areaIdsKey.split(",").includes(li.id),
+  );
+  useEffect(() => {
+    if (nearbyIdsKey && areaBatchSettled) {
+      loadInstructors(nearbyIdsKey.split(","));
+    }
+  }, [nearbyIdsKey, areaBatchSettled, loadInstructors]);
 
   const locResult = useMemo(() => {
     if (!locMatch || !dbZones) return null;
@@ -2219,15 +2097,74 @@ export default function SalesDashboard() {
       instrs,
       zones: locMatch.zones,
       via: locMatch.via,
+      nearbyKm: locMatch.nearbyKm,
       instrColors,
       zoneInfo,
     };
   }, [locMatch, dbZones, instructorsById]);
 
-  const rowColors = useMemo(
-    () => new Map(Object.entries(locResult?.instrColors ?? {})),
-    [locResult],
+  // Instructors added from a polygon popup on the map. They are pinned: their
+  // polygon stays drawn on the map even when "Show all polygons" is off (with or
+  // without a location search), and during a search they are listed with the
+  // matches. Instructors that are already matches are left to the match logic.
+  //
+  // The polygons come straight from the zones, not from loaded instructor data,
+  // so a freshly added one is drawn at once rather than after its schedule has
+  // finished loading; only the list/count need the loaded row.
+  const mapAdded = useMemo(
+    () =>
+      deriveMapAdded<InstructorRow>({
+        zones: dbZones,
+        mapAddedIds,
+        matchedIds: new Set((locResult?.instrs ?? []).map((i) => i.id)),
+        matchedCount: locResult?.instrs.length ?? 0,
+        instructorsById,
+        palette: LOCATION_COLORS,
+      }),
+    [dbZones, mapAddedIds, locResult, instructorsById],
   );
+  const mapPinnedZones = useStableJson(mapAdded.zones);
+
+  const rowColors = useMemo(() => {
+    const m = new Map(Object.entries(locResult?.instrColors ?? {}));
+    // Colours for map-added rows only matter next to a search's matches.
+    if (locSearch) for (const [id, c] of mapAdded.colorById) m.set(id, c);
+    return m;
+  }, [locResult, locSearch, mapAdded]);
+
+  // Nameplate tag for a location search: inside the instructor's polygon
+  // ("Area instructor") or just outside it within the radius ("Nearby
+  // instructor", with the distance to their nearest edge).
+  const rowTags = useMemo(() => {
+    const map = new Map<string, { label: string; nearby: boolean }>();
+    for (const i of locResult?.instrs ?? []) {
+      const km = locResult?.nearbyKm.get(i.id);
+      map.set(
+        i.id,
+        km === undefined
+          ? { label: "Area instructor", nearby: false }
+          : { label: `Nearby instructor · ${km.toFixed(1)} km`, nearby: true },
+      );
+    }
+    if (locSearch) {
+      for (const i of mapAdded.instrs) {
+        map.set(i.id, { label: "Added from map", nearby: false });
+      }
+    }
+    return map;
+  }, [locResult, locSearch, mapAdded]);
+
+  // Stable identity: a fresh object per render made the map rebuild every
+  // overlay (and re-fit the view) on every dashboard re-render.
+  const locPoint = useMemo(
+    () => (locSearch ? { lat: locSearch.lat, lng: locSearch.lng } : null),
+    [locSearch],
+  );
+
+  const mapMatchedNames = useStableJson(
+    locResult?.zones ?? EMPTY_MATCHED_NAMES,
+  );
+  const mapZoneInfo = useStableJson(locResult?.zoneInfo ?? EMPTY_ZONE_INFO);
 
   const locStatus: LocateStatus = useMemo(() => {
     if (!locSearch) return "idle";
@@ -2263,23 +2200,20 @@ export default function SalesDashboard() {
     }
     setFilter("");
     setSearchOpen(false);
-    setDateIndex(0);
-    setSortAnchorDate(null);
-    setExpanded(new Set());
+    setCollapsed(new Set());
     setCompareIds([]);
-    setSort("freeDesc");
-    setSelectedMonth("");
+    setMapAddedIds(new Set());
+    setSort("distance");
     setSelectedRows(new Set());
+    setBookingIntent(null);
     clearLocation();
   };
 
-  // Any on-break/paused-but-enabled instructor that's either matched by
-  // location OR already explicitly loaded (via name search + Add) is
-  // treated as "working" for display purposes — real free counts still show
-  // (their schedule/unavailability data is unaffected by this status), with
-  // a "break-badge" note next to their name (see statusNote()) so it's clear
-  // they're temporarily unavailable. Fully disabled instructors are never
-  // included here.
+  // Historically on-break instructors that were matched by location or added by
+  // name were shown with a break badge. They are no longer shown at all (the
+  // data loaders and the zone list drop everything that is not active), so
+  // this set is always empty. It is kept only so the many "bookable OR
+  // working" checks below keep reading the same way.
   const workingOnMap = useMemo(() => {
     const set = new Set<string>();
     if (locSearch) {
@@ -2298,11 +2232,19 @@ export default function SalesDashboard() {
   // or typing a new name to add hides every already-added instructor that
   // doesn't happen to match, making them look removed.
   const visibleInstructors = useMemo(() => {
-    const roster = locSearch
-      ? (locResult?.instrs ?? [])
-      : (data?.instructors ?? []);
+    let roster: InstructorRow[];
+    if (locSearch) {
+      const matched = locResult?.instrs ?? [];
+      const matchedIds = new Set(matched.map((i) => i.id));
+      const extras = (data?.instructors ?? []).filter(
+        (i) => mapAddedIds.has(i.id) && !matchedIds.has(i.id),
+      );
+      roster = [...matched, ...extras];
+    } else {
+      roster = data?.instructors ?? [];
+    }
     return roster.filter((i) => isBookable(i) || workingOnMap.has(i.id));
-  }, [data, locSearch, locResult, workingOnMap]);
+  }, [data, locSearch, locResult, workingOnMap, mapAddedIds]);
 
   const searchResults = useMemo(() => {
     const q = filter.trim().toLowerCase();
@@ -2341,33 +2283,9 @@ export default function SalesDashboard() {
   }, [data, compareIds]);
   const inSelectionMode = compareIds.length > 0;
 
-  // displayGrid on purpose, unlike windowTotals/dateTotals below -- this
-  // feeds cell coloring (freeSet in AvailabilityGridInner -> free =
-  // freeSet.has(m)), where a 30-min-only opening still needs to render as
-  // free (canBook1Hour separately downgrades it to the striped .cell-half
-  // look rather than solid green). Collapsing this to freeGrid would make
-  // that half-free/half-buffer distinction impossible to render at all --
-  // see bookableCounts below for the freeGrid-based version used for the
-  // "X free" counts/sort order, which is a different requirement from
-  // what this feeds.
-  const freeSets = useMemo(() => {
-    const map = new Map<string, Set<number>>();
-    if (!selectedDate || !data) return map;
-    for (const instr of data.instructors) {
-      if (!isBookable(instr) && !workingOnMap.has(instr.id)) continue;
-      map.set(
-        instr.id,
-        new Set(displayGrid.get(instr.id)?.get(selectedDate) ?? []),
-      );
-    }
-    return map;
-  }, [data, selectedDate, workingOnMap, displayGrid]);
-
-  // The freeGrid-based (bookable full-hour) counterpart to freeSets above,
-  // used anywhere a NUMBER is shown ("X free"), so those always agree with
-  // the strict, actually-bookable count windowTotals/dateTotals and the
-  // expanded mini-row use, rather than freeSets' more lenient half-hour
-  // opening count.
+  // Bookable (full-hour) free-slot count on the selected date, used anywhere a
+  // NUMBER is shown ("X free"), so it always agrees with windowTotals and the
+  // weekly timetable.
   const bookableCounts = useMemo(() => {
     const map = new Map<string, number>();
     if (!selectedDate || !data) return map;
@@ -2381,38 +2299,23 @@ export default function SalesDashboard() {
     return map;
   }, [data, selectedDate, workingOnMap]);
 
-  // Month navigation changes the displayed date but must not reshuffle the
-  // roster. Keep sorting anchored to the date that was active before the
-  // first month-arrow click; selecting a date or sort option resets it.
-  const effectiveSortDate =
-    sortAnchorDate && dates.includes(sortAnchorDate)
-      ? sortAnchorDate
-      : selectedDate;
   const sortBookableCounts = useMemo(() => {
     const map = new Map<string, number>();
-    if (!effectiveSortDate || !data) return map;
+    if (!selectedDate || !data) return map;
     for (const instr of data.instructors) {
       if (!isBookable(instr) && !workingOnMap.has(instr.id)) continue;
       map.set(
         instr.id,
-        data.freeGrid.get(instr.id)?.get(effectiveSortDate)?.length ?? 0,
+        data.freeGrid.get(instr.id)?.get(selectedDate)?.length ?? 0,
       );
     }
     return map;
-  }, [data, effectiveSortDate, workingOnMap]);
+  }, [data, selectedDate, workingOnMap]);
 
-  // freeGrid, not displayGrid: these are the collapsed-row/date-tab summary
-  // counts, and they need to agree with what the expanded view's own count
-  // and green cells show (both driven by freeGrid, the strict "a full
-  // 1-hour class actually fits here" grid -- see MiniTimeRowInner's
-  // per-cell freeGrid read below). displayGrid only requires a 30-min
-  // gridMinutes-long opening,
-  // which is right for coloring buffer-vs-free half-hour cells but counts
-  // scattered half-hour gaps that can't fit an actual class -- e.g. an
-  // instructor with classes back-to-back except for a 30-min gap every
-  // hour would show as "7 free" in the summary while the expanded view,
-  // correctly, shows zero bookable hours. Using the same grid everywhere
-  // means the summary number always matches what expanding it shows.
+  // Free-slot totals use freeGrid -- the strict "a full 1-hour class actually
+  // fits here" grid -- so the number always matches the free slots the
+  // weekly timetable shows (scattered 30-min gaps that can't fit a class are
+  // not counted).
   const windowTotals = useMemo(() => {
     const map = new Map<string, number>();
     if (!data) return map;
@@ -2426,26 +2329,34 @@ export default function SalesDashboard() {
     return map;
   }, [data, visibleDates, workingOnMap]);
 
-  const dateTotals = useMemo(() => {
-    const map = new Map<string, number>();
-    if (!data) return map;
-    for (const d of data.dates) {
-      let total = 0;
-      for (const instr of data.instructors) {
-        if (!isBookable(instr) && !workingOnMap.has(instr.id)) continue;
-        total += data.freeGrid.get(instr.id)?.get(d)?.length ?? 0;
-      }
-      map.set(d, total);
-    }
-    return map;
-  }, [data, workingOnMap]);
-
   const sortRoster = useCallback(
     (list: InstructorRow[]): InstructorRow[] => {
       const freeCount = (i: InstructorRow) => sortBookableCounts.get(i.id) ?? 0;
       const byStatus = (a: InstructorRow, b: InstructorRow) =>
         instructorDisplayRank(a) - instructorDisplayRank(b);
       switch (sort) {
+        case "distance": {
+          // Area instructors (no entry in nearbyKm) first, then Nearby by
+          // distance, then instructors added from the map (not near the
+          // address, so always last); ties fall back to the usual
+          // status/free/name order.
+          const matchedIds = new Set(
+            (locResult?.instrs ?? []).map((i) => i.id),
+          );
+          const km = (i: InstructorRow) =>
+            locationRank({
+              searching: Boolean(locSearch),
+              isMatch: matchedIds.has(i.id),
+              nearbyKm: locResult?.nearbyKm.get(i.id),
+            });
+          return [...list].sort(
+            (a, b) =>
+              km(a) - km(b) ||
+              byStatus(a, b) ||
+              freeCount(b) - freeCount(a) ||
+              a.name.localeCompare(b.name),
+          );
+        }
         case "alpha":
           return [...list].sort(
             (a, b) => byStatus(a, b) || a.name.localeCompare(b.name),
@@ -2466,7 +2377,7 @@ export default function SalesDashboard() {
           );
       }
     },
-    [sort, sortBookableCounts],
+    [sort, sortBookableCounts, locResult, locSearch],
   );
 
   const rows = useMemo(() => {
@@ -2493,6 +2404,15 @@ export default function SalesDashboard() {
   // needs both in its dependency array, and referencing a const before its
   // own declaration executes throws a ReferenceError (temporal dead zone),
   // not just a lint nit.
+  // How many classes the order this booking is linked to still has. While a
+  // booking is open this gates how many classes can be picked: an order of 10
+  // with 5 booked elsewhere lets this booking hold 5, no more. The classes of
+  // the booking being edited do not count against themselves.
+  const { budget: classBudgetNow } = useOrderBudget(
+    customerFormData.enrollmentId,
+    editContext?.rowIds ?? [],
+  );
+
   const handleSlotSelect = useCallback(
     (
       instrId: string,
@@ -2506,7 +2426,21 @@ export default function SalesDashboard() {
       // to book, so it just displays its details -- no validation, no notice,
       // and it must not disturb an in-progress booking.
       setSelectedSlot({ instrId, date, minute, free, info });
-      if (!free) return;
+      setLookupTarget(null);
+      // The "Booking saved" card outranks slot details in the panel, so any
+      // new selection has to retire it or the click would appear to do nothing.
+      setJustBooked(null);
+      if (!free) {
+        // The booking form owns the side panel while it is open, so a taken
+        // slot's details would never show until the form was closed. Hide the
+        // form instead (pendingSlots / customerFormData / editContext live
+        // here, so nothing is lost) -- the panel offers "Back to booking
+        // form". A cell of the in-progress booking itself keeps the form.
+        if (tentativeModalOpen && info.kind !== "pending") {
+          setTentativeModalOpen(false);
+        }
+        return;
+      }
 
       // Defence in depth for the one-instructor-per-booking lock. Other
       // instructors' rows aren't rendered while locked, so this should be
@@ -2626,6 +2560,19 @@ export default function SalesDashboard() {
       };
 
       if (addingSlotMode) {
+        // The order only has so many classes: do not take one more than it has
+        // left (a replacement swaps a class, so it is always allowed).
+        if (
+          replacingSlotIndex === null &&
+          moreAllowed(classBudgetNow, pendingSlots.length) === 0
+        ) {
+          showSlotNotice(
+            `This order has no classes left to add (${classBudgetNow?.total} in total, ${classBudgetNow?.bookedElsewhere} already booked elsewhere).`,
+          );
+          setAddingSlotMode(false);
+          setTentativeModalOpen(true);
+          return;
+        }
         // Task 19: adding another class to the SAME in-progress batch.
         // customerFormData is untouched — it's owned here, not by the
         // modal, so it survived the modal being hidden while this slot
@@ -2679,24 +2626,40 @@ export default function SalesDashboard() {
       // instructor and its schedule expands in the same commit below, and the
       // layout effect keyed on `preserveScrollRef` restores this offset before
       // paint so the page doesn't jump.
+      if (
+        bookingIntent &&
+        customerFormData.enrollmentId === bookingIntent.enrollmentId &&
+        moreAllowed(classBudgetNow, 0) === 0
+      ) {
+        showSlotNotice(
+          `All ${classBudgetNow?.total} classes on this order are already booked. Open them with "Edit slots" in History & orders instead.`,
+        );
+        return;
+      }
       const startFreshBooking = () => {
         preserveScrollRef.current = window.scrollY;
         setEditContext(null);
         setPendingSlots([newSlot]);
         setCustomerFormData(
-          DEFAULT_CUSTOMER_FORM(currentUserName, locSearch?.label ?? ""),
+          bookingIntent
+            ? intentForm(bookingIntent, locSearch?.label ?? "")
+            : DEFAULT_CUSTOMER_FORM(currentUserName, locSearch?.label ?? ""),
         );
         setTentativeModalOpen(true);
       };
       // This replaces the whole in-progress batch and blanks the customer
       // form, so confirm first when more than one class was already picked
       // (a stray click on a free slot used to wipe the set silently).
-      if (pendingSlots.length > 1 && !editContext) {
+      if (needsDiscardConfirm) {
         setDiscardPrompt({
           count: pendingSlots.length,
           title: "Start a new booking?",
-          message: `You have ${pendingSlots.length} classes selected for this customer. Starting a new booking from this slot will remove all of them and clear the form.`,
-          confirmLabel: "Remove & start new",
+          message: editContext
+            ? "You have unsaved changes to the booking you are editing. Starting a new booking from this slot will throw them away."
+            : `You have ${pendingSlots.length} classes selected for this customer. Starting a new booking from this slot will remove all of them and clear the form.`,
+          confirmLabel: editContext
+            ? "Discard & start new"
+            : "Remove & start new",
           run: startFreshBooking,
         });
         return;
@@ -2712,12 +2675,18 @@ export default function SalesDashboard() {
       replacingSlotIndex,
       pendingSlots,
       editContext,
+      needsDiscardConfirm,
       currentUserName,
+      bookingIntent,
+      intentForm,
+      classBudgetNow,
+      customerFormData.enrollmentId,
       customerFormData.customerPhone,
       data?.freeGrid,
       locSearch,
       lockedInstructorId,
       lockedInstructorName,
+      tentativeModalOpen,
     ],
   );
 
@@ -2793,11 +2762,11 @@ export default function SalesDashboard() {
 
   // Bulk Add (copied from Instructor Management's "Bulk Add Schedules").
   //
-  // Like Instructor Management, this appends EVERY generated slot (only a
-  // slot for a different instructor than the locked one is ignored). It does
-  // not filter busy slots out: the modal checks each row against the DB and
-  // shows Free / Conflict, and a conflicting row blocks submit until it is
-  // removed. Filtering here is what used to turn 10 copies into 7.
+  // Generated slots that land on a GREY cell (the instructor's unavailability or
+  // a travel-gap buffer) are skipped and reported -- the DB conflict check in
+  // the modal only knows about bookings, so it would have shown them as Free.
+  // A slot that overlaps an actual booking is still appended: the modal shows
+  // it as a Conflict and blocks submit until it is removed.
   const handleAddBulkSlots = useCallback(
     async (
       newSlots: SlotPick[],
@@ -2806,22 +2775,65 @@ export default function SalesDashboard() {
         return { added: 0, skipped: ["No booking is in progress."] };
       }
 
+      const gapMinutes = Math.max(
+        0,
+        Math.floor(config?.instructor_gap_minutes ?? 0),
+      );
       const accepted: SlotPick[] = [];
+      const skipped: string[] = [];
       for (const slot of newSlots) {
         if (slot.instructorId !== lockedInstructorId) {
           // skip silently like instructor management
           continue;
         }
+        const minute = timeToMinutes(slot.startTime);
+        const isFree = validateOneHourBlock(
+          slot.instructorId,
+          slot.date,
+          minute,
+          data?.freeGrid ?? null,
+        );
+        if (!isFree) {
+          const conflict = classifySlotConflict(
+            slot.instructorId,
+            slot.date,
+            minute,
+            gapMinutes,
+            blocksIndex,
+          );
+          if (conflict.kind !== "direct") {
+            skipped.push(
+              `${slot.date} ${slot.startTime}-${slot.endTime}: not available (instructor unavailable or travel-gap buffer)`,
+            );
+            continue;
+          }
+        }
         accepted.push(slot);
       }
 
-      if (accepted.length > 0) {
-        setPendingSlots((prev) => [...prev, ...accepted]);
+      // An order of N classes takes at most N: keep what fits, say what was left out.
+      const room = moreAllowed(classBudgetNow, pendingSlots.length);
+      let toAdd = accepted;
+      if (room !== null && accepted.length > room) {
+        toAdd = accepted.slice(0, room);
+        skipped.push(
+          `Only ${room} more class${room === 1 ? "" : "es"} can be booked on this order (${classBudgetNow?.total} in total, ${(classBudgetNow?.bookedElsewhere ?? 0) + pendingSlots.length} used). ${accepted.length - room} not added.`,
+        );
+      }
+      if (toAdd.length > 0) {
+        setPendingSlots((prev) => [...prev, ...toAdd]);
       }
 
-      return { added: accepted.length, skipped: [] };
+      return { added: toAdd.length, skipped };
     },
-    [lockedInstructorId],
+    [
+      lockedInstructorId,
+      config?.instructor_gap_minutes,
+      data?.freeGrid,
+      blocksIndex,
+      classBudgetNow,
+      pendingSlots.length,
+    ],
   );
 
   // Edit an existing tentative booking: reopen the booking form loaded with
@@ -2850,10 +2862,26 @@ export default function SalesDashboard() {
         // A request that carries a batch id only accepts rows with that same
         // id. Only when NEITHER side has one (legacy rows) fall back to the
         // customer identity.
-        if (batchId || bBatch) return bBatch === batchId;
-        const bPhone = typeof bd.phone === "string" ? bd.phone : "";
-        const bName = typeof bd.name === "string" ? bd.name : "";
-        return phone !== "" && bPhone === phone && bName === name;
+        const sameBooking =
+          batchId || bBatch
+            ? bBatch === batchId
+            : phone !== "" &&
+              (typeof bd.phone === "string" ? bd.phone : "") === phone &&
+              (typeof bd.name === "string" ? bd.name : "") === name;
+        if (!sameBooking) return false;
+        // The legacy phone+name fallback can pull in ANOTHER agent's class for
+        // the same customer. Editing saves every row it loaded, so a row this
+        // user may not edit must never be loaded (the clicked row was already
+        // permission-checked).
+        if (b.id === action.blockId) return true;
+        return getTentativePermissions(
+          {
+            details: b.rawTentativeDetails,
+            paymentStatus: b.paymentStatus,
+            isTentative: b.isTentative,
+          },
+          tentativeActor,
+        ).canEdit;
       };
 
       const siblings = (data?.blocks ?? [])
@@ -2902,34 +2930,101 @@ export default function SalesDashboard() {
           td.payment_status === "half_paid" || td.payment_status === "full_paid"
             ? td.payment_status
             : "unpaid",
+        paymentManual: td.payment_manual === true,
         customerAddress: typeof td.address === "string" ? td.address : "",
         course:
           typeof td.course === "string" && td.course ? td.course : NO_COURSE,
+        customerEmail: typeof td.email === "string" ? td.email : undefined,
+        enrollmentId:
+          typeof td.enrollment_id === "string" ? td.enrollment_id : undefined,
+        serviceLabel:
+          typeof td.service_label === "string" ? td.service_label : undefined,
       });
       setSelectedSlot(null);
       setTentativeModalOpen(true);
     },
-    [currentUserName, data?.blocks, instructorsById],
+    [currentUserName, data?.blocks, instructorsById, tentativeActor],
   );
 
   // Opening a different booking to edit replaces the in-progress batch, so
   // ask first when more than one class is picked.
   const handleEditBooking = useCallback(
     (action: NonNullable<SlotInfo["editAction"]>) => {
-      if (pendingSlots.length > 1 && !editContext) {
+      if (needsDiscardConfirm) {
         setDiscardPrompt({
           count: pendingSlots.length,
           title: "Open another booking?",
-          message: `You have ${pendingSlots.length} classes selected for a new booking. Opening another booking to edit will remove all of them.`,
-          confirmLabel: "Remove & open",
+          message: editContext
+            ? "You have unsaved changes to the booking you are editing. Opening another booking will throw them away."
+            : `You have ${pendingSlots.length} classes selected for a new booking. Opening another booking to edit will remove all of them.`,
+          confirmLabel: editContext ? "Discard & open" : "Remove & open",
           run: () => startEditBooking(action),
         });
         return;
       }
       startEditBooking(action);
     },
-    [pendingSlots.length, editContext, startEditBooking],
+    [needsDiscardConfirm, pendingSlots.length, editContext, startEditBooking],
   );
+
+  // "Edit slots" on an order: check the user may edit it, load the
+  // instructor's schedule INCLUDING the classes' dates (the grid normally
+  // starts tomorrow, so an earlier-dated class would not be there), then open
+  // the normal edit flow for that booking (see the effect below).
+  const editOrderSlots = useCallback(
+    (slots: OrderSlot[]) => {
+      const first = slots[0];
+      if (!first) return;
+      const perms = getTentativePermissions(
+        {
+          details: first.details,
+          // Sales bookings write payment_status, Instructor Management
+          // paid_info: read either.
+          paymentStatus: slotPaymentStatus(first.details),
+          isTentative: true,
+        },
+        tentativeActor,
+      );
+      if (!perms.canEdit) {
+        showSlotNotice(perms.reason ?? "You can't edit this booking.");
+        return;
+      }
+      setLookupTarget(null);
+      setPendingEdit({
+        blockId: first.id,
+        instrId: first.instructorId,
+        details: first.details,
+      });
+      const range = dateRangeOf(slots);
+      const ids = [...new Set(slots.map((s) => s.instructorId))];
+      if (range) loadInstructorRange(ids, range);
+      else loadInstructors(ids);
+    },
+    [tentativeActor, showSlotNotice, loadInstructors, loadInstructorRange],
+  );
+  useEffect(() => {
+    if (!pendingEdit) return;
+    const loaded = (data?.blocks ?? []).some(
+      (b) => b.id === pendingEdit.blockId,
+    );
+    if (loaded) {
+      const req = pendingEdit;
+      setPendingEdit(null);
+      handleEditBooking({
+        blockId: req.blockId,
+        instrId: req.instrId,
+        tentativeDetails: req.details,
+      });
+      return;
+    }
+    const t = window.setTimeout(() => {
+      setPendingEdit(null);
+      showSlotNotice(
+        "Couldn't open that booking. Add the instructor to the dashboard and click the slot.",
+      );
+    }, 20000);
+    return () => window.clearTimeout(t);
+  }, [pendingEdit, data?.blocks, handleEditBooking, showSlotNotice]);
 
   // Lets Sales fix a wrong entry (e.g. a typo'd name/phone or a slot picked
   // by mistake) without needing Operations or Instructor Management —
@@ -2939,34 +3034,279 @@ export default function SalesDashboard() {
   // window.confirm() -- unstyled, doesn't match the app, and (unlike this
   // dialog) can't be dismissed by clicking outside or be given a real
   // destructive-action button.
-  const [pendingDelete, setPendingDelete] = useState<NonNullable<
-    SlotInfo["deleteAction"]
-  > | null>(null);
+  // pendingDelete also carries the OTHER classes booked together with this one
+  // (same batch, same instructor, and only those this user may delete), so a
+  // multi-class booking can be removed in one go instead of one click each.
+  const [pendingDelete, setPendingDelete] = useState<{
+    action: NonNullable<SlotInfo["deleteAction"]>;
+    siblingIds: number[];
+  } | null>(null);
 
   const handleDeleteTentative = useCallback(
     (action: NonNullable<SlotInfo["deleteAction"]>) => {
-      setPendingDelete(action);
+      const blocks = data?.blocks ?? [];
+      const target = blocks.find((b) => b.id === action.blockId);
+      const batchId =
+        typeof target?.rawTentativeDetails?.batch_id === "string"
+          ? target.rawTentativeDetails.batch_id
+          : "";
+      const siblingIds = batchId
+        ? blocks
+            .filter(
+              (b) =>
+                b.id !== action.blockId &&
+                b.instructorId === action.instrId &&
+                b.isTentative &&
+                b.rawTentativeDetails?.batch_id === batchId &&
+                getTentativePermissions(
+                  {
+                    details: b.rawTentativeDetails,
+                    paymentStatus: b.paymentStatus,
+                    isTentative: b.isTentative,
+                  },
+                  tentativeActor,
+                ).canDelete,
+            )
+            .map((b) => b.id)
+        : [];
+      setPendingDelete({ action, siblingIds });
     },
-    [],
+    [data?.blocks, tentativeActor],
   );
 
-  const confirmDeleteTentative = useCallback(() => {
-    const action = pendingDelete;
-    if (!action) return;
-    setPendingDelete(null);
-    void supabase
-      .from("Schedule")
-      .delete()
-      .eq("id", action.blockId)
-      .then(({ error }) => {
+  const confirmDeleteTentative = useCallback(
+    async (scope: "one" | "all") => {
+      const pending = pendingDelete;
+      if (!pending) return;
+      setPendingDelete(null);
+      const ids =
+        scope === "all"
+          ? [pending.action.blockId, ...pending.siblingIds]
+          : [pending.action.blockId];
+
+      // Re-check against the database right now. The grid can be minutes old:
+      // Operations may have confirmed the class, someone may have deleted it,
+      // or it may have been handed over since this dialog was opened.
+      // (The generated DB types predate tentative_details, hence the cast.)
+      const { data: fresh, error: freshError } = (await supabase
+        .from("Schedule")
+        .select("id, isTentative, tentative_details")
+        .in("id", ids)) as unknown as {
+        data:
+          | {
+              id: number;
+              isTentative: boolean | null;
+              tentative_details: Record<string, unknown> | null;
+            }[]
+          | null;
+        error: { message: string } | null;
+      };
+      if (freshError) {
+        showSlotNotice(`Couldn't delete slot: ${freshError.message}`);
+        return;
+      }
+      const deletable = (fresh ?? [])
+        .filter(
+          (r) =>
+            r.isTentative === true &&
+            getTentativePermissions(
+              {
+                details: r.tentative_details,
+                isTentative: true,
+              },
+              tentativeActor,
+            ).canDelete,
+        )
+        .map((r) => r.id);
+      if (deletable.length === 0) {
+        showSlotNotice(
+          "This slot has changed since you opened it (confirmed, already deleted, or no longer yours). Refreshed.",
+        );
+        refreshInstructors([pending.action.instrId]);
+        return;
+      }
+
+      // isTentative = true again on the delete itself, so a class confirmed
+      // in the instant between the check and the delete is still protected.
+      const { data: deleted, error } = await supabase
+        .from("Schedule")
+        .delete()
+        .in("id", deletable)
+        .eq("isTentative", true)
+        .select("id");
+      if (error) {
+        showSlotNotice(`Couldn't delete slot: ${error.message}`);
+        return;
+      }
+      const count = deleted?.length ?? 0;
+      const skipped = ids.length - count;
+      showSuccessNotice(
+        count === 1
+          ? "Tentative slot deleted."
+          : `${count} tentative classes deleted.`,
+      );
+      if (skipped > 0) {
+        showSlotNotice(
+          `${skipped} class${skipped === 1 ? " was" : "es were"} not deleted (already changed or not yours).`,
+        );
+      }
+      refreshInstructors([pending.action.instrId]);
+    },
+    [
+      pendingDelete,
+      refreshInstructors,
+      showSlotNotice,
+      showSuccessNotice,
+      tentativeActor,
+    ],
+  );
+
+  // Start booking classes for one of a learner's services. Replaces any
+  // in-progress booking, so confirm first when 2+ classes are picked.
+  const startBookingForService = useCallback(
+    (intent: BookingIntent) => {
+      const begin = () => {
+        setBookingIntent(intent);
+        setEditContext(null);
+        setPendingSlots([]);
+        setAddingSlotMode(false);
+        setTentativeModalOpen(false);
+        setSelectedSlot(null);
+        setJustBooked(null);
+        setCustomerFormData(intentForm(intent));
+      };
+      if (needsDiscardConfirm) {
+        setDiscardPrompt({
+          count: pendingSlots.length,
+          title: "Start booking for this service?",
+          message: editContext
+            ? "You have unsaved changes to the booking you are editing. Starting a new booking will throw them away."
+            : `You have ${pendingSlots.length} classes selected for another booking. Starting this one will remove all of them.`,
+          confirmLabel: "Discard & continue",
+          run: begin,
+        });
+        return;
+      }
+      begin();
+    },
+    [needsDiscardConfirm, pendingSlots.length, editContext, intentForm],
+  );
+
+  // Link a saved tentative slot, and every class booked together with it, to
+  // one of the learner's services. Re-checks the database first (the grid can
+  // be stale) and only touches rows that are still tentative and editable.
+  const linkSlotToService = useCallback(
+    async (customer: SlotCustomer, choice: ServiceChoice) => {
+      const blocks = data?.blocks ?? [];
+      const target = blocks.find((b) => b.id === customer.scheduleId);
+      if (!target) {
+        showSlotNotice("Couldn't find that slot. Refresh and try again.");
+        return;
+      }
+      const batchId =
+        typeof target.rawTentativeDetails?.batch_id === "string"
+          ? target.rawTentativeDetails.batch_id
+          : "";
+      const ids = batchId
+        ? blocks
+            .filter(
+              (b) =>
+                b.instructorId === target.instructorId &&
+                b.isTentative &&
+                b.rawTentativeDetails?.batch_id === batchId,
+            )
+            .map((b) => b.id)
+        : [target.id];
+
+      const { data: fresh, error: freshError } = (await supabase
+        .from("Schedule")
+        .select("id, isTentative, tentative_details")
+        .in("id", ids)) as unknown as {
+        data:
+          | {
+              id: number;
+              isTentative: boolean | null;
+              tentative_details: Record<string, unknown> | null;
+            }[]
+          | null;
+        error: { message: string } | null;
+      };
+      if (freshError) {
+        showSlotNotice(`Couldn't link the service: ${freshError.message}`);
+        return;
+      }
+      const editable = (fresh ?? []).filter(
+        (r) =>
+          r.isTentative === true &&
+          getTentativePermissions(
+            { details: r.tentative_details, isTentative: true },
+            tentativeActor,
+          ).canEdit,
+      );
+      if (editable.length === 0) {
+        showSlotNotice(
+          "This slot has changed since you opened it, so it can't be linked. Refreshed.",
+        );
+        refreshInstructors([target.instructorId]);
+        return;
+      }
+
+      const patch = serviceLinkPatch(choice);
+      let linked = 0;
+      for (const r of editable) {
+        const { data: updated, error } = (await supabase
+          .from("Schedule")
+          .update({
+            tentative_details: { ...(r.tentative_details ?? {}), ...patch },
+          } as never)
+          .eq("id", r.id)
+          .eq("isTentative", true)
+          .select("id")) as unknown as {
+          data: { id: number }[] | null;
+          error: { message: string } | null;
+        };
         if (error) {
-          showSlotNotice(`Couldn't delete slot: ${error.message}`);
-          return;
+          showSlotNotice(`Couldn't link the service: ${error.message}`);
+          break;
         }
-        showSuccessNotice("Tentative slot deleted.");
-        refreshInstructors([action.instrId]);
-      });
-  }, [pendingDelete, refreshInstructors, showSlotNotice, showSuccessNotice]);
+        linked += updated?.length ?? 0;
+      }
+      if (linked > 0) {
+        if (!choice.silent) {
+          showSuccessNotice(
+            linked === 1
+              ? `Slot linked to ${choice.serviceLabel}.`
+              : `${linked} classes linked to ${choice.serviceLabel}.`,
+          );
+        }
+        // Update the open panel at once; the grid refresh follows.
+        setSelectedSlot((prev) =>
+          prev && prev.info.customer
+            ? {
+                ...prev,
+                info: {
+                  ...prev.info,
+                  customer: {
+                    ...prev.info.customer,
+                    enrollmentId: choice.enrollmentId,
+                    serviceLabel: choice.serviceLabel,
+                    paymentStatus: choice.paymentStatus,
+                  },
+                },
+              }
+            : prev,
+        );
+        refreshInstructors([target.instructorId]);
+      }
+    },
+    [
+      data?.blocks,
+      refreshInstructors,
+      showSlotNotice,
+      showSuccessNotice,
+      tentativeActor,
+    ],
+  );
 
   const resolveInfo = useMemo(() => {
     const gap = config?.instructor_gap_minutes ?? 0;
@@ -3174,6 +3514,7 @@ export default function SalesDashboard() {
                   instructor: name,
                   learner: cover.learnerName,
                   lessonNumber: cover.lessonNumber,
+                  phone: displayPhone(cover.learnerPhone),
                   location: cover.area,
                   course: cover.courseName,
                   // Real classes carry no tentative-only fields — Instructor
@@ -3181,7 +3522,30 @@ export default function SalesDashboard() {
                   description: "",
                   lead: "",
                   payment: "",
+                  status: cover.status === "booked" ? "Booked" : "Completed",
+                  extra:
+                    cover.status === "completed"
+                      ? [
+                          ...(cover.startedAt
+                            ? [
+                                {
+                                  label: "Started",
+                                  value: fmtStamp(cover.startedAt),
+                                },
+                              ]
+                            : []),
+                          ...(cover.endedAt
+                            ? [
+                                {
+                                  label: "Ended",
+                                  value: fmtStamp(cover.endedAt),
+                                },
+                              ]
+                            : []),
+                        ]
+                      : undefined,
                 }),
+            customer: isBuffer ? undefined : realClassCustomer(cover),
             scheduleBlock: scheduleBlock(
               cover.status === "booked"
                 ? "Booked"
@@ -3223,15 +3587,18 @@ export default function SalesDashboard() {
                     instructor: name,
                     learner: cover.learnerName,
                     lessonNumber: cover.lessonNumber,
+                    phone: displayPhone(cover.learnerPhone),
                     location: cover.area,
                     course: cover.courseName,
                     description: "",
                     lead: "",
                     payment: "Payment pending",
+                    status: "On hold until payment completes",
                   }),
               panelDetail: isBuffer
                 ? undefined
                 : ["Slot is on hold until payment completes."],
+              customer: isBuffer ? undefined : realClassCustomer(cover),
               scheduleBlock: scheduleBlock("Payment pending"),
             };
           }
@@ -3249,6 +3616,11 @@ export default function SalesDashboard() {
           // for a real tentative row, but favors allowing the edit over
           // silently hiding it).
           const paymentStatus = cover.paymentStatus ?? "unpaid";
+          const tentativeCourseLabel =
+            typeof cover.rawTentativeDetails?.course_name === "string" &&
+            cover.rawTentativeDetails.course_name !== "None"
+              ? cover.rawTentativeDetails.course_name
+              : "";
           const isUnpaid = paymentStatus === "unpaid";
           // Same fields (and the same cover.learnerName/area/courseName
           // already computed from tentative_details) the "booked" branch
@@ -3262,38 +3634,31 @@ export default function SalesDashboard() {
             tentativeDetail.push(`${ADDRESS_DETAIL_PREFIX}${cover.area}`);
           if (cover.courseName)
             tentativeDetail.push(`Course: ${cover.courseName}`);
-          // Only the sales agent who created a tentative hold can delete
-          // it — matched against tentative_details.sales_agent, the same
-          // field the "Sales Agent" form field is locked to (see
-          // currentUserName above), trimmed/case-insensitive so a stray
-          // space or capitalization difference doesn't wrongly block the
-          // actual creator. Fails CLOSED, not open: a row with no recorded
-          // sales_agent (e.g. Instructor-Management-created rows never set
-          // this field) has no verifiable creator, so it must NOT be
-          // deletable from here either — the earlier version of this check
-          // treated "unknown creator" as "anyone may delete it", which is
-          // exactly backwards and let any logged-in account delete a real
-          // customer's tentative hold it never created.
-          const creatorName =
-            typeof cover.rawTentativeDetails?.sales_agent === "string"
-              ? cover.rawTentativeDetails.sales_agent.trim()
-              : "";
-          const canDelete =
-            creatorName !== "" &&
-            creatorName.toLowerCase() === currentUserName.trim().toLowerCase();
-          // The creator may edit their own tentative slot at any payment
-          // status; anyone may edit an unpaid one (e.g. to hand it to a
-          // learner who is now paying). Delete stays creator-only.
-          const canEdit = canDelete || isUnpaid;
+          // Edit / delete rules live in tentativePermissions.ts (one place, unit
+          // tested): the creator -- matched by account id when the booking
+          // recorded one, else by name -- or a super admin may delete; they
+          // or anyone, while the slot is unpaid, may edit. Fails closed when
+          // the creator is unknown or the viewer is still loading.
+          const perms = getTentativePermissions(
+            {
+              details: cover.rawTentativeDetails,
+              paymentStatus: cover.paymentStatus,
+              isTentative: true,
+            },
+            tentativeActor,
+          );
+          const canDelete = perms.canDelete;
+          const canEdit = perms.canEdit;
           if (isUnpaid) {
             tentativeDetail.push("Unpaid — anyone can edit this booking.");
           }
-          if (!canDelete) {
+          if (perms.viaSuperAdmin) {
             tentativeDetail.push(
-              creatorName
-                ? `Created by ${creatorName} — only they can delete${canEdit ? "" : " or edit"} this.`
-                : `No creator recorded for this slot — it can't be deleted${canEdit ? "" : " or edited"} from here.`,
+              "Super admin — you can edit or delete this booking.",
             );
+          }
+          if (!canDelete && perms.reason) {
+            tentativeDetail.push(perms.reason);
           }
           // Keep the panel's existing hold notes (edit/creator) alongside
           // the card, so nothing the panel showed before is lost.
@@ -3316,14 +3681,20 @@ export default function SalesDashboard() {
               instructor: name,
               learner: cover.learnerName,
               lessonNumber: cover.lessonNumber,
+              phone: displayPhone(cover.learnerPhone),
               location: cover.area,
-              // Instructor Management's tentative card shows the hold's
-              // description (not a course) plus its lead and payment info.
-              course: "",
+              // Sales saves the chosen course as `course_name`; a description
+              // (Instructor Management holds) is shown on its own row.
+              course: tentativeCourseLabel,
               description: cover.courseName,
               lead: cover.rawTentativeDetails?.leadName
                 ? String(cover.rawTentativeDetails.leadName)
                 : "",
+              service:
+                typeof cover.rawTentativeDetails?.service_label === "string"
+                  ? cover.rawTentativeDetails.service_label
+                  : "",
+              status: "Tentative (hold)",
               payment:
                 paymentStatus === "full_paid"
                   ? "Full paid"
@@ -3353,6 +3724,48 @@ export default function SalesDashboard() {
                 }
               : null,
             scheduleBlock: scheduleBlock("Tentative"),
+            scheduleId: cover.id,
+            // Every tentative hold gets the Learner section. Holds made in
+            // Instructor Management carry no phone, so the section then looks
+            // the learner up by name instead.
+            customer: {
+              name:
+                typeof cover.rawTentativeDetails?.name === "string" &&
+                cover.rawTentativeDetails.name
+                  ? cover.rawTentativeDetails.name
+                  : cover.learnerName,
+              phone:
+                typeof cover.rawTentativeDetails?.phone === "string" &&
+                cover.rawTentativeDetails.phone
+                  ? cover.rawTentativeDetails.phone
+                  : cover.learnerPhone,
+              scheduleId: cover.id,
+              instructorId: instrId,
+              canEdit,
+              enrollmentId:
+                typeof cover.rawTentativeDetails?.enrollment_id === "string"
+                  ? cover.rawTentativeDetails.enrollment_id
+                  : undefined,
+              serviceLabel:
+                typeof cover.rawTentativeDetails?.service_label === "string"
+                  ? cover.rawTentativeDetails.service_label
+                  : undefined,
+              course: tentativeCourseLabel || cover.courseName,
+              courseId:
+                typeof cover.rawTentativeDetails?.course === "string" &&
+                cover.rawTentativeDetails.course !== NO_COURSE
+                  ? cover.rawTentativeDetails.course
+                  : undefined,
+              email:
+                typeof cover.rawTentativeDetails?.email === "string"
+                  ? cover.rawTentativeDetails.email
+                  : undefined,
+              paymentStatus:
+                paymentStatus === "half_paid" || paymentStatus === "full_paid"
+                  ? paymentStatus
+                  : "unpaid",
+              paymentManual: cover.rawTentativeDetails?.payment_manual === true,
+            },
           };
         }
         if (cover.status === "paused") {
@@ -3367,6 +3780,26 @@ export default function SalesDashboard() {
                 ],
             kind: isBuffer ? "default" : "paused",
             deleteAction: null,
+            // The full class card, like a booked class: who, where, which
+            // course, plus why it is paused.
+            card: isBuffer
+              ? undefined
+              : buildSlotCard({
+                  startMinute: cover.startMinute,
+                  endMinute: cover.endMinute,
+                  instructor: name,
+                  learner: cover.learnerName,
+                  lessonNumber: cover.lessonNumber,
+                  phone: displayPhone(cover.learnerPhone),
+                  location: cover.area,
+                  course: cover.courseName,
+                  description: "",
+                  lead: "",
+                  payment: "",
+                  status: "Paused",
+                  extra: pauseRows(cover.pauseReason, cover.notes),
+                }),
+            customer: isBuffer ? undefined : realClassCustomer(cover),
             scheduleBlock: scheduleBlock(
               cover.pauseReason.toLowerCase() === "payment"
                 ? "Payment due"
@@ -3409,6 +3842,25 @@ export default function SalesDashboard() {
           detail: [blockTime, `Instructor: ${name}`],
           kind: "default",
           deleteAction: null,
+          // Whatever the status, show the class's details, not just the time.
+          card: isBuffer
+            ? undefined
+            : buildSlotCard({
+                startMinute: cover.startMinute,
+                endMinute: cover.endMinute,
+                instructor: name,
+                learner: cover.learnerName,
+                lessonNumber: cover.lessonNumber,
+                phone: displayPhone(cover.learnerPhone),
+                location: cover.area,
+                course: cover.courseName,
+                description: "",
+                lead: "",
+                payment: "",
+                status: sentenceCase(cover.status.replace(/_/g, " ")),
+                extra: pauseRows(cover.pauseReason, cover.notes),
+              }),
+          customer: isBuffer ? undefined : realClassCustomer(cover),
           scheduleBlock: scheduleBlock(cap(cover.status)),
         };
       }
@@ -3425,36 +3877,47 @@ export default function SalesDashboard() {
           ],
           kind: "unavailable",
           deleteAction: null,
+          card: [
+            {
+              label: "Time",
+              value: `${minutesTo12Hour(minute)} — ${minutesTo12Hour(minute + (config?.gridMinutes ?? 30))}`,
+            },
+            { label: "Instructor", value: name || "N/A" },
+            { label: "Status", value: "Unavailable" },
+            {
+              label: "Reason",
+              value: unavailReason() || "Marked unavailable by the instructor",
+            },
+          ],
         };
       }
 
-      // Nothing real (class, buffer, leave) explains this cell, so it is not
-      // "busy" -- it simply is not a valid class start. Say why instead of
-      // showing a generic "Busy" that reads like a conflict: a class starting
-      // here would not fit inside the configured booking hours.
+      // The cell itself is clear, yet it is not free: a full class starting here
+      // would run into the next booking, its travel-gap buffer, or the
+      // instructor's own unavailability. That is still a buffer / unavailability
+      // reason, so it is grey and says so -- white means free, nothing else.
       if (config?.slotStart && config?.slotEnd) {
         const openMin = timeToMinutes(config.slotStart);
         const closeMin = timeToMinutes(config.slotEnd);
         const classMin = config.slotDurationMinutes ?? 60;
-        if (minute < openMin || minute >= closeMin) {
+        if (minute >= openMin && minute + classMin <= closeMin) {
+          const conflict = classifySlotConflict(
+            instrId,
+            date,
+            minute,
+            g,
+            blocksIndex,
+          );
           return {
-            title: "Outside business hours",
+            title: "Not enough time for a full class",
             detail: [
               timeLabel,
               `Instructor: ${name}`,
-              `Bookable hours are ${config.slotStart}–${config.slotEnd}.`,
-            ],
-            kind: "default",
-            deleteAction: null,
-          };
-        }
-        if (minute + classMin > closeMin) {
-          return {
-            title: `Closes at ${config.slotEnd}`,
-            detail: [
-              timeLabel,
-              `Instructor: ${name}`,
-              `A ${classMin}-minute class can't start here — it would end after ${config.slotEnd}.`,
+              conflict.kind === "direct"
+                ? `A ${classMin}-minute class starting here would overlap another booking.`
+                : conflict.kind === "buffer"
+                  ? `A ${classMin}-minute class starting here would run into the ${g}-minute travel gap around another booking.`
+                  : `A ${classMin}-minute class starting here would run into the instructor's unavailable time.`,
             ],
             kind: "default",
             deleteAction: null,
@@ -3462,10 +3925,12 @@ export default function SalesDashboard() {
         }
       }
 
+      // Outside the bookable window (or no config): no reason to show, and not
+      // shaded.
       return {
-        title: "Busy",
+        title: "Not bookable",
         detail: [timeLabel, `Instructor: ${name}`],
-        kind: "default",
+        kind: "idle",
         deleteAction: null,
       };
     };
@@ -3476,7 +3941,8 @@ export default function SalesDashboard() {
     pendingSlots,
     addingSlotMode,
     replacingSlotIndex,
-    currentUserName,
+    tentativeActor,
+    displayPhone,
     timeStarts,
   ]);
 
@@ -3491,6 +3957,12 @@ export default function SalesDashboard() {
     if (!lockedInstructorId) return base;
     return base.filter((i) => i.id === lockedInstructorId);
   }, [compareIds, compareInstructors, rows, sortRoster, lockedInstructorId]);
+
+  // Instructors currently on the grid, for the map popup's "already added".
+  const dashboardIds = useMemo(
+    () => new Set(gridRows.map((i) => i.id)),
+    [gridRows],
+  );
 
   // Guarantees the timeline (06:00 column onward) always starts exactly
   // where the Instructor column ends, for any name length. The table's own
@@ -3567,13 +4039,7 @@ export default function SalesDashboard() {
 
   if (phase === "loading") {
     return (
-      <div
-        className={["sales-dashboard-root", theme === "dark" && "dark"]
-          .filter(Boolean)
-          .join(" ")}
-        data-theme={theme}
-        ref={rootRef}
-      >
+      <div className="sales-dashboard-root" data-theme="light" ref={rootRef}>
         <main className="shell">
           <div className="state dashboard-loading-state">
             <LoadingSpinner size="sm" className="dashboard-loading-spinner" />
@@ -3586,13 +4052,7 @@ export default function SalesDashboard() {
 
   if (phase === "error" || !data) {
     return (
-      <div
-        className={["sales-dashboard-root", theme === "dark" && "dark"]
-          .filter(Boolean)
-          .join(" ")}
-        data-theme={theme}
-        ref={rootRef}
-      >
+      <div className="sales-dashboard-root" data-theme="light" ref={rootRef}>
         <main className="shell">
           <div className="state error">
             <p>
@@ -3610,86 +4070,111 @@ export default function SalesDashboard() {
   if (!config) return null;
 
   const fromLabel = shortDate(dates[0]);
-  const timeCols = timeStarts.map((m) => minutesToTime(m));
 
   return (
-    <div
-      className={["sales-dashboard-root", theme === "dark" && "dark"]
-        .filter(Boolean)
-        .join(" ")}
-      data-theme={theme}
-      ref={rootRef}
-    >
+    <div className="sales-dashboard-root" data-theme="light" ref={rootRef}>
       <main className="shell">
-        <header className="topbar">
-          <h1 className="topbar-title">Instructor availability</h1>
-          <div className="topbar-row">
-            <div className="cal-nav">
+        <header className="topbar" ref={topbarRef}>
+          <div className="topbar-title-row">
+            <div
+              className="detail-month-nav"
+              aria-label="Timetable date navigation"
+            >
               <button
                 type="button"
-                className="cal-btn chev"
-                onClick={goPrev}
-                disabled={monthIdx <= 0}
-                aria-label="Previous month"
+                className="detail-month-btn"
+                onClick={panelPrevWeek}
+                disabled={!canPanelPrev}
+                aria-label="Show previous week in all timetables"
+                title="Previous week"
               >
-                ‹
+                <ChevronsLeft aria-hidden="true" />
               </button>
-              <div className="cal-month">{monthLabel(activeMonth)}</div>
               <button
                 type="button"
-                className="cal-btn chev"
-                onClick={goNext}
-                disabled={monthIdx >= months.length - 1}
-                aria-label="Next month"
+                className="detail-month-btn"
+                onClick={panelPrevDay}
+                disabled={!canPanelPrev}
+                aria-label="Show previous day in all timetables"
+                title="Previous day"
               >
-                ›
+                <ChevronLeft aria-hidden="true" />
               </button>
+              <button
+                type="button"
+                className="detail-today-btn"
+                onClick={panelToday}
+                title="Jump to today"
+              >
+                Today
+              </button>
+              <button
+                type="button"
+                className="detail-month-btn"
+                onClick={panelNextDay}
+                disabled={!canPanelNext}
+                aria-label="Show next day in all timetables"
+                title="Next day"
+              >
+                <ChevronRight aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className="detail-month-btn"
+                onClick={panelNextWeek}
+                disabled={!canPanelNext}
+                aria-label="Show next week in all timetables"
+                title="Next week"
+              >
+                <ChevronsRight aria-hidden="true" />
+              </button>
+              <span className="detail-month-label">{panelRangeLabel}</span>
             </div>
-
+          </div>
+          <div className="topbar-legend" aria-label="Schedule status legend">
+            <span className="tt-legend-item">
+              <span className="h-2 w-2 rounded-sm bg-indigo-500" />
+              Booked
+            </span>
+            <span className="tt-legend-item">
+              <span className="h-2 w-2 rounded-sm bg-amber-400" />
+              Tentative
+            </span>
+            <span className="tt-legend-item">
+              <span className="h-2 w-2 rounded-sm bg-blue-500" />
+              Ongoing
+            </span>
+            <span className="tt-legend-item">
+              <span className="h-2 w-2 rounded-sm bg-emerald-500" />
+              Done (OTP)
+            </span>
+            <span className="tt-legend-item">
+              <span className="h-2 w-2 rounded-sm bg-orange-400" />
+              Done (manual)
+            </span>
+            <span className="tt-legend-item">
+              <span className="h-2 w-2 rounded-sm bg-slate-500" />
+              Paused
+            </span>
+            <span className="tt-legend-item">
+              <span className="h-2 w-2 rounded-sm bg-red-500" />
+              Payment Due
+            </span>
+          </div>
+          <div className="topbar-row">
             <div className="controls">
-              <div
-                className="topbar-legend"
-                aria-label="Schedule status legend"
-              >
-                <span className="tt-legend-item">
-                  <span className="h-2 w-2 rounded-sm bg-indigo-500" />
-                  Booked
-                </span>
-                <span className="tt-legend-item">
-                  <span className="h-2 w-2 rounded-sm bg-amber-400" />
-                  Tentative
-                </span>
-                <span className="tt-legend-item">
-                  <span className="h-2 w-2 rounded-sm bg-blue-500" />
-                  Ongoing
-                </span>
-                <span className="tt-legend-item">
-                  <span className="h-2 w-2 rounded-sm bg-emerald-500" />
-                  Done (OTP)
-                </span>
-                <span className="tt-legend-item">
-                  <span className="h-2 w-2 rounded-sm bg-orange-400" />
-                  Done (manual)
-                </span>
-                <span className="tt-legend-item">
-                  <span className="h-2 w-2 rounded-sm bg-slate-500" />
-                  Paused
-                </span>
-                <span className="tt-legend-item">
-                  <span className="h-2 w-2 rounded-sm bg-red-500" />
-                  Payment Due
-                </span>
-              </div>
               <div className="controls-row">
                 <select
                   className="sort-select"
                   value={sort}
                   onChange={(e) => {
                     setSort(e.target.value as SortKey);
-                    setSortAnchorDate(selectedDate);
                   }}
                   aria-label="Sort instructors"
                 >
+                  <option value="distance">
+                    Filter (Area → Nearby by distance)
+                  </option>
                   <option value="freeDesc">Filter (Most free slots)</option>
                   <option value="freeAsc">Filter (Least free slots)</option>
                   <option value="alpha">Filter (A → Z)</option>
@@ -3757,15 +4242,6 @@ export default function SalesDashboard() {
                 </div>
                 <button
                   type="button"
-                  className="cal-btn icon-btn"
-                  onClick={() => setTheme(theme === "light" ? "dark" : "light")}
-                  aria-label="Toggle dark theme"
-                  title="Toggle dark theme"
-                >
-                  {theme === "dark" ? "☀" : "☾"}
-                </button>
-                <button
-                  type="button"
                   className="reset-dash"
                   onClick={resetDashboard}
                   aria-label="Reset dashboard"
@@ -3787,6 +4263,18 @@ export default function SalesDashboard() {
           </div>
         </header>
 
+        {/* Find learner: its own full-width bar just under the top bar. The
+            learner it opens is shown in the left column below. */}
+        <FindLearnerSearch
+          target={lookupTarget}
+          onTarget={(t) => {
+            setLookupTarget(t);
+            // The booking form owns the panel while open: hide it (its state
+            // lives here, so nothing is lost) for the learner view.
+            if (t && tentativeModalOpen) setTentativeModalOpen(false);
+          }}
+        />
+
         {/* Two-column body: the calendar keeps its width and the slot panel
             takes the space to its right, instead of the booking form
             covering the grid. Mirrors InstructorSchedulePage's detail column. */}
@@ -3795,130 +4283,272 @@ export default function SalesDashboard() {
               for a free slot, that slot's details for a taken one, and a
               "select a slot" prompt when nothing is picked. Every cell is a
               single click now, so both cases come through this one handler. */}
-          <aside className="slot-panel" aria-label="Slot panel">
-            {tentativeModalOpen ? (
-              <TentativeBookingModal
-                variant="panel"
-                isOpen={tentativeModalOpen}
-                onClose={handleCloseTentativeModal}
-                onSuccess={handleTentativeSuccess}
-                slots={pendingSlots}
-                onRemoveSlot={handleRemoveSlot}
-                onAddAnotherSlot={handleAddAnotherSlot}
-                onChangeSlot={handleChangeSlot}
-                onAddBulkSlots={handleAddBulkSlots}
-                validateSlot={validateSlotFresh}
-                formData={customerFormData}
-                onFormDataChange={setCustomerFormData}
-                editContext={editContext}
+          <div className="slot-side">
+            {lookupTarget && (
+              <FindLearnerResult
+                target={lookupTarget}
+                onClose={() => setLookupTarget(null)}
+                onBookClasses={(intent) => {
+                  setLookupTarget(null);
+                  startBookingForService(intent);
+                }}
+                onEditSlots={editOrderSlots}
               />
-            ) : selectedSlot ? (
-              <div className="slot-panel-detail">
-                <div className="slot-panel-detail-top">
-                  <span
-                    className={`slot-panel-badge slot-panel-badge-${selectedSlot.info.kind}`}
-                  >
-                    {SLOT_KIND_LABELS[selectedSlot.info.kind] ??
-                      selectedSlot.info.kind}
-                  </span>
-                  <button
-                    type="button"
-                    className="slot-panel-detail-close"
-                    onClick={() => setSelectedSlot(null)}
-                    aria-label="Close slot details"
-                  >
-                    &times;
-                  </button>
-                </div>
-                <h2 className="slot-panel-detail-title">
-                  {selectedSlot.info.title}
-                </h2>
-                <p className="slot-panel-detail-when">
-                  {instructorsById.get(selectedSlot.instrId)?.name ??
-                    selectedSlot.instrId}{" "}
-                  &middot; {selectedSlot.date} &middot;{" "}
-                  {minutesToTime(selectedSlot.minute)}&ndash;
-                  {minutesToTime(selectedSlot.minute + 60)}
-                </p>
-                {selectedSlot.info.card ? (
-                  <>
-                    <dl className="slot-panel-detail-list">
-                      {selectedSlot.info.card.map((row, i) => (
-                        <div className="slot-panel-detail-row" key={i}>
-                          <dt>{row.label}</dt>
-                          <dd>{row.value}</dd>
-                        </div>
-                      ))}
-                    </dl>
-                    {(selectedSlot.info.panelDetail?.length ?? 0) > 0 && (
-                      <dl className="slot-panel-detail-list slot-panel-detail-extra">
-                        {selectedSlot.info.panelDetail!.map((line, i) => (
-                          <div className="slot-panel-detail-row" key={i}>
-                            <dd>{line}</dd>
-                          </div>
-                        ))}
-                      </dl>
-                    )}
-                  </>
-                ) : (
-                  selectedSlot.info.detail.length > 0 && (
-                    <dl className="slot-panel-detail-list">
-                      {selectedSlot.info.detail.map((line, i) => (
-                        <div className="slot-panel-detail-row" key={i}>
-                          <dd>{line}</dd>
-                        </div>
-                      ))}
-                    </dl>
-                  )
-                )}
-                {(selectedSlot.info.editAction ||
-                  selectedSlot.info.deleteAction) && (
-                  <div className="slot-panel-detail-actions">
-                    {selectedSlot.info.editAction && (
+            )}
+            {!lookupTarget && (
+              <aside className="slot-panel" aria-label="Slot panel">
+                {!tentativeModalOpen &&
+                  (pendingSlots.length > 0 || editContext !== null) && (
+                    <button
+                      type="button"
+                      className="slot-panel-back-to-form"
+                      onClick={() => setTentativeModalOpen(true)}
+                      style={{
+                        margin: "8px 12px 0",
+                        padding: "6px 10px",
+                        fontSize: 13,
+                        fontWeight: 600,
+                        border: "1px solid var(--gc-border)",
+                        borderRadius: 6,
+                        background: "transparent",
+                        cursor: "pointer",
+                      }}
+                    >
+                      ← Back to booking form
+                    </button>
+                  )}
+                {tentativeModalOpen ? (
+                  <TentativeBookingModal
+                    variant="panel"
+                    isOpen={tentativeModalOpen}
+                    onClose={handleCloseTentativeModal}
+                    onSuccess={handleTentativeSuccess}
+                    slots={pendingSlots}
+                    onRemoveSlot={handleRemoveSlot}
+                    onAddAnotherSlot={handleAddAnotherSlot}
+                    onChangeSlot={handleChangeSlot}
+                    onAddBulkSlots={handleAddBulkSlots}
+                    validateSlot={validateSlotFresh}
+                    formData={customerFormData}
+                    onFormDataChange={setCustomerFormData}
+                    editContext={editContext}
+                    classBudget={classBudgetNow}
+                    currentUserId={tentativeActor.id}
+                    actorName={currentUserName}
+                    isSuperAdmin={Boolean(tentativeActor.isSuperAdmin)}
+                  />
+                ) : justBooked && justBooked.slots.length > 0 ? (
+                  <div className="slot-panel-detail">
+                    <div className="slot-panel-detail-top">
+                      <span className="slot-panel-badge slot-panel-badge-tentative">
+                        Booking saved
+                      </span>
                       <button
                         type="button"
-                        className="slot-pop-edit-btn"
-                        onClick={() =>
-                          handleEditBooking(selectedSlot.info.editAction!)
-                        }
+                        className="slot-panel-detail-close"
+                        onClick={() => setJustBooked(null)}
+                        aria-label="Dismiss"
                       >
-                        Edit Booking
+                        ×
                       </button>
-                    )}
-                    {selectedSlot.info.deleteAction && (
+                    </div>
+                    <SendSlotsWhatsApp
+                      customerName={justBooked.name}
+                      slots={justBooked.slots}
+                      target={
+                        justBooked.batchId
+                          ? { batchId: justBooked.batchId }
+                          : { scheduleIds: [] }
+                      }
+                      hasPhone={Boolean(normalizePhone(justBooked.phone))}
+                    />
+                    <SlotLearnerActions
+                      onBookClasses={startBookingForService}
+                      onEditSlots={editOrderSlots}
+                      key={`booked-${justBooked.phone}`}
+                      customer={{
+                        name: justBooked.name,
+                        phone: justBooked.phone,
+                        email: justBooked.email,
+                        courseId: justBooked.courseId,
+                        course: "",
+                        paymentStatus: justBooked.paymentStatus,
+                      }}
+                    />
+                  </div>
+                ) : selectedSlot ? (
+                  <div className="slot-panel-detail">
+                    <div className="slot-panel-detail-top">
+                      <span
+                        className={`slot-panel-badge slot-panel-badge-${selectedSlot.info.kind}`}
+                      >
+                        {SLOT_KIND_LABELS[selectedSlot.info.kind] ??
+                          selectedSlot.info.kind}
+                      </span>
                       <button
                         type="button"
-                        className="slot-pop-delete-btn"
-                        onClick={() =>
-                          handleDeleteTentative(selectedSlot.info.deleteAction!)
-                        }
+                        className="slot-panel-detail-close"
+                        onClick={() => setSelectedSlot(null)}
+                        aria-label="Close slot details"
                       >
-                        Delete Slot
+                        &times;
                       </button>
+                    </div>
+                    <h2 className="slot-panel-detail-title">
+                      {selectedSlot.info.title}
+                    </h2>
+                    <p className="slot-panel-detail-when">
+                      {instructorsById.get(selectedSlot.instrId)?.name ??
+                        selectedSlot.instrId}{" "}
+                      &middot; {selectedSlot.date} &middot;{" "}
+                      {minutesToTime(selectedSlot.minute)}&ndash;
+                      {minutesToTime(selectedSlot.minute + 60)}
+                    </p>
+                    {selectedSlot.info.card ? (
+                      <>
+                        <dl className="slot-panel-detail-list">
+                          {selectedSlot.info.card.map((row, i) => (
+                            <div className="slot-panel-detail-row" key={i}>
+                              <dt>{row.label}</dt>
+                              <dd>{row.value}</dd>
+                            </div>
+                          ))}
+                        </dl>
+                        {(selectedSlot.info.panelDetail?.length ?? 0) > 0 && (
+                          <dl className="slot-panel-detail-list slot-panel-detail-extra">
+                            {selectedSlot.info.panelDetail!.map((line, i) => (
+                              <div className="slot-panel-detail-row" key={i}>
+                                <dd>{line}</dd>
+                              </div>
+                            ))}
+                          </dl>
+                        )}
+                      </>
+                    ) : (
+                      selectedSlot.info.detail.length > 0 && (
+                        <dl className="slot-panel-detail-list">
+                          {selectedSlot.info.detail.map((line, i) => (
+                            <div className="slot-panel-detail-row" key={i}>
+                              <dd>{line}</dd>
+                            </div>
+                          ))}
+                        </dl>
+                      )
+                    )}
+                    {(selectedSlot.info.editAction ||
+                      selectedSlot.info.deleteAction) && (
+                      <div className="slot-panel-detail-actions">
+                        {selectedSlot.info.editAction && (
+                          <button
+                            type="button"
+                            className="slot-pop-edit-btn"
+                            onClick={() =>
+                              handleEditBooking(selectedSlot.info.editAction!)
+                            }
+                          >
+                            Edit Booking
+                          </button>
+                        )}
+                        {selectedSlot.info.deleteAction && (
+                          <button
+                            type="button"
+                            className="slot-pop-delete-btn"
+                            onClick={() =>
+                              handleDeleteTentative(
+                                selectedSlot.info.deleteAction!,
+                              )
+                            }
+                          >
+                            Delete Slot
+                          </button>
+                        )}
+                      </div>
+                    )}
+                    {selectedSlot.info.kind === "tentative" &&
+                      selectedSlot.info.customer &&
+                      (() => {
+                        const c = selectedSlot.info.customer;
+                        const key = normalizePhone(c.phone);
+                        const picked = {
+                          date: selectedSlot.date,
+                          startTime: minutesToTime(selectedSlot.minute),
+                          endTime: minutesToTime(selectedSlot.minute + 60),
+                        };
+                        // Same phone => same customer: send every upcoming hold,
+                        // not just the one clicked. No phone => just this slot.
+                        const siblings: (typeof picked & { id: number })[] = [];
+                        if (key) {
+                          for (const perDate of blocksIndex.values())
+                            for (const list of perDate.values())
+                              for (const b of list) {
+                                const bp = normalizePhone(
+                                  typeof b.rawTentativeDetails?.phone ===
+                                    "string"
+                                    ? b.rawTentativeDetails.phone
+                                    : "",
+                                );
+                                if (
+                                  b.isTentative &&
+                                  bp === key &&
+                                  b.date >= today
+                                )
+                                  siblings.push({
+                                    id: b.id,
+                                    date: b.date,
+                                    startTime: minutesToTime(b.startMinute),
+                                    endTime: minutesToTime(b.endMinute),
+                                  });
+                              }
+                        }
+                        return (
+                          <SendSlotsWhatsApp
+                            key={`wa-${selectedSlot.instrId}-${selectedSlot.date}-${selectedSlot.minute}`}
+                            customerName={c.name}
+                            slots={siblings.length > 0 ? siblings : [picked]}
+                            target={{
+                              scheduleIds:
+                                siblings.length > 0
+                                  ? siblings.map((x) => x.id)
+                                  : selectedSlot.info.scheduleId != null
+                                    ? [selectedSlot.info.scheduleId]
+                                    : [],
+                            }}
+                            hasPhone={Boolean(key)}
+                          />
+                        );
+                      })()}
+                    {selectedSlot.info.customer && (
+                      <SlotLearnerActions
+                        key={`${selectedSlot.instrId}-${selectedSlot.date}-${selectedSlot.minute}-${selectedSlot.info.customer.phone}`}
+                        customer={selectedSlot.info.customer}
+                        onBookClasses={startBookingForService}
+                        onEditSlots={editOrderSlots}
+                        onLinkService={linkSlotToService}
+                      />
                     )}
                   </div>
+                ) : (
+                  <div className="slot-panel-empty">
+                    <div className="slot-panel-empty-icon" aria-hidden="true">
+                      &#128197;
+                    </div>
+                    <p className="slot-panel-empty-title">
+                      Select a slot to view schedules
+                    </p>
+                    <p className="slot-panel-empty-hint">
+                      {addingSlotMode
+                        ? `Click a white (free) cell on ${lockedInstructorName}'s schedule to pick ${
+                            replacingSlotIndex !== null
+                              ? "a replacement slot"
+                              : "the next class"
+                          }.`
+                        : "Click any slot on the calendar. A free one opens the booking form here; a booked or paused one shows its details."}
+                    </p>
+                  </div>
                 )}
-              </div>
-            ) : (
-              <div className="slot-panel-empty">
-                <div className="slot-panel-empty-icon" aria-hidden="true">
-                  &#128197;
-                </div>
-                <p className="slot-panel-empty-title">
-                  Select a slot to view schedules
-                </p>
-                <p className="slot-panel-empty-hint">
-                  {addingSlotMode
-                    ? `Click a green (free) cell on ${lockedInstructorName}'s schedule to pick ${
-                        replacingSlotIndex !== null
-                          ? "a replacement slot"
-                          : "the next class"
-                      }.`
-                    : "Click any slot on the calendar. A free one opens the booking form here; a booked or paused one shows its details."}
-                </p>
-              </div>
+              </aside>
             )}
-          </aside>
+          </div>
           <div className="shell-main">
             <Suspense fallback={null}>
               <LocationSearch
@@ -3926,17 +4556,17 @@ export default function SalesDashboard() {
                 zonesError={zoneError}
                 status={locStatus}
                 resultLabel={locSearch?.label ?? null}
-                point={
-                  locSearch ? { lat: locSearch.lat, lng: locSearch.lng } : null
-                }
-                matchedNames={locResult?.zones ?? []}
+                point={locPoint}
+                matchedNames={mapMatchedNames}
                 via={locResult?.via ?? "none"}
-                zoneInfo={locResult?.zoneInfo ?? {}}
+                zoneInfo={mapZoneInfo}
+                pinnedZones={mapPinnedZones}
                 onLocate={handleLocation}
                 onClear={clearLocation}
                 collapsed={locCollapsed}
                 onToggleCollapsed={toggleLocCollapsed}
-                theme={theme}
+                onAddInstructor={addFromMap}
+                dashboardInstructorIds={dashboardIds}
               />
             </Suspense>
 
@@ -3954,46 +4584,65 @@ export default function SalesDashboard() {
                     ) : (
                       <>No instructor covers “{locSearch.label}” yet.</>
                     )}
+                    {mapAdded.instrs.length > 0 && (
+                      <>
+                        {" "}
+                        + <strong>{mapAdded.instrs.length}</strong> added from
+                        the map
+                      </>
+                    )}
                   </span>
-                  {locResult && locResult.instrs.length > 0 && (
+                  {((locResult?.instrs.length ?? 0) > 0 ||
+                    mapAdded.instrs.length > 0) && (
                     <div className="loc-results-chips">
-                      {locResult.instrs.map((instr) => {
-                        const added = compareIds.includes(instr.id);
-                        const rawZones = Object.values(locResult.zoneInfo)
-                          .filter((z) => z.instructorName === instr.name)
-                          .map((z) => z.rawName);
-                        return (
-                          <button
-                            key={instr.id}
-                            type="button"
-                            className={added ? "loc-chip added" : "loc-chip"}
-                            title={
-                              rawZones.length
-                                ? `Zone on map: ${rawZones.join(", ")}`
-                                : undefined
-                            }
-                            onClick={() =>
-                              added
-                                ? removeFromCompare(instr.id)
-                                : addToCompare(instr.id)
-                            }
-                          >
-                            <span
-                              className="loc-swatch"
-                              style={{
-                                background: locResult.instrColors[instr.id],
-                              }}
-                              title={`${instr.name}’s zone colour on the map`}
-                            />
-                            {`${instr.name} · ${bookableCounts.get(instr.id) ?? 0} free`}
-                            {statusNote(instr) && (
-                              <span className="break-badge">
-                                {statusNote(instr)}
-                              </span>
-                            )}
-                          </button>
-                        );
-                      })}
+                      {[...(locResult?.instrs ?? []), ...mapAdded.instrs].map(
+                        (instr) => {
+                          const added = compareIds.includes(instr.id);
+                          const fromMap = mapAdded.colorById.has(instr.id);
+                          const chipColor =
+                            locResult?.instrColors[instr.id] ??
+                            mapAdded.colorById.get(instr.id);
+                          const rawZones = Object.values(
+                            locResult?.zoneInfo ?? {},
+                          )
+                            .filter((z) => z.instructorName === instr.name)
+                            .map((z) => z.rawName);
+                          return (
+                            <button
+                              key={instr.id}
+                              type="button"
+                              className={added ? "loc-chip added" : "loc-chip"}
+                              title={
+                                rawZones.length
+                                  ? `Zone on map: ${rawZones.join(", ")}`
+                                  : undefined
+                              }
+                              onClick={() =>
+                                added
+                                  ? removeFromCompare(instr.id)
+                                  : addToCompare(instr.id)
+                              }
+                            >
+                              <span
+                                className="loc-swatch"
+                                style={{ background: chipColor }}
+                                title={`${instr.name}’s zone colour on the map`}
+                              />
+                              {`${instr.name} · ${bookableCounts.get(instr.id) ?? 0} free`}
+                              {fromMap && (
+                                <span className="loc-chip-origin">
+                                  From map
+                                </span>
+                              )}
+                              {statusNote(instr) && (
+                                <span className="break-badge">
+                                  {statusNote(instr)}
+                                </span>
+                              )}
+                            </button>
+                          );
+                        },
+                      )}
                     </div>
                   )}
                   <button
@@ -4016,28 +4665,6 @@ export default function SalesDashboard() {
               )}
             </div>
 
-            <nav className="tabs" aria-label="Select date">
-              {visibleDates.map((d, i) => {
-                const { weekday, day } = shortDate(d);
-                const total = dateTotals.get(d) ?? 0;
-                return (
-                  <button
-                    type="button"
-                    key={d}
-                    className={i === safeDateIndex ? "tab active" : "tab"}
-                    onClick={() => {
-                      setDateIndex(i);
-                      setSortAnchorDate(d);
-                    }}
-                  >
-                    <span>{weekday}</span>
-                    <strong>{day}</strong>
-                    <em>{total} free</em>
-                  </button>
-                );
-              })}
-            </nav>
-
             <div
               className={
                 addingSlotMode ? "grid-wrap grid-wrap-picking" : "grid-wrap"
@@ -4046,42 +4673,24 @@ export default function SalesDashboard() {
             >
               <AvailabilityGrid
                 instructors={gridRows}
-                // The strict, full-60-min grid -- canBook1Hour (in both the
-                // main row and MiniTimeRow) validates against this prop, so it
-                // must NOT be displayGrid (30-min duration check), or
-                // validateOneHourBlock trivially agrees with `free` itself and
-                // the cell-half downgrade never fires. Cell color/coloring
-                // still gets the lenient displayGrid separately via freeSets
-                // below.
                 freeGrid={
                   data?.freeGrid ?? new Map<string, Map<string, number[]>>()
                 }
-                freeSets={freeSets}
                 windowTotals={windowTotals}
-                timeCols={timeCols}
-                timeStarts={timeStarts}
                 dates={visibleDates}
                 selectedDate={selectedDate}
-                weekDates={weekDates}
-                panelRangeLabel={panelRangeLabel}
-                canPanelPrev={canPanelPrev}
-                canPanelNext={canPanelNext}
-                gridMinutes={config.gridMinutes}
+                weekDates={deferredWeekDates}
                 slotStart={config.slotStart}
                 slotEnd={config.slotEnd}
-                expanded={expandedForRender}
+                collapsed={collapsedForRender}
                 pendingExpandId={pendingExpandRowId}
                 selectedRows={selectedRows}
                 rowColors={rowColors}
+                rowTags={rowTags}
                 loadingRows={loadingRows}
                 errorRows={errorRows}
                 onRetryLoad={retryLoadInstructor}
                 onToggleExpand={toggleExpand}
-                onPanelPrevWeek={panelPrevWeek}
-                onPanelNextWeek={panelNextWeek}
-                onPanelPrevDay={panelPrevDay}
-                onPanelNextDay={panelNextDay}
-                onPanelToday={panelToday}
                 onToggleSelectRow={toggleSelectRow}
                 onRemove={
                   inSelectionMode ? removeFromCompare : removeRosterInstructor
@@ -4122,24 +4731,6 @@ export default function SalesDashboard() {
             </div>
 
             <footer className="legend">
-              <span>
-                <i className="swatch free" /> Free slot (no class, not on
-                unavailability, outside the {config.instructor_gap_minutes}
-                -minute travel gap)
-              </span>
-              <span>
-                <i className="swatch tentative" /> 🟡 Tentative (unpaid slots
-                can be edited by anyone)
-              </span>
-              <span>
-                <i className="swatch booked" /> 🟣 Booked
-              </span>
-              <span>
-                <i className="swatch pending" /> 🔵 Selected for this booking
-              </span>
-              <span>
-                <i className="swatch busy" /> Busy / other
-              </span>
               <button
                 type="button"
                 className="reload"
@@ -4265,8 +4856,10 @@ export default function SalesDashboard() {
                       </li>
                       <li>
                         The grid narrows to instructors who work in that
-                        location. Click a name chip to pin instructor(s) for
-                        comparison.
+                        location, tagged <strong>Area instructor</strong>, plus
+                        the closest <strong>Nearby instructors</strong> just
+                        outside their area (with the distance). Click a name
+                        chip to pin instructor(s) for comparison.
                       </li>
                       <li>
                         Clear location or ↺ Reset to go back to the full roster.
@@ -4278,10 +4871,12 @@ export default function SalesDashboard() {
                     <h3>Read the grid</h3>
                     <ul>
                       <li>
-                        Columns are 30-minute slots; rows are instructors.
+                        Each instructor has a weekly timetable: days run across
+                        and hours run down. Use the arrows and Today in the top
+                        bar to move every timetable at once.
                       </li>
                       <li>
-                        <strong>🟢 Green</strong> = free: no class, no time off,
+                        <strong>⚪ White</strong> = free: no class, no time off,
                         enough travel time.
                       </li>
                       <li>
@@ -4294,8 +4889,10 @@ export default function SalesDashboard() {
                         never editable from here.
                       </li>
                       <li>
-                        Plain/unshaded = paused, unavailable, or a travel-gap
-                        buffer around another slot.
+                        <strong>⚪ Grey</strong> = paused, unavailable
+                        (instructor time off / outside their working hours), or
+                        a travel-gap buffer around another slot. White is only
+                        ever a free slot.
                       </li>
                       <li>
                         <strong>Hover</strong> any slot for full details:
@@ -4304,7 +4901,7 @@ export default function SalesDashboard() {
                       </li>
                       <li>
                         A {config.instructor_gap_minutes}-minute travel gap
-                        around classes is applied, so green slots are safe to
+                        around classes is applied, so white slots are safe to
                         assign.
                       </li>
                     </ul>
@@ -4314,7 +4911,7 @@ export default function SalesDashboard() {
                     <h3>Create a tentative booking</h3>
                     <ul>
                       <li>
-                        <strong>Click</strong> any green (free) slot to open the
+                        <strong>Click</strong> any white (free) slot to open the
                         booking form for that 1-hour block.
                       </li>
                       <li>
@@ -4403,21 +5000,17 @@ export default function SalesDashboard() {
                     <h3>View an instructor&apos;s schedule</h3>
                     <ul>
                       <li>
-                        Click an instructor&apos;s name or the Schedule button
-                        to open their day-by-day timetable for the selected
-                        month.
+                        Every instructor&apos;s weekly timetable is open by
+                        default, one below another, with their name staying
+                        pinned while you scroll.
                       </li>
                       <li>
-                        Each day shows its free-slot count; the highlighted row
-                        is the currently selected date.
+                        Use the arrows and Today in the top bar to change the
+                        week for all timetables together.
                       </li>
                       <li>
-                        Use the month arrows in the expanded timetable to view
-                        the previous or next loaded month.
-                      </li>
-                      <li>
-                        Click the name or Hide schedule to collapse the
-                        timetable.
+                        Click the name or Schedule button to collapse or expand
+                        a single timetable.
                       </li>
                     </ul>
                   </div>
@@ -4427,7 +5020,7 @@ export default function SalesDashboard() {
                     <ul>
                       <li>Bottom-right Refresh fetches the latest data.</li>
                       <li>
-                        The legend explains the slot colors used in the grid.
+                        The legend in the top bar explains the slot colors.
                       </li>
                     </ul>
                   </div>
@@ -4515,9 +5108,19 @@ export default function SalesDashboard() {
             </div>
             <p className="confirm-message">
               Delete the tentative slot for{" "}
-              <strong>{pendingDelete.customerName}</strong>? This can&apos;t be
-              undone.
+              <strong>{pendingDelete.action.customerName}</strong>? This
+              can&apos;t be undone.
             </p>
+            {pendingDelete.siblingIds.length > 0 && (
+              <p className="confirm-message">
+                This booking has{" "}
+                <strong>
+                  {pendingDelete.siblingIds.length} more class(es)
+                </strong>{" "}
+                booked together. You can delete just this one or the whole
+                booking.
+              </p>
+            )}
             <div className="confirm-actions">
               <button
                 type="button"
@@ -4529,10 +5132,21 @@ export default function SalesDashboard() {
               <button
                 type="button"
                 className="reset-dash"
-                onClick={confirmDeleteTentative}
+                onClick={() => void confirmDeleteTentative("one")}
               >
-                Delete Slot
+                {pendingDelete.siblingIds.length > 0
+                  ? "Delete this class"
+                  : "Delete Slot"}
               </button>
+              {pendingDelete.siblingIds.length > 0 && (
+                <button
+                  type="button"
+                  className="reset-dash"
+                  onClick={() => void confirmDeleteTentative("all")}
+                >
+                  Delete all {pendingDelete.siblingIds.length + 1} classes
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -4542,6 +5156,33 @@ export default function SalesDashboard() {
           in-progress multi-class booking (Task 19) — the modal is
           hidden (not closed: pendingSlots/customerFormData are untouched)
           until a new slot is clicked or this is cancelled. */}
+      {bookingIntent &&
+        !tentativeModalOpen &&
+        !addingSlotMode &&
+        pendingSlots.length === 0 && (
+          <div className="slot-toast slot-toast-info" role="status">
+            <span className="slot-toast-icon" aria-hidden="true">
+              📅
+            </span>
+            <span className="slot-toast-msg">
+              <strong>
+                Booking classes for {bookingIntent.name || "this learner"}:{" "}
+                {describeIntent(bookingIntent)}.
+              </strong>{" "}
+              Click any white (free) cell on the calendar to pick the first
+              class. The learner and service are already filled in.
+            </span>
+            <button
+              type="button"
+              className="slot-toast-close"
+              aria-label="Cancel booking for this service"
+              onClick={cancelBookingIntent}
+            >
+              ×
+            </button>
+          </div>
+        )}
+
       {addingSlotMode && (
         <div className="slot-toast slot-toast-info" role="status">
           <span className="slot-toast-icon" aria-hidden="true">
@@ -4553,7 +5194,7 @@ export default function SalesDashboard() {
                 <strong>
                   👉 Pick a new slot for Class {replacingSlotIndex + 1} now:
                 </strong>{" "}
-                click any green (free) cell on {lockedInstructorName}
+                click any white (free) cell on {lockedInstructorName}
                 &apos;s schedule below to replace the conflicting class. The
                 form isn&apos;t closed — it will reopen with your new slot in
                 place of Class {replacingSlotIndex + 1}.
@@ -4563,7 +5204,7 @@ export default function SalesDashboard() {
                 <strong>
                   👉 Pick {lockedInstructorName}&apos;s next class now:
                 </strong>{" "}
-                click any green (free) cell on {lockedInstructorName}
+                click any white (free) cell on {lockedInstructorName}
                 &apos;s schedule to add it to this booking. Other instructors
                 are hidden — this booking must stay with the same instructor.
                 Your form stays open here and updates as you pick.

@@ -61,6 +61,7 @@ import LearnerIssueFixer from "@/routes/admin/LearnerIssueFixer";
 import LearnerLLDetails from "@/routes/admin/LearnerLLDetails";
 import LearnerManagement from "@/routes/admin/LearnerManagement";
 import LearnerMigration from "@/routes/admin/LearnerMigration";
+import LessonAlertDashboard from "@/routes/admin/LessonAlertDashboard";
 import LessonsDashboard from "@/routes/admin/LessonsDashboard";
 import LLCustomerMigration from "@/routes/admin/LLCustomerMigration";
 import LLPipeline from "@/routes/admin/LLPipeline";
@@ -96,7 +97,9 @@ import NoShowManagement from "./routes/admin/NoShowManagement";
 import NotificationManagement from "./routes/admin/NotificationManagement";
 import PaymentTracker from "./routes/admin/PaymentTracker";
 import PlatformAnalytics from "./routes/admin/PlatformAnalytics";
+import ReportSalesIssue from "./routes/admin/ReportSalesIssue";
 import SafetyMonitoring from "./routes/admin/SafetyMonitoring";
+import SalesIssueTickets from "./routes/admin/SalesIssueTickets";
 import SupportTickets from "./routes/admin/SupportTickets";
 import TentativeSchedules2 from "./routes/admin/TentativeManagement";
 import OnboardingQuestions from "./routes/createSchedule/onboardingQuestions";
@@ -443,6 +446,14 @@ export default function App() {
                   <Route path="no-shows" element={<NoShowManagement />} />
                   <Route path="support-tickets" element={<SupportTickets />} />
                   <Route
+                    path="report-sales-issue"
+                    element={<ReportSalesIssue />}
+                  />
+                  <Route
+                    path="sales-issue-tickets"
+                    element={<SalesIssueTickets />}
+                  />
+                  <Route
                     path="safety-monitoring"
                     element={<SafetyMonitoring />}
                   />
@@ -451,6 +462,7 @@ export default function App() {
                     element={<InstructorPerformance />}
                   />
                   <Route path="control-tower" element={<ControlTower />} />
+                  <Route path="lesson-alerts" element={<LessonAlertDashboard />} />
                 </Route>
                 <Route path="/payment" element={<PaymentPage />} />
                 <Route path="/payment/callback" element={<PaymentCallback />} />

@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
-  buildDisplayFreeGrid,
   buildInstructorFreeGrid,
   candidateStartMinutes,
   type InstructorLike,
@@ -15,6 +14,7 @@ import {
   type BookingFlowConfig,
   readBookingFlowConfig,
 } from "@/lib/sales-dashboard/config";
+import { isActiveInstructor } from "@/lib/sales-dashboard/instructorStatus";
 import {
   cacheRead,
   cacheWrite,
@@ -161,7 +161,6 @@ export interface SalesData {
   names: Map<string, string>;
   errors: Record<string, string>;
   freeGrid: Map<string, Map<string, number[]>>;
-  displayGrid: Map<string, Map<string, number[]>>;
   blocks: BlockDetail[];
 }
 
@@ -244,13 +243,23 @@ function parseInstructors(
   });
 }
 
+// Only ACTIVE instructors exist as far as the dashboard is concerned (see
+// instructorStatus.ts): on-break / inactive rows are dropped here, so they can
+// never reach the grid, the search suggestions, the roster or the map.
 function parseLight(rows: Record<string, unknown>[]): LightInstructor[] {
-  return rows.map((r) => ({
-    id: String(r.id_instructor),
-    name: String(r.name ?? ""),
-    status: r.status == null ? null : String(r.status),
-    enabled: r.enabled == null ? null : Boolean(r.enabled),
-  }));
+  return rows
+    .filter((r) =>
+      isActiveInstructor({
+        status: r.status == null ? null : String(r.status),
+        enabled: r.enabled == null ? null : Boolean(r.enabled),
+      }),
+    )
+    .map((r) => ({
+      id: String(r.id_instructor),
+      name: String(r.name ?? ""),
+      status: r.status == null ? null : String(r.status),
+      enabled: r.enabled == null ? null : Boolean(r.enabled),
+    }));
 }
 
 function toInstructorLike(i: InstructorRow): InstructorLike {
@@ -274,7 +283,6 @@ function toInstructorLike(i: InstructorRow): InstructorLike {
 interface Store {
   instructors: Map<string, InstructorRow>;
   grid: Map<string, Map<string, number[]>>;
-  displayGrid: Map<string, Map<string, number[]>>;
   blocks: BlockDetail[];
   loading: Set<string>;
   // Display name per loading/errored instructor id. The roster grid renders
@@ -305,7 +313,6 @@ export function useSalesData() {
   const storeRef = useRef<Store>({
     instructors: new Map(),
     grid: new Map(),
-    displayGrid: new Map(),
     blocks: [],
     loading: new Set(),
     names: new Map(),
@@ -340,7 +347,6 @@ export function useSalesData() {
       names: s.names,
       errors: { ...s.errors },
       freeGrid: s.grid,
-      displayGrid: s.displayGrid,
       blocks: s.blocks,
     });
   }, []);
@@ -351,9 +357,19 @@ export function useSalesData() {
     // realtime refresh and post-booking refresh). `force` is what lets a silent
     // refresh target an instructor that is still present -- otherwise the
     // `!s.instructors.has(id)` filter would skip every one of them.
-    async (ids: string[], opts: { silent?: boolean; force?: boolean } = {}) => {
+    //
+    // `range` widens the fetched Schedule dates beyond the dashboard's window
+    // (which starts tomorrow). Used to open an EARLIER-dated booking for editing.
+    async (
+      ids: string[],
+      opts: {
+        silent?: boolean;
+        force?: boolean;
+        range?: { from: string; to: string };
+      } = {},
+    ) => {
       if (ids.length === 0) return;
-      const { silent = false, force = false } = opts;
+      const { silent = false, force = false, range } = opts;
       const s = storeRef.current;
       const wanted = [...new Set(ids)].filter(
         (id) => !s.loading.has(id) && (force || !s.instructors.has(id)),
@@ -376,8 +392,10 @@ export function useSalesData() {
         commit();
         return;
       }
-      const from = datesRef.current[0];
-      const to = datesRef.current[datesRef.current.length - 1];
+      const windowFrom = datesRef.current[0];
+      const windowTo = datesRef.current[datesRef.current.length - 1];
+      const from = range && range.from < windowFrom ? range.from : windowFrom;
+      const to = range && range.to > windowTo ? range.to : windowTo;
       const excluded = cfg.excluded_schedule_statuses ?? [
         "cancelled",
         "rejected",
@@ -463,8 +481,13 @@ export function useSalesData() {
 
         const infos = new Map<string, InstructorRow>();
         for (const part of rawChunks) {
-          for (const r of parseInstructors(part, companyIds))
+          for (const r of parseInstructors(part, companyIds)) {
+            // On-break / inactive instructors are not part of the dashboard,
+            // even when their id was restored from a saved roster or arrived
+            // from a stale location match.
+            if (!isActiveInstructor(r)) continue;
             infos.set(r.id, r);
+          }
         }
 
         const learnerIds = [
@@ -664,14 +687,8 @@ export function useSalesData() {
             ? buildInstructorFreeGrid(baseInput, engineInstructors)
             : new Map<string, Map<string, number[]>>();
 
-        const displayGrid =
-          engineInstructors.length > 0 && datesRef.current.length > 0
-            ? buildDisplayFreeGrid(baseInput, engineInstructors)
-            : new Map<string, Map<string, number[]>>();
-
         for (const info of infos.values()) s.instructors.set(info.id, info);
         for (const [id, perDate] of grid) s.grid.set(id, perDate);
-        for (const [id, perDate] of displayGrid) s.displayGrid.set(id, perDate);
         // Replace, don't append: a silent refresh (or removing then re-adding
         // an instructor) re-fetches the same window, and blind push would leave
         // duplicate BlockDetail rows for every refreshed instructor.
@@ -708,12 +725,29 @@ export function useSalesData() {
     [doLoad],
   );
 
+  // Load instructors with a wider Schedule range than the dashboard window, so
+  // a booking on an earlier date can be opened for editing. Instructors already
+  // on the grid are re-fetched in place (no loading skeleton). A later refresh
+  // goes back to the normal window, which is fine: an edit already opened keeps
+  // its own state.
+  const loadInstructorRange = useCallback(
+    (ids: string[], range: { from: string; to: string }) => {
+      const s = storeRef.current;
+      const present = ids.filter((id) => s.instructors.has(id));
+      const absent = ids.filter((id) => !s.instructors.has(id));
+      if (absent.length > 0) void doLoad(absent, { range });
+      if (present.length > 0) {
+        void doLoad(present, { silent: true, force: true, range });
+      }
+    },
+    [doLoad],
+  );
+
   const removeInstructor = useCallback(
     (id: string) => {
       const s = storeRef.current;
       s.instructors.delete(id);
       s.grid.delete(id);
-      s.displayGrid.delete(id);
       s.blocks = s.blocks.filter((b) => b.instructorId !== id);
       s.loading.delete(id);
       s.names.delete(id);
@@ -845,7 +879,6 @@ export function useSalesData() {
     storeRef.current = {
       instructors: new Map(),
       grid: new Map(),
-      displayGrid: new Map(),
       blocks: [],
       loading: new Set(),
       names: new Map(),
@@ -986,6 +1019,9 @@ export function useSalesData() {
   );
 
   useEffect(() => {
+    // The Set is created once and never reassigned, so it is safe to hold it
+    // for the cleanup below.
+    const pendingIds = realtimePendingRef.current;
     const channel = sb
       .channel("sales-dashboard-schedule-sync")
       .on(
@@ -1013,7 +1049,7 @@ export function useSalesData() {
       // once. Otherwise just flush whatever was queued while hidden.
       if (wasHiddenFor >= HIDDEN_CATCHUP_MS) {
         queueRealtimeRefresh([...storeRef.current.instructors.keys()]);
-      } else if (realtimePendingRef.current.size > 0) {
+      } else if (pendingIds.size > 0) {
         queueRealtimeRefresh([]);
       }
     };
@@ -1025,7 +1061,7 @@ export function useSalesData() {
         window.clearTimeout(realtimeTimerRef.current);
         realtimeTimerRef.current = null;
       }
-      realtimePendingRef.current.clear();
+      pendingIds.clear();
       void sb.removeChannel(channel);
     };
   }, [instructorsAffectedBy, queueRealtimeRefresh]);
@@ -1036,6 +1072,7 @@ export function useSalesData() {
     data,
     reload,
     loadInstructors,
+    loadInstructorRange,
     removeInstructor,
     loadInstructorIndex,
     refreshInstructors,

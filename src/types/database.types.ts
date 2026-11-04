@@ -802,6 +802,7 @@ export type Database = {
           two_hour_days?: string | null;
           signed_up: string | null;
           start_date: string | null;
+          terms_policy_accepted: boolean;
           unavailability: Json | null;
         };
         Insert: {
@@ -860,6 +861,7 @@ export type Database = {
           two_hour_days?: string | null;
           signed_up?: string | null;
           start_date?: string | null;
+          terms_policy_accepted?: boolean;
           unavailability?: Json | null;
         };
         Update: {
@@ -918,6 +920,7 @@ export type Database = {
           two_hour_days?: string | null;
           signed_up?: string | null;
           start_date?: string | null;
+          terms_policy_accepted?: boolean;
           unavailability?: Json | null;
           has_lesson10_booked: boolean | null;
         };
@@ -1300,6 +1303,39 @@ export type Database = {
         };
         Relationships: [];
       };
+      service_area_zones: {
+        Row: {
+          coordinates: Json;
+          created_at: string;
+          id: string;
+          kind: string;
+          name: string;
+          notes: string | null;
+          source: string | null;
+          updated_at: string;
+        };
+        Insert: {
+          coordinates: Json;
+          created_at?: string;
+          id?: string;
+          kind: string;
+          name: string;
+          notes?: string | null;
+          source?: string | null;
+          updated_at?: string;
+        };
+        Update: {
+          coordinates?: Json;
+          created_at?: string;
+          id?: string;
+          kind?: string;
+          name?: string;
+          notes?: string | null;
+          source?: string | null;
+          updated_at?: string;
+        };
+        Relationships: [];
+      };
     };
     Views: {
       [_ in never]: never;
@@ -1428,6 +1464,14 @@ export type Database = {
         };
         Returns: Json;
       };
+      get_learning_analytics_overview: {
+        Args: {
+          p_days: number;
+          p_course_id: string | null;
+          p_lesson_number: number | null;
+        };
+        Returns: Json;
+      };
       get_learning_attempts: {
         Args: {
           p_learner_id: string;
@@ -1458,6 +1502,10 @@ export type Database = {
           p_activity: string;
           p_page: number;
         };
+        Returns: Json;
+      };
+      get_game_analytics_overview: {
+        Args: { p_days: number; p_game_id: string };
         Returns: Json;
       };
       calculate_reschedule_fee: {

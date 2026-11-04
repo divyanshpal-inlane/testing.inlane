@@ -147,6 +147,13 @@ export const ADMIN_PERMISSIONS = {
       "View and edit unmasked phone numbers for instructors and learners",
     route: null,
   },
+  view_unmasked_customer_phone_numbers: {
+    key: "view_unmasked_customer_phone_numbers",
+    label: "View Unmasked Customer Phone Numbers",
+    description:
+      "View unmasked customer / lead phone numbers in Learner Management, Instructor Management (tentative bookings) and the Sales Dashboard",
+    route: null,
+  },
   view_unmasked_car_numbers: {
     key: "view_unmasked_car_numbers",
     label: "View Unmasked Car Numbers",
@@ -227,6 +234,13 @@ export const ADMIN_PERMISSIONS = {
     label: "Instructor Zone Map",
     description: "View and edit instructor service-area polygons on a map",
     route: "/admin/instructor-zone-map",
+  },
+  sales_issue_tickets: {
+    key: "sales_issue_tickets",
+    label: "Escalate Issue Tracker",
+    description:
+      "View, search and update escalated issue tickets, with analytics",
+    route: "/admin/sales-issue-tickets",
   },
 } as const;
 
@@ -425,7 +439,18 @@ export function useCreateAdmin() {
         });
 
       if (authError) {
-        throw new Error(authError.message || "Failed to create admin");
+        // supabase-js hides the JSON body behind "non-2xx"; surface the real reason.
+        let serverMessage: string | null = null;
+        try {
+          const res = (authError as { context?: Response }).context;
+          const body = res ? await res.json() : null;
+          if (body?.error) serverMessage = String(body.error);
+        } catch {
+          /* body was not JSON: fall back to the generic message */
+        }
+        throw new Error(
+          serverMessage || authError.message || "Failed to create admin",
+        );
       }
 
       // Check if the function returned an error in the response

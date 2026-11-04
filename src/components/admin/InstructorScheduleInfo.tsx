@@ -67,8 +67,8 @@ export const SearchInstructorScheduleInfo: React.FC<
   const { data: scheduleData, isLoading } = useQuery({
     queryKey: ["Schedule", instructorId],
     queryFn: async () => {
-      // Phone-free read path: the edge function strips learner and tentative
-      // phone numbers before the browser ever sees them.
+      // Read path through the edge function: learner and tentative phone
+      // numbers arrive masked unless the viewer may see them unmasked.
       const rows = await fetchInstructorModuleSchedules(instructorId);
       return rows as unknown as ScheduleInfoData[];
     },
@@ -199,6 +199,10 @@ export const SearchInstructorScheduleInfo: React.FC<
                           </p>
                         </div>
                         <div>
+                          <p className="text-sm">
+                            <span className="font-medium">Phone:</span>{" "}
+                            {schedule.tentative_details?.phone || "N/A"}
+                          </p>
                           <p className="text-sm">
                             <span className="font-medium">Lead Name:</span>{" "}
                             {schedule.tentative_details?.leadName || "N/A"}

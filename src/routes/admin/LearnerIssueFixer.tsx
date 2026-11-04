@@ -49,6 +49,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "@/components/ui/use-toast";
 import { supabase } from "@/lib/supabaseClient";
+import { uuid } from "@/lib/uuid";
 import {
   EnrollmentPlanAuditChange,
   LEARNER_ISSUE_PAGE_SIZE,
@@ -1153,7 +1154,7 @@ function LearnerEditor({ learner }: { learner: Learner }) {
       }
 
       const extension = signatureFile.type === "image/png" ? "png" : "jpg";
-      newStoragePath = `${authData.user.id}/${learner.id}/${crypto.randomUUID()}.${extension}`;
+      newStoragePath = `${authData.user.id}/${learner.id}/${uuid()}.${extension}`;
       const { error: uploadError } = await supabase.storage
         .from("learner-signatures")
         .upload(newStoragePath, signatureFile, {
