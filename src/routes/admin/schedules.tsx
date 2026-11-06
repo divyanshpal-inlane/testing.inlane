@@ -68,6 +68,7 @@ import { COURSES_DATA, demoLessonOffsetFor } from "@/constants/courses";
 import { uniqueAdminLearners } from "@/lib/admin-learner-list";
 import { fetchAdminSchedules } from "@/lib/admin-schedules";
 import { sendMultiEventCalendarInvite } from "@/lib/calendarUtils";
+import { uniqueRescheduleQueueRequests } from "@/lib/scheduling-requests";
 import { supabase } from "@/lib/supabaseClient";
 import { generateRandomOTP } from "@/lib/utils";
 import { useMutationCompleteRescheduleRequest } from "@/queries/learner";
@@ -940,7 +941,10 @@ export default function AdminSchedules() {
     newTopupRequests,
   ]);
   const rescheduleRequests = useMemo(
-    () => requests?.filter((r) => (r.type as string) === "reschedule"),
+    () =>
+      uniqueRescheduleQueueRequests(
+        requests.filter((r) => (r.type as string) === "reschedule"),
+      ),
     [requests],
   );
 
