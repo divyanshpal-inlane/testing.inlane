@@ -86,6 +86,7 @@ import {
   TIME_SLOTS,
   TimeSlot,
 } from "@/types/schedule";
+import { exportResolvedTodayWorkbook } from "@/utils/resolvedTodayWorkbook";
 import {
   checkScheduleConflict,
   formatConflictMessage,
@@ -308,6 +309,31 @@ export default function AdminSchedules() {
     SchedulingRequests[number] | null
   >(null);
   const { toast } = useToast();
+
+  const [exportingResolvedToday, setExportingResolvedToday] = useState(false);
+
+  const handleExportResolvedToday = async () => {
+    const rows = resolvedTodayRequests ?? [];
+    if (rows.length === 0 || exportingResolvedToday) return;
+    setExportingResolvedToday(true);
+    try {
+      await exportResolvedTodayWorkbook(rows);
+      toast({
+        title: "Exported resolved requests",
+        description: `${rows.length} row(s) written to Excel.`,
+      });
+    } catch (error) {
+      console.error("Failed to export resolved today requests:", error);
+      toast({
+        title: "Export failed",
+        description: "Could not create the Excel file. Please try again.",
+        variant: "destructive",
+      });
+    } finally {
+      setExportingResolvedToday(false);
+    }
+  };
+
   const [dialogOpen, setDialogOpen] = useState(false);
   const [selectedLearnerForDialog, setSelectedLearnerForDialog] =
     useState<LearnerInfo | null>(null);
@@ -1345,12 +1371,35 @@ export default function AdminSchedules() {
       >
         <DialogContent className="max-w-lg">
           <DialogHeader>
-            <DialogTitle>
-              Resolved today ({requestStats?.new_resolved_today ?? 0})
-            </DialogTitle>
-            <DialogDescription>
-              New requests that were scheduled (resolved) today.
-            </DialogDescription>
+            <div className="flex flex-wrap items-start justify-between gap-3 pr-12 text-left">
+              <div>
+                <DialogTitle>
+                  Resolved today ({requestStats?.new_resolved_today ?? 0})
+                </DialogTitle>
+                <DialogDescription>
+                  New requests that were scheduled (resolved) today.
+                </DialogDescription>
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="shrink-0"
+                onClick={handleExportResolvedToday}
+                disabled={
+                  resolvedTodayLoading ||
+                  exportingResolvedToday ||
+                  !resolvedTodayRequests?.length
+                }
+              >
+                {exportingResolvedToday ? (
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                ) : (
+                  <Download className="mr-2 h-4 w-4" />
+                )}
+                Export Excel
+              </Button>
+            </div>
           </DialogHeader>
           <div className="max-h-[60vh] space-y-2 overflow-y-auto">
             {resolvedTodayLoading ? (
