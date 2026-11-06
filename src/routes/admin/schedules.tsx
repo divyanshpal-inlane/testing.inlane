@@ -76,6 +76,8 @@ import {
   SchedulingRequests,
   useEnrollmentTypesByLearner,
   useInfiniteSchedulingRequests,
+  useNewRequestsToday,
+  usePendingNewRequests,
   useResolvedTodayRequests,
   useSchedulingRequests,
   useSchedulingRequestStats,
@@ -86,11 +88,11 @@ import {
   TIME_SLOTS,
   TimeSlot,
 } from "@/types/schedule";
-import { exportResolvedTodayWorkbook } from "@/utils/resolvedTodayWorkbook";
 import {
   checkScheduleConflict,
   formatConflictMessage,
 } from "@/utils/scheduleConflict";
+import { exportSchedulingRequestsWorkbook } from "@/utils/schedulingRequestsWorkbook";
 
 export type Schedule = {
   date: Date;
@@ -257,12 +259,23 @@ export default function AdminSchedules() {
   const { data: requestStats, isLoading: requestStatsLoading } =
     useSchedulingRequestStats();
 
-  // "Resolved today" drill-down dialog: fetched lazily, only once the admin
-  // actually clicks the card.
-  const [showResolvedTodayDialog, setShowResolvedTodayDialog] =
-    useState(false);
-  const { data: resolvedTodayRequests, isLoading: resolvedTodayLoading } =
-    useResolvedTodayRequests(showResolvedTodayDialog);
+  // Stat-card drill-down dialog: one dialog serves all three cards, and each
+  // list is fetched lazily — only once the admin actually clicks that card.
+  const [statDialog, setStatDialog] = useState<
+    "newToday" | "pending" | "resolvedToday" | null
+  >(null);
+
+  const newTodayQuery = useNewRequestsToday(statDialog === "newToday");
+  const pendingNewQuery = usePendingNewRequests(statDialog === "pending");
+  const resolvedTodayQuery = useResolvedTodayRequests(
+    statDialog === "resolvedToday",
+  );
+  const newTodayRequests = newTodayQuery.data;
+  const pendingNewRequests = pendingNewQuery.data;
+  const resolvedTodayRequests = resolvedTodayQuery.data;
+  const newTodayLoading = newTodayQuery.isLoading;
+  const pendingNewLoading = pendingNewQuery.isLoading;
+  const resolvedTodayLoading = resolvedTodayQuery.isLoading;
 
   // Log any query errors
   useEffect(() => {
@@ -310,27 +323,77 @@ export default function AdminSchedules() {
   >(null);
   const { toast } = useToast();
 
-  const [exportingResolvedToday, setExportingResolvedToday] = useState(false);
+  const [exportingStatDialog, setExportingStatDialog] = useState<
+    "newToday" | "pending" | "resolvedToday" | null
+  >(null);
 
-  const handleExportResolvedToday = async () => {
-    const rows = resolvedTodayRequests ?? [];
-    if (rows.length === 0 || exportingResolvedToday) return;
-    setExportingResolvedToday(true);
+  // What each stat card opens: its title, the rows behind it, and which
+  // workbook layout to export them with.
+  const statDialogs = {
+    newToday: {
+      title: "New requests today",
+      description: "New student requests that came in today.",
+      emptyText: "No new requests today yet.",
+      rows: newTodayRequests ?? [],
+      loading: newTodayLoading,
+      error: newTodayQuery.error as Error | null,
+      retry: () => void newTodayQuery.refetch(),
+      timeColumn: "created_at" as const,
+      showStatus: true,
+      statCount: requestStats?.new_today,
+    },
+    pending: {
+      title: "New requests pending",
+      description:
+        "New student requests still waiting to be scheduled, longest waiting first.",
+      emptyText: "No new requests are pending.",
+      rows: pendingNewRequests ?? [],
+      loading: pendingNewLoading,
+      error: pendingNewQuery.error as Error | null,
+      retry: () => void pendingNewQuery.refetch(),
+      timeColumn: "created_at" as const,
+      showStatus: false,
+      statCount: requestStats?.new_pending,
+    },
+    resolvedToday: {
+      title: "Resolved today",
+      description: "New requests that were scheduled (resolved) today.",
+      emptyText: "No requests resolved yet today.",
+      rows: resolvedTodayRequests ?? [],
+      loading: resolvedTodayLoading,
+      error: resolvedTodayQuery.error as Error | null,
+      retry: () => void resolvedTodayQuery.refetch(),
+      timeColumn: "updated_at" as const,
+      showStatus: false,
+      statCount: requestStats?.new_resolved_today,
+    },
+  };
+
+  const activeStatDialog = statDialog ? statDialogs[statDialog] : null;
+  const exportingActiveDialog =
+    statDialog !== null && exportingStatDialog === statDialog;
+
+  const handleExportStatDialog = async () => {
+    if (!statDialog) return;
+    const { rows } = statDialogs[statDialog];
+    if (rows.length === 0 || exportingStatDialog) return;
+    const kind = statDialog;
+    setExportingStatDialog(kind);
     try {
-      await exportResolvedTodayWorkbook(rows);
+      await exportSchedulingRequestsWorkbook(rows, kind);
       toast({
-        title: "Exported resolved requests",
+        title: "Exported requests",
         description: `${rows.length} row(s) written to Excel.`,
       });
     } catch (error) {
-      console.error("Failed to export resolved today requests:", error);
+      console.error(`Failed to export ${kind} requests:`, error);
       toast({
         title: "Export failed",
         description: "Could not create the Excel file. Please try again.",
         variant: "destructive",
       });
     } finally {
-      setExportingResolvedToday(false);
+      setExportingStatDialog(null);
     }
   };
 
@@ -1344,6 +1407,7 @@ export default function AdminSchedules() {
             value={requestStats?.new_today}
             loading={requestStatsLoading}
             tone="text-foreground"
+            onClick={() => setStatDialog("newToday")}
           />
           <RequestStatCard
             icon={<Clock className="h-4 w-4" />}
@@ -1353,6 +1417,7 @@ export default function AdminSchedules() {
             tone={
               requestStats?.new_pending ? "text-amber-700" : "text-foreground"
             }
+            onClick={() => setStatDialog("pending")}
           />
           <RequestStatCard
             icon={<CheckCircle2 className="h-4 w-4" />}
@@ -1360,24 +1425,32 @@ export default function AdminSchedules() {
             value={requestStats?.new_resolved_today}
             loading={requestStatsLoading}
             tone="text-emerald-700"
-            onClick={() => setShowResolvedTodayDialog(true)}
+            onClick={() => setStatDialog("resolvedToday")}
           />
         </div>
       </div>
 
       <Dialog
-        open={showResolvedTodayDialog}
-        onOpenChange={setShowResolvedTodayDialog}
+        open={statDialog !== null}
+        onOpenChange={(open) => setStatDialog(open ? statDialog : null)}
       >
         <DialogContent className="max-w-lg">
           <DialogHeader>
             <div className="flex flex-wrap items-start justify-between gap-3 pr-12 text-left">
               <div>
                 <DialogTitle>
-                  Resolved today ({requestStats?.new_resolved_today ?? 0})
+                  {activeStatDialog ? activeStatDialog.title : "Requests"} (
+                  {/* Once loaded, count what is actually listed (and exported)
+                      so the title can never disagree with the sheet. */}
+                  {activeStatDialog?.loading
+                    ? (activeStatDialog.statCount ?? 0)
+                    : activeStatDialog
+                      ? activeStatDialog.rows.length
+                      : 0}
+                  )
                 </DialogTitle>
                 <DialogDescription>
-                  New requests that were scheduled (resolved) today.
+                  {activeStatDialog?.description}
                 </DialogDescription>
               </div>
               <Button
@@ -1385,14 +1458,15 @@ export default function AdminSchedules() {
                 variant="outline"
                 size="sm"
                 className="shrink-0"
-                onClick={handleExportResolvedToday}
+                onClick={handleExportStatDialog}
                 disabled={
-                  resolvedTodayLoading ||
-                  exportingResolvedToday ||
-                  !resolvedTodayRequests?.length
+                  !activeStatDialog ||
+                  activeStatDialog.loading ||
+                  exportingActiveDialog ||
+                  activeStatDialog.rows.length === 0
                 }
               >
-                {exportingResolvedToday ? (
+                {exportingActiveDialog ? (
                   <Loader2 className="mr-2 h-4 w-4 animate-spin" />
                 ) : (
                   <Download className="mr-2 h-4 w-4" />
@@ -1402,32 +1476,54 @@ export default function AdminSchedules() {
             </div>
           </DialogHeader>
           <div className="max-h-[60vh] space-y-2 overflow-y-auto">
-            {resolvedTodayLoading ? (
+            {!activeStatDialog || activeStatDialog.loading ? (
               <div className="flex justify-center py-6">
                 <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
               </div>
-            ) : resolvedTodayRequests && resolvedTodayRequests.length > 0 ? (
-              resolvedTodayRequests.map((r) => (
-                <div
-                  key={r.id}
-                  className="flex items-center justify-between rounded-lg border p-3"
+            ) : activeStatDialog.error ? (
+              <div className="flex flex-col items-center gap-2 py-6 text-center text-sm text-muted-foreground">
+                <p>Could not load these requests. Please try again.</p>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={activeStatDialog.retry}
                 >
-                  <div>
-                    <div className="font-medium">
-                      {r.Learner?.name || "Unknown learner"}
+                  Retry
+                </Button>
+              </div>
+            ) : activeStatDialog.rows.length > 0 ? (
+              activeStatDialog.rows.map((r) => {
+                const when = r[activeStatDialog.timeColumn];
+                return (
+                  <div
+                    key={r.id}
+                    className="flex items-center justify-between gap-3 rounded-lg border p-3"
+                  >
+                    <div>
+                      <div className="font-medium">
+                        {r.Learner?.name || "Unknown learner"}
+                      </div>
+                      <div className="text-sm text-muted-foreground">
+                        {r.Learner?.phone || "—"}
+                      </div>
                     </div>
-                    <div className="text-sm text-muted-foreground">
-                      {r.Learner?.phone || "—"}
+                    <div className="flex shrink-0 items-center gap-3">
+                      {activeStatDialog.showStatus && (
+                        <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+                          {r.status || "—"}
+                        </span>
+                      )}
+                      <div className="text-right text-sm text-muted-foreground">
+                        {when ? format(new Date(when), "dd MMM, hh:mm a") : "—"}
+                      </div>
                     </div>
                   </div>
-                  <div className="text-right text-sm text-muted-foreground">
-                    {format(new Date(r.updated_at), "dd MMM, hh:mm a")}
-                  </div>
-                </div>
-              ))
+                );
+              })
             ) : (
               <p className="py-6 text-center text-sm text-muted-foreground">
-                No requests resolved yet today.
+                {activeStatDialog.emptyText}
               </p>
             )}
           </div>
