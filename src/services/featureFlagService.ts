@@ -36,10 +36,6 @@ const INTERNAL_API_KEY =
 
 // Default flags when Go service is unavailable — falls back to Supabase
 const DEFAULT_FLAGS: FeatureFlags = { shadow_auth_enabled: false, use_go_auth: true };
-const DEFAULT_FLAGS: FeatureFlags = {
-  shadow_auth_enabled: false,
-  use_go_auth: false,
-};
 
 // Timeout for feature flag fetch (in ms) — fail fast in local dev when Go service isn't running
 const FETCH_TIMEOUT_MS = 3000;

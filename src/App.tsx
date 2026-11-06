@@ -253,17 +253,6 @@ export default function App() {
                   }
                 />
                 <Route
-                  path="instructors/:id"
-                  element={<InstructorSchedulePage />}
-                />
-                <Route
-                  path="instructor-approval/:id"
-                  element={<InstructorApprovalPage />}
-                />
-
-                <Route
-                  path="learner-ll-details"
-                  element={<LearnerLLDetails />}
                   path="/instructor/earnings"
                   element={
                     <ProtectedInstructorRoute>
@@ -384,6 +373,10 @@ export default function App() {
                   <Route
                     path="instructors/:id"
                     element={<InstructorSchedulePage />}
+                  />
+                  <Route
+                    path="instructor-approval/:id"
+                    element={<InstructorApprovalPage />}
                   />
 
                   <Route
