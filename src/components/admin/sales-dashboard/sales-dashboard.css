@@ -2295,28 +2295,26 @@ table.grid tr.instr-group > td {
   padding: 10px 12px;
 }
 
-/* Section label flanked by a divider line on each side ("─── Learner ───"),
-   so "WhatsApp" / "Learner" / "History & orders" read as distinct sections
-   instead of plain running text. Text/markup is unchanged -- CSS only. */
+/* Section label with a divider line directly ABOVE it (not flanking the
+   text), so "WhatsApp" / "Learner" / "History & orders" read as distinct
+   sections instead of plain running text. Text/markup is unchanged -- CSS
+   only. */
+/* "WhatsApp", "Learner" and "History & orders" each sit as the first
+   element of their OWN wrapper (separate containers, not siblings under one
+   parent), so a ":first-child" exception here would match all of them, not
+   just the very first one on the page -- deliberately not attempted; the
+   line above every section (WhatsApp included) also reads fine as a
+   separator from whatever the panel showed just above it. */
 .slot-panel-learner-title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
   width: 100%;
   margin: 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--gc-border);
   font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.4px;
   text-transform: uppercase;
   color: var(--gc-text-2);
-}
-
-.slot-panel-learner-title::before,
-.slot-panel-learner-title::after {
-  content: "";
-  flex: 1 1 auto;
-  height: 1px;
-  background: var(--gc-border);
 }
 
 .slot-panel-learner-status {

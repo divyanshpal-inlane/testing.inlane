@@ -374,9 +374,9 @@ export function SlotLearnerActions({
         </>
 
         {/* History & orders: always visible below, no click needed. The
-            heading itself now carries a divider line, so this section no
-            longer needs its own border-top above it (that doubled the line). */}
-        <section className="mt-4 pt-1">
+            heading itself now carries its own divider line + top spacing, so
+            this section doesn't add its own border-top/padding above it. */}
+        <section className="mt-4">
           <h3 className="slot-panel-learner-title">History &amp; orders</h3>
           <LearnerHistory
             learner={{
