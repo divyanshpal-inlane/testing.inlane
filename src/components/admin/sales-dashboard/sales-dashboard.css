@@ -2293,13 +2293,28 @@ table.grid tr.instr-group > td {
   border-top: 1px solid var(--gc-border);
 }
 
+/* Section label flanked by a divider line on each side ("─── Learner ───"),
+   so "WhatsApp" / "Learner" / "History & orders" read as distinct sections
+   instead of plain running text. Text/markup is unchanged -- CSS only. */
 .slot-panel-learner-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
   margin: 0;
   font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.4px;
   text-transform: uppercase;
   color: var(--gc-text-2);
+}
+
+.slot-panel-learner-title::before,
+.slot-panel-learner-title::after {
+  content: "";
+  flex: 1 1 auto;
+  height: 1px;
+  background: var(--gc-border);
 }
 
 .slot-panel-learner-status {
