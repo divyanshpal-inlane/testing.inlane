@@ -2,6 +2,7 @@ import { useMutation } from "@tanstack/react-query";
 import { ArrowBigLeft, Delete, Pencil, RefreshCcw, Send } from "lucide-react";
 import React, { useEffect, useState } from "react";
 
+import { LeadStageBadge } from "@/components/admin/CratioLeadStageTag";
 import { EditPlanDialog } from "@/components/admin/learner/EditPlanDialog";
 import {
   deleteLearnerCascade,
@@ -20,6 +21,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { useToast } from "@/components/ui/use-toast";
 import { useCanSeeCustomerPhone } from "@/hooks/useCanSeeCustomerPhone";
+import { useCratioLeadStages } from "@/hooks/useCratioLeadStages";
 import { supabase } from "@/lib/supabaseClient";
 import { maskPhoneNumber } from "@/utils/phoneMasking";
 
@@ -51,6 +53,16 @@ export function IncompletePaymentsCard() {
   const itemsPerPage = 20;
 
   const totalPages = Math.max(1, Math.ceil(totalCount / itemsPerPage));
+
+  // Cratio "Lead Stage" tag per row, one paced batch call per page (see
+  // useCratioLeadStages) rather than one lookup per learner.
+  const leadStages = useCratioLeadStages(
+    incompletePayments.map((e) => ({
+      key: e.id,
+      phone: e.Learner?.phone,
+      email: e.Learner?.email,
+    })),
+  );
 
   // Reset to page 1 when search query changes
   React.useEffect(() => {
@@ -406,8 +418,13 @@ export function IncompletePaymentsCard() {
                             className="border-b hover:bg-muted/50"
                           >
                             <td className="px-2 py-2">
-                              <div className="font-medium">
-                                {enrollment.Learner?.name || "Unknown"}
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-medium">
+                                  {enrollment.Learner?.name || "Unknown"}
+                                </span>
+                                <LeadStageBadge
+                                  stage={leadStages[enrollment.id]?.stage}
+                                />
                               </div>
                               <div className="text-sm text-muted-foreground">
                                 {showPhone(enrollment.Learner?.phone)}

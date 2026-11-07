@@ -28,6 +28,7 @@ import {
 } from "react";
 import { useNavigate } from "react-router-dom";
 
+import { LeadStageLoadingBadge } from "@/components/admin/CratioLeadStageTag";
 import InstructorAnalytics from "@/components/admin/InstructorAnalytics";
 import {
   LearnerInfo,
@@ -68,6 +69,10 @@ import { COURSES_DATA, demoLessonOffsetFor } from "@/constants/courses";
 import { uniqueAdminLearners } from "@/lib/admin-learner-list";
 import { fetchAdminSchedules } from "@/lib/admin-schedules";
 import { sendMultiEventCalendarInvite } from "@/lib/calendarUtils";
+import {
+  fetchCratioLeadStagesBatch,
+  LeadStageResult,
+} from "@/lib/cratioLeadStage";
 import { uniqueRescheduleQueueRequests } from "@/lib/scheduling-requests";
 import { supabase } from "@/lib/supabaseClient";
 import { generateRandomOTP } from "@/lib/utils";
@@ -238,6 +243,11 @@ function RequestStatCard({
   );
 }
 
+// Rows per Lead Stage call. Kept small on purpose: the Cratio edge function
+// paces its own CRM calls (~2 req/s), so this is roughly "one screenful
+// first, the rest right behind it".
+const LEAD_STAGE_CHUNK_SIZE = 8;
+
 export default function AdminSchedules() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -374,6 +384,78 @@ export default function AdminSchedules() {
   const exportingActiveDialog =
     statDialog !== null && exportingStatDialog === statDialog;
 
+  // Cratio "Lead Stage" tag for every row currently shown in a drill-down
+  // dialog, keyed by request id. Tracked by phone, falling back to e-mail
+  // when no phone matched (see fetchCratioLeadStagesBatch). Reused for the
+  // Excel export so the sheet and the on-screen list always agree.
+  const activeStatDialogRows = activeStatDialog?.rows ?? [];
+  const statRowsKey = activeStatDialogRows.map((r) => r.id).join(",");
+  const [leadStageMap, setLeadStageMap] = useState<
+    Record<string, LeadStageResult>
+  >({});
+  const [isLoadingLeadStages, setIsLoadingLeadStages] = useState(false);
+  // Resolves with the full map once every chunk has landed, so the Excel
+  // export can wait for the batch instead of writing empty cells.
+  const leadStageRunRef = useRef<Promise<
+    Record<string, LeadStageResult>
+  > | null>(null);
+
+  // Fetched in small chunks and merged as each one lands: the Cratio edge
+  // function paces its own calls (~2 req/s), so sending all 30 pending rows
+  // as one request left every pill empty for ~20s. The first screenful now
+  // resolves in a few seconds, the rest follows, and anyone already looked up
+  // (this session, any screen) comes straight from the shared result cache
+  // without any CRM traffic at all.
+  useEffect(() => {
+    setLeadStageMap({});
+    leadStageRunRef.current = null;
+    if (!statDialog || activeStatDialogRows.length === 0) {
+      setIsLoadingLeadStages(false);
+      return;
+    }
+    const items = activeStatDialogRows
+      .filter((r) => r.Learner?.phone || r.Learner?.email)
+      .map((r) => ({
+        key: r.id,
+        phone: r.Learner?.phone,
+        email: r.Learner?.email,
+      }));
+    if (items.length === 0) {
+      setIsLoadingLeadStages(false);
+      return;
+    }
+
+    let cancelled = false;
+    setIsLoadingLeadStages(true);
+
+    const run = (async () => {
+      const acc: Record<string, LeadStageResult> = {};
+      for (let i = 0; i < items.length; i += LEAD_STAGE_CHUNK_SIZE) {
+        const chunk = items.slice(i, i + LEAD_STAGE_CHUNK_SIZE);
+        try {
+          Object.assign(acc, await fetchCratioLeadStagesBatch(chunk));
+        } catch (error) {
+          // A CRM hiccup only costs the tags, never the list.
+          if (!cancelled)
+            console.error("[lead-stage] batch lookup failed:", error);
+          break;
+        }
+        if (cancelled) return acc;
+        setLeadStageMap({ ...acc });
+      }
+      return acc;
+    })();
+    leadStageRunRef.current = run.finally(() => {
+      if (!cancelled) setIsLoadingLeadStages(false);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+    // Rows are re-created on every render; statRowsKey is their stable identity.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [statDialog, statRowsKey]);
+
   const handleExportStatDialog = async () => {
     if (!statDialog) return;
     const { rows } = statDialogs[statDialog];
@@ -381,7 +463,20 @@ export default function AdminSchedules() {
     const kind = statDialog;
     setExportingStatDialog(kind);
     try {
-      await exportSchedulingRequestsWorkbook(rows, kind);
+      // The sheet must carry the same Lead Stage tags as the list above it.
+      // The Cratio batch is paced, so an export clicked right after opening
+      // the dialog would otherwise write "—" for every row. A lookup failure
+      // only costs the tags, never the export.
+      let leadStages = leadStageMap;
+      const stageRun = leadStageRunRef.current;
+      if (stageRun) {
+        try {
+          leadStages = { ...leadStages, ...(await stageRun) };
+        } catch {
+          // CRM hiccup: export without the stage column values.
+        }
+      }
+      await exportSchedulingRequestsWorkbook(rows, kind, leadStages);
       toast({
         title: "Exported requests",
         description: `${rows.length} row(s) written to Excel.`,
@@ -1438,48 +1533,45 @@ export default function AdminSchedules() {
         open={statDialog !== null}
         onOpenChange={(open) => setStatDialog(open ? statDialog : null)}
       >
-        <DialogContent className="max-w-lg">
-          <DialogHeader>
-            <div className="flex flex-wrap items-start justify-between gap-3 pr-12 text-left">
-              <div>
-                <DialogTitle>
-                  {activeStatDialog ? activeStatDialog.title : "Requests"} (
-                  {/* Once loaded, count what is actually listed (and exported)
-                      so the title can never disagree with the sheet. */}
-                  {activeStatDialog?.loading
-                    ? (activeStatDialog.statCount ?? 0)
-                    : activeStatDialog
-                      ? activeStatDialog.rows.length
-                      : 0}
-                  )
-                </DialogTitle>
-                <DialogDescription>
-                  {activeStatDialog?.description}
-                </DialogDescription>
-              </div>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="shrink-0"
-                onClick={handleExportStatDialog}
-                disabled={
-                  !activeStatDialog ||
-                  activeStatDialog.loading ||
-                  exportingActiveDialog ||
-                  activeStatDialog.rows.length === 0
-                }
-              >
-                {exportingActiveDialog ? (
-                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                ) : (
-                  <Download className="mr-2 h-4 w-4" />
-                )}
-                Export Excel
-              </Button>
-            </div>
+        <DialogContent className="max-h-[90vh] w-[calc(100vw_-_32px)] max-w-[850px] gap-3 overflow-hidden">
+          <DialogHeader className="pr-12 text-left">
+            <DialogTitle>
+              {activeStatDialog ? activeStatDialog.title : "Requests"} (
+              {/* Once loaded, count what is actually listed (and exported)
+                  so the title can never disagree with the sheet. */}
+              {activeStatDialog?.loading
+                ? (activeStatDialog.statCount ?? 0)
+                : activeStatDialog
+                  ? activeStatDialog.rows.length
+                  : 0}
+              )
+            </DialogTitle>
+            <DialogDescription>
+              {activeStatDialog?.description}
+            </DialogDescription>
           </DialogHeader>
-          <div className="max-h-[60vh] space-y-2 overflow-y-auto">
+          <div className="flex justify-start">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={handleExportStatDialog}
+              disabled={
+                !activeStatDialog ||
+                activeStatDialog.loading ||
+                exportingActiveDialog ||
+                activeStatDialog.rows.length === 0
+              }
+            >
+              {exportingActiveDialog ? (
+                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+              ) : (
+                <Download className="mr-2 h-4 w-4" />
+              )}
+              Export Excel
+            </Button>
+          </div>
+          <div className="lead-list-scroll max-h-[calc(100dvh_-_250px)] space-y-2 overflow-y-auto overscroll-contain pb-1 pr-2">
             {!activeStatDialog || activeStatDialog.loading ? (
               <div className="flex justify-center py-6">
                 <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
@@ -1499,28 +1591,48 @@ export default function AdminSchedules() {
             ) : activeStatDialog.rows.length > 0 ? (
               activeStatDialog.rows.map((r) => {
                 const when = r[activeStatDialog.timeColumn];
+                const leadStage = leadStageMap[r.id];
+                // Cratio's batch is paced (~2 req/s), so the Lead Stage pill
+                // lands seconds after the list paints. Show a loading pill in
+                // its place meanwhile, but only for rows we actually looked up
+                // (a row with no phone and no e-mail is never queried).
+                const leadStagePending =
+                  !leadStage &&
+                  isLoadingLeadStages &&
+                  Boolean(r.Learner?.phone || r.Learner?.email);
                 return (
                   <div
                     key={r.id}
-                    className="flex items-center justify-between gap-3 rounded-lg border p-3"
+                    className="flex flex-col gap-1.5 rounded-lg border px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
                   >
-                    <div>
-                      <div className="font-medium">
-                        {r.Learner?.name || "Unknown learner"}
+                    <div className="flex min-w-0 flex-col gap-0.5 sm:flex-1 sm:flex-row sm:items-center sm:gap-2">
+                      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+                        <span className="truncate font-medium">
+                          {r.Learner?.name || "Unknown learner"}
+                        </span>
+                        {leadStage?.found && leadStage.stage && (
+                          <span
+                            className="inline-flex shrink-0 items-center whitespace-nowrap rounded-full bg-indigo-100 px-2 py-0.5 text-[11px] font-medium text-indigo-700"
+                            title="Lead Stage (Cratio CRM)"
+                          >
+                            {leadStage.stage}
+                          </span>
+                        )}
+                        {leadStagePending && <LeadStageLoadingBadge />}
                       </div>
-                      <div className="text-sm text-muted-foreground">
+                      <span className="whitespace-nowrap text-sm text-muted-foreground">
                         {r.Learner?.phone || "—"}
-                      </div>
+                      </span>
                     </div>
-                    <div className="flex shrink-0 items-center gap-3">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground sm:shrink-0 sm:justify-end">
                       {activeStatDialog.showStatus && (
-                        <span className="rounded-full bg-muted px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+                        <span className="whitespace-nowrap rounded-full bg-muted px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
                           {r.status || "—"}
                         </span>
                       )}
-                      <div className="text-right text-sm text-muted-foreground">
+                      <span className="whitespace-nowrap sm:text-right">
                         {when ? format(new Date(when), "dd MMM, hh:mm a") : "—"}
-                      </div>
+                      </span>
                     </div>
                   </div>
                 );

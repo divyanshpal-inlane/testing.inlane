@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 
+import { CratioLeadStageTag } from "@/components/admin/CratioLeadStageTag";
 import { LearnerServicesList } from "@/components/admin/learner/LearnerServicesList";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
@@ -782,6 +783,12 @@ export const LearnerInfoDialog = ({
                   Courses &amp; services
                 </h3>
                 <LearnerServicesList learnerId={learner.id} />
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <CratioLeadStageTag
+                    phone={learner.phone}
+                    email={learner.email}
+                  />
+                </div>
               </div>
               {courseInfo && (
                 <div className="rounded-lg bg-gray-50 p-5 shadow-sm transition-shadow hover:shadow-md">
