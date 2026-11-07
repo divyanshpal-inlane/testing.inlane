@@ -97,6 +97,24 @@ const CONFIG: Record<SchedulingRequestExportKind, ExportConfig> = {
   },
 };
 
+// An Excel date cell has no timezone: exceljs stores a Date as its UTC
+// wall-clock serial, so a 03:51 PM IST request written straight through opens
+// as 10:21 AM in the sheet. Rebuild the instant from the local calendar fields
+// under UTC so the sheet shows the same clock time as the drill-down dialog.
+function toSheetDate(value: string | Date): Date {
+  const local = new Date(value);
+  return new Date(
+    Date.UTC(
+      local.getFullYear(),
+      local.getMonth(),
+      local.getDate(),
+      local.getHours(),
+      local.getMinutes(),
+      local.getSeconds(),
+    ),
+  );
+}
+
 // "completed" → "Completed", "half_paid" → "Half paid"
 function formatStatus(status: string | null | undefined): string {
   if (!status) return "—";
@@ -166,7 +184,7 @@ export async function exportSchedulingRequestsWorkbook(
     if (config.showStatus) values.push(formatStatus(r.status));
 
     const when = r[config.timeColumn];
-    values.push(when ? new Date(when) : "—");
+    values.push(when ? toSheetDate(when) : "—");
     const row = ws.addRow(values);
 
     // Phone numbers and emails are stored as text so leading digits / "+"

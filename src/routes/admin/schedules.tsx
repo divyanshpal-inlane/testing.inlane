@@ -73,6 +73,7 @@ import {
   fetchCratioLeadStagesBatch,
   LeadStageResult,
 } from "@/lib/cratioLeadStage";
+import { uniqueRescheduleQueueRequests } from "@/lib/scheduling-requests";
 import { supabase } from "@/lib/supabaseClient";
 import { generateRandomOTP } from "@/lib/utils";
 import { useMutationCompleteRescheduleRequest } from "@/queries/learner";
@@ -1035,7 +1036,10 @@ export default function AdminSchedules() {
     newTopupRequests,
   ]);
   const rescheduleRequests = useMemo(
-    () => requests?.filter((r) => (r.type as string) === "reschedule"),
+    () =>
+      uniqueRescheduleQueueRequests(
+        requests.filter((r) => (r.type as string) === "reschedule"),
+      ),
     [requests],
   );
 
