@@ -21,6 +21,10 @@ export interface PaymentRow extends PaymentTraceRow {
   paid_on?: string | null;
   proof_path?: string | null;
   recorded_by?: string | null;
+  // Phone of the staff Admin/User account that recorded it, resolved
+  // server-side (migration 20261107000000_manual_payment_recorder_account.sql).
+  // Absent on payments recorded before that migration.
+  recorded_by_phone?: string | null;
   manual_note?: string | null;
 }
 
@@ -40,7 +44,7 @@ export interface LinkRow {
 // the Payment ID and the service it paid for. Reads degrade step by step so the
 // frontend can deploy before the migrations.
 const MANUAL_COLUMNS =
-  "id, reference_id, status, amount, created_at, payment_type, enrollment_id, source, method, utr, paid_on, proof_path, recorded_by, manual_note";
+  "id, reference_id, status, amount, created_at, payment_type, enrollment_id, source, method, utr, paid_on, proof_path, recorded_by, recorded_by_phone, manual_note";
 const FULL_COLUMNS =
   "id, reference_id, status, amount, created_at, payment_type, enrollment_id";
 const BASIC_COLUMNS = "id, status, amount, created_at, payment_type";
@@ -120,6 +124,14 @@ const METHOD_LABELS: Record<string, string> = {
   other: "Other",
 };
 
+/** Last 10 digits, spaced as "98765 43210" so a staff phone reads easily. */
+const fmtPhone = (raw: string | null | undefined) => {
+  const digits = (raw ?? "").replace(/\D/g, "").slice(-10);
+  return digits.length === 10
+    ? `${digits.slice(0, 5)} ${digits.slice(5)}`
+    : raw || "";
+};
+
 /** How a manually recorded payment was received, who entered it, and its proof. */
 function ManualPaymentDetails({ payment: p }: { payment: PaymentRow }) {
   const [opening, setOpening] = useState(false);
@@ -146,7 +158,17 @@ function ManualPaymentDetails({ payment: p }: { payment: PaymentRow }) {
         {p.utr ? ` · UTR ${p.utr}` : ""}
         {p.paid_on ? ` · received ${fmtDate(p.paid_on)}` : ""}
       </div>
-      {p.recorded_by && <div>Entered by {p.recorded_by}</div>}
+      {(p.recorded_by || p.recorded_by_phone) && (
+        <div>
+          Entered by{" "}
+          {p.recorded_by ? (
+            <span className="font-medium text-foreground">{p.recorded_by}</span>
+          ) : (
+            "an unnamed staff account"
+          )}
+          {p.recorded_by_phone ? ` · ${fmtPhone(p.recorded_by_phone)}` : ""}
+        </div>
+      )}
       {p.manual_note && <div>Note: {p.manual_note}</div>}
       {p.proof_path && (
         <button
