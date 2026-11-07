@@ -115,7 +115,10 @@ export function SlotLearnerActions({
   const [created, setCreated] = useState<CreatedLearnerInfo | null>(null);
   const [editOpen, setEditOpen] = useState(false);
   const [serviceOpen, setServiceOpen] = useState(false);
-  const [serviceTab, setServiceTab] = useState<"sell" | "services">("sell");
+  // Nothing opens the dialog on the "services" tab anymore (the "Additional
+  // service" button that did was removed) -- fixed to "sell" rather than
+  // kept as unused state.
+  const serviceTab: "sell" | "services" = "sell";
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
 
@@ -214,7 +217,7 @@ export function SlotLearnerActions({
             size="sm"
             disabled={isDeleting}
             onClick={() => void handleDelete()}
-            className="whitespace-nowrap"
+            className="whitespace-nowrap border-red-200 text-red-600 hover:border-red-300 hover:bg-red-50 hover:text-red-700"
           >
             {isDeleting ? (
               <RefreshCcw size={14} className="mr-1 animate-spin" />
@@ -239,7 +242,7 @@ export function SlotLearnerActions({
           variant="outline"
           size="sm"
           onClick={() => setConfirmingDelete(true)}
-          className="whitespace-nowrap"
+          className="whitespace-nowrap border-red-200 text-red-600 hover:border-red-300 hover:bg-red-50 hover:text-red-700"
         >
           <Delete size={14} className="mr-1" />
           Delete
