@@ -3,7 +3,6 @@ import {
   ArrowBigLeft,
   Delete,
   Pencil,
-  PlusCircle,
   RefreshCcw,
   UserPlus,
 } from "lucide-react";
@@ -361,18 +360,6 @@ export function SlotLearnerActions({
                 Edit
               </Button>
             )}
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                setServiceTab("sell");
-                setServiceOpen(true);
-              }}
-              className="whitespace-nowrap"
-            >
-              <PlusCircle size={14} className="mr-1" />
-              Additional service
-            </Button>
             {!customer.confirmedClass && deleteControls}
           </div>
           {!customer.confirmedClass && confirmingDelete && (

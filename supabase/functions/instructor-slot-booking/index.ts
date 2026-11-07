@@ -59,6 +59,10 @@ const CRATIO_DISPLAY_FIELDS = [
   "Course Details",
   "Course Tenure",
   "Payment Status",
+  "Lead Date",
+  "Created Date",
+  "Added On",
+  "Created Time",
   LEAD_STAGE_FIELD,
 ];
 
@@ -145,7 +149,62 @@ function mapLead(lead: Record<string, unknown>) {
     // Cratio's lead pipeline stage (e.g. "New", "Contacted", "Demo Scheduled",
     // "Converted", "Lost"). Free text from the CRM — shown verbatim as a tag.
     stage: str(lead[LEAD_STAGE_FIELD]),
+    // When one person has several Cratio leads (an old "Closed Lost" and a
+    // newer "DP Paid"), we must show the NEWEST one. Capture whichever date
+    // column the form exposes so the caller can pick the most recent row.
+    leadDate: leadDateMs(lead),
   };
+}
+
+// Parse the lead's date from whichever column Cratio exposes. Returns a
+// comparable epoch (ms), or 0 when no date is present so a dated lead always
+// beats an undated one.
+function leadDateMs(lead: Record<string, unknown>): number {
+  const raw = str(
+    lead["Lead Date"] ??
+      lead["Created Date"] ??
+      lead["Added On"] ??
+      lead["Created Time"],
+  );
+  if (!raw) return 0;
+  const t = Date.parse(raw);
+  if (!Number.isNaN(t)) return t;
+  // Cratio often formats dates as "25-Oct-2026" which Date.parse handles, but
+  // also as "dd-mm-yyyy"; try that as a fallback.
+  const m = raw.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})/);
+  if (m) {
+    const [, d, mo, y] = m;
+    const t2 = Date.parse(`${y}-${mo.padStart(2, "0")}-${d.padStart(2, "0")}`);
+    if (!Number.isNaN(t2)) return t2;
+  }
+  return 0;
+}
+
+// Rank a lead's stage so that, when two leads for the same person can't be told
+// apart by date, a LIVE lead (e.g. "DP Paid - LL/DL") always wins over a dead
+// one ("Closed Lost", "Junk", "Not Interested"). A dead lead scores 0, anything
+// else scores 1 — we only need "is this abandoned?", not a full pipeline order.
+function stageRank(lead: Record<string, unknown>): number {
+  const stage = (str(lead[LEAD_STAGE_FIELD]) ?? "").toLowerCase();
+  if (!stage) return 0;
+  if (/\b(closed\s*lost|lost|junk|not\s*interested|invalid|duplicate|dnp|dead)\b/.test(stage))
+    return 0;
+  return 1;
+}
+
+// Pick the "best" of several leads that all match the searched phone/e-mail:
+// newest by date first, then a live stage over a dead one, so a stale
+// "Closed Lost" never hides the customer's current "DP Paid - LL/DL" stage.
+function pickBestLead(
+  rows: Record<string, unknown>[],
+): Record<string, unknown> | undefined {
+  if (rows.length === 0) return undefined;
+  return rows.reduce((best, r) => {
+    const bd = leadDateMs(best);
+    const rd = leadDateMs(r);
+    if (rd !== bd) return rd > bd ? r : best;
+    return stageRank(r) > stageRank(best) ? r : best;
+  });
 }
 
 type LeadFields = {
@@ -158,6 +217,7 @@ type LeadFields = {
   courseApplicable?: string;
   phone?: string;
   stage?: string;
+  leadDate?: number;
 };
 
 type LeadFetchResult = {
@@ -242,6 +302,18 @@ async function searchCratio(
       return searchCratio(searchcondition, field, numofrecords, attempt + 1);
     }
     return { error: "CRM_LOOKUP_RATE_LIMITED" };
+  }
+  // Cratio also enforces a DAILY per-key quota and answers HTTP 200 with
+  // {"error":"your api daily limit crossed to this operation and apikey"}.
+  // Retrying won't help today, and (critically) this must NOT be mistaken for
+  // "no such lead" — otherwise every badge silently shows nothing and the empty
+  // answer gets cached. Surface it as its own error so callers can tell the
+  // difference between "quota exhausted" and "lead genuinely not found".
+  if (/daily limit/i.test(String(payload?.error ?? ""))) {
+    console.error(
+      "[instructor-slot-booking] Cratio DAILY API limit crossed for this key",
+    );
+    return { error: "CRM_LOOKUP_DAILY_LIMIT" };
   }
   const rows = Array.isArray(payload?.data)
     ? (payload.data as Record<string, unknown>[])
@@ -343,7 +415,11 @@ async function fetchLead(
 
   // Never trust the search to have filtered: only accept a record whose
   // searched column really holds the value asked for.
-  let row = rows.find((r) => norm(r[field]) === norm(key));
+  // When one person has SEVERAL leads (e.g. an old "Closed Lost" and a newer
+  // "DP Paid - LL/DL"), picking the first match would surface a stale stage.
+  // Prefer the newest matching row, breaking ties toward a live stage.
+  const matches = rows.filter((r) => norm(r[field]) === norm(key));
+  let row = pickBestLead(matches);
   // Cratio can SEARCH on `Lead ID` without RETURNING it. When no row carries
   // the field we cannot compare it, so accept the match only if the search is
   // proven to honour the condition (see searchFilterIsHonoured).

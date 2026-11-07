@@ -787,6 +787,7 @@ export const LearnerInfoDialog = ({
                   <CratioLeadStageTag
                     phone={learner.phone}
                     email={learner.email}
+                    showLabel
                   />
                 </div>
               </div>

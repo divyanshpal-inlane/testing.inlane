@@ -1291,6 +1291,14 @@ export default function SalesDashboard() {
   // True while Sales has clicked "+ Add another class" and is picking
   // the next slot for the SAME in-progress batch.
   const [addingSlotMode, setAddingSlotMode] = useState(false);
+  // Continuous ("toggle") add mode: when on, each free cell click appends
+  // another class and the grid STAYS armed, so Sales can add several classes in
+  // a row without re-clicking the toggle. Turned off by clicking the toggle
+  // again, cancelling, or when the order runs out of classes.
+  const [keepAdding, setKeepAdding] = useState(false);
+  useEffect(() => {
+    if (!addingSlotMode) setKeepAdding(false);
+  }, [addingSlotMode]);
   // Set (together with addingSlotMode) when Sales clicks "Change slot" on a
   // conflicting class: the next clicked free slot REPLACES that row of
   // pendingSlots instead of being appended. Cleared whenever the picking mode
@@ -1761,6 +1769,13 @@ export default function SalesDashboard() {
   // handleSlotSelect appends the next clicked free slot to
   // pendingSlots and reopens the modal.
   const handleAddAnotherSlot = useCallback(() => {
+    // Toggle: a second click turns continuous add mode off.
+    if (addingSlotMode) {
+      setAddingSlotMode(false);
+      setKeepAdding(false);
+      return;
+    }
+    setKeepAdding(true);
     setAddingSlotMode(true);
     // `tentativeModalOpen` is deliberately LEFT TRUE. This used to close the
     // form, which was fine when the form was a floating dialog over the grid:
@@ -1779,7 +1794,7 @@ export default function SalesDashboard() {
     // already-open row: expandRow only opens, so it can be called
     // unconditionally.
     if (lockedInstructorId) expandRow(lockedInstructorId);
-  }, [expandRow, lockedInstructorId]);
+  }, [addingSlotMode, expandRow, lockedInstructorId]);
 
   // "Change slot" on a conflicting class: same hide-the-modal / pick-on-the-
   // calendar flow as "+ Add another class", but remembers WHICH row is being
@@ -1796,6 +1811,7 @@ export default function SalesDashboard() {
 
   const cancelAddingSlot = useCallback(() => {
     setAddingSlotMode(false);
+    setKeepAdding(false);
     setTentativeModalOpen(true);
   }, []);
 
@@ -2516,7 +2532,9 @@ export default function SalesDashboard() {
           showSlotNotice(
             `This slot doesn't have a full free hour — it's within the instructor's ${gapMinutes}-minute travel-gap buffer around another booking. Please select a different time.`,
           );
-          if (addingSlotMode) {
+          // In continuous (keep-adding) mode, stay armed so Sales can just
+          // click a different free cell instead of re-opening the toggle.
+          if (addingSlotMode && !keepAdding) {
             setAddingSlotMode(false);
             setTentativeModalOpen(true);
           }
@@ -2542,7 +2560,7 @@ export default function SalesDashboard() {
         showSlotNotice(
           "This slot doesn't have a full free hour available for this instructor. Please select a different time.",
         );
-        if (addingSlotMode) {
+        if (addingSlotMode && !keepAdding) {
           setAddingSlotMode(false);
           setTentativeModalOpen(true);
         }
@@ -2570,6 +2588,7 @@ export default function SalesDashboard() {
             `This order has no classes left to add (${classBudgetNow?.total} in total, ${classBudgetNow?.bookedElsewhere} already booked elsewhere).`,
           );
           setAddingSlotMode(false);
+          setKeepAdding(false);
           setTentativeModalOpen(true);
           return;
         }
@@ -2597,8 +2616,10 @@ export default function SalesDashboard() {
           showSlotNotice(
             "That slot overlaps with a class already in this booking.",
           );
-          setAddingSlotMode(false);
-          setTentativeModalOpen(true);
+          if (!keepAdding) {
+            setAddingSlotMode(false);
+            setTentativeModalOpen(true);
+          }
           return;
         }
         if (
@@ -2615,8 +2636,20 @@ export default function SalesDashboard() {
           return;
         }
         setPendingSlots((prev) => [...prev, newSlot]);
-        setAddingSlotMode(false);
-        setTentativeModalOpen(true);
+        // Continuous (toggle) mode: stay armed for the next free-cell click
+        // unless the order has just run out of room for another class. A
+        // single, one-off pick (toggle was never turned on) still ends here,
+        // same as before.
+        const roomLeft = moreAllowed(classBudgetNow, pendingSlots.length + 1);
+        const roomAfterThis = roomLeft === null || roomLeft > 0;
+        if (keepAdding && roomAfterThis) {
+          showSlotNotice(
+            "Class added. Keep tapping free cells to add more, or turn off “Adding classes”.",
+          );
+        } else {
+          setAddingSlotMode(false);
+          setTentativeModalOpen(true);
+        }
         return;
       }
 
@@ -2672,6 +2705,7 @@ export default function SalesDashboard() {
       instructorsById,
       blocksIndex,
       addingSlotMode,
+      keepAdding,
       replacingSlotIndex,
       pendingSlots,
       editContext,
@@ -3322,9 +3356,7 @@ export default function SalesDashboard() {
       const timeLabel = `${minutesToTime(minute)}–${minutesToTime(minute + (config?.gridMinutes ?? 30))}`;
 
       const unavail = (instr?.unavailability ?? null) as
-        | unknown[]
-        | null
-        | undefined;
+        unknown[] | null | undefined;
       const weekday = dateToWeekdayLower(date);
       const blockedByUnavail =
         unavail != null && isTimeUnavailable(unavail, date, weekday, minute);
@@ -4296,6 +4328,7 @@ export default function SalesDashboard() {
                     slots={pendingSlots}
                     onRemoveSlot={handleRemoveSlot}
                     onAddAnotherSlot={handleAddAnotherSlot}
+                    adding={addingSlotMode && replacingSlotIndex === null}
                     onChangeSlot={handleChangeSlot}
                     onAddBulkSlots={handleAddBulkSlots}
                     validateSlot={validateSlotFresh}
@@ -4901,17 +4934,25 @@ export default function SalesDashboard() {
                     <h3>Book multiple classes in one go</h3>
                     <ul>
                       <li>
-                        While the booking form is open, click{" "}
-                        <strong>+ Add another class</strong> instead of
+                        While the booking form is open, flip the{" "}
+                        <strong>Add another class</strong> toggle instead of
                         submitting — useful for a customer buying a course of
                         several classes at once.
                       </li>
                       <li>
-                        The form hides and the grid gets a pulsing yellow
-                        border: <strong>click the next free slot</strong> (any
-                        date/instructor) to add it. The form reopens with that
-                        class added — your name/phone/agent/course entries are
-                        kept, nothing is lost.
+                        The form stays open and the grid gets a pulsing yellow
+                        border: <strong>click a free slot</strong> (any
+                        date/instructor) to add it. The toggle{" "}
+                        <strong>stays on</strong> (it turns green and reads
+                        &quot;Adding classes…&quot;), so keep clicking free
+                        slots to add several in a row — your
+                        name/phone/agent/course entries are kept the whole time,
+                        nothing is lost.
+                      </li>
+                      <li>
+                        Click the toggle again (or the × on the yellow banner)
+                        when you&apos;re done adding — it switches back to blue
+                        and the form is ready to submit.
                       </li>
                       <li>
                         Every class you&apos;ve already picked shows{" "}
@@ -5169,6 +5210,17 @@ export default function SalesDashboard() {
                 form isn&apos;t closed — it will reopen with your new slot in
                 place of Class {replacingSlotIndex + 1}.
               </>
+            ) : keepAdding ? (
+              <>
+                <strong>
+                  🔁 Adding classes to {lockedInstructorName}&apos;s booking:
+                </strong>{" "}
+                click any white (free) cell on {lockedInstructorName}
+                &apos;s schedule to add it — the toggle stays on, so keep
+                clicking to add more. Turn the toggle off (or click × here) when
+                you&apos;re done. Other instructors are hidden — this booking
+                must stay with the same instructor.
+              </>
             ) : (
               <>
                 <strong>
@@ -5187,7 +5239,7 @@ export default function SalesDashboard() {
             aria-label={
               replacingSlotIndex !== null
                 ? "Cancel changing slot"
-                : "Cancel adding another class"
+                : "Turn off adding classes"
             }
             onClick={cancelAddingSlot}
           >

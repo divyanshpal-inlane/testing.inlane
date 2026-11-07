@@ -16,9 +16,13 @@ import { fetchCratioLeadStage } from "@/lib/cratioLeadStage";
 export function LeadStageBadge({
   stage,
   className = "",
+  showLabel = false,
 }: {
   stage?: string | null;
   className?: string;
+  // When true the badge reads "Lead Stage - <stage>" (used on Customer Details
+  // so it's self-explanatory); dense lists leave it off to stay compact.
+  showLabel?: boolean;
 }) {
   if (!stage) return null;
   return (
@@ -26,7 +30,7 @@ export function LeadStageBadge({
       className={`inline-flex items-center rounded-full bg-indigo-100 px-2 py-0.5 text-[11px] font-medium text-indigo-700 ${className}`}
       title="Lead Stage (Cratio CRM)"
     >
-      {stage}
+      {showLabel ? `Lead Stage - ${stage}` : stage}
     </span>
   );
 }
@@ -55,10 +59,12 @@ export function CratioLeadStageTag({
   phone,
   email,
   className = "",
+  showLabel = false,
 }: {
   phone?: string | null;
   email?: string | null;
   className?: string;
+  showLabel?: boolean;
 }) {
   const p = (phone ?? "").trim();
   const e = (email ?? "").trim();
@@ -77,5 +83,11 @@ export function CratioLeadStageTag({
   if (isLoading) return <LeadStageLoadingBadge className={className} />;
   if (!data?.configured || !data.found || !data.stage) return null;
 
-  return <LeadStageBadge stage={data.stage} className={className} />;
+  return (
+    <LeadStageBadge
+      stage={data.stage}
+      className={className}
+      showLabel={showLabel}
+    />
+  );
 }
