@@ -2283,6 +2283,9 @@ table.grid tr.instr-group > td {
 }
 
 /* Learner section of a tentative slot's details (create learner / payment link). */
+/* No border-top here anymore -- the "Learner"/"WhatsApp" heading now carries
+   its own divider line (see .slot-panel-learner-title below), so a separate
+   line directly above it just doubled up. */
 .slot-panel-learner {
   display: flex;
   flex-direction: column;
@@ -2290,7 +2293,6 @@ table.grid tr.instr-group > td {
   gap: 6px;
   margin-top: 4px;
   padding: 10px 12px;
-  border-top: 1px solid var(--gc-border);
 }
 
 /* Section label flanked by a divider line on each side ("─── Learner ───"),
