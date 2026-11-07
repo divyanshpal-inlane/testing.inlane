@@ -15,6 +15,7 @@ import {
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
+import { LeadStageBadge } from "@/components/admin/CratioLeadStageTag";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -28,6 +29,7 @@ import {
 } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useToast } from "@/components/ui/use-toast";
+import { useCratioLeadStages } from "@/hooks/useCratioLeadStages";
 import { supabase } from "@/lib/supabaseClient";
 
 interface EnrollmentRow {
@@ -158,6 +160,15 @@ export default function PaymentTracker() {
   const pendingAmount = data?.pendingAmount ?? 0;
   const urgentCount = data?.urgentCount ?? 0;
   const displayedTotal = counts.half_paid + counts.full_paid + counts.pending;
+
+  // Cratio "Lead Stage" tag per row, one paced batch call per page (at most
+  // PAGE_SIZE=10 rows for the active tab at a time).
+  const leadStages = useCratioLeadStages(
+    enrollments.map((e) => ({
+      key: e.id,
+      phone: e.Learner?.phone,
+    })),
+  );
 
   useEffect(() => {
     if (data && !isPlaceholderData && page > totalPages) setPage(totalPages);
@@ -550,8 +561,13 @@ export default function PaymentTracker() {
                               className="border-b hover:bg-muted/50"
                             >
                               <td className="px-2 py-2">
-                                <div className="font-medium">
-                                  {enrollment.Learner?.name || "Unknown"}
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="font-medium">
+                                    {enrollment.Learner?.name || "Unknown"}
+                                  </span>
+                                  <LeadStageBadge
+                                    stage={leadStages[enrollment.id]?.stage}
+                                  />
                                 </div>
                                 <div className="text-xs text-gray-500">
                                   {enrollment.Learner?.phone || ""}
@@ -659,8 +675,13 @@ export default function PaymentTracker() {
                               className="border-b hover:bg-muted/50"
                             >
                               <td className="px-2 py-2">
-                                <div className="font-medium">
-                                  {enrollment.Learner?.name || "Unknown"}
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="font-medium">
+                                    {enrollment.Learner?.name || "Unknown"}
+                                  </span>
+                                  <LeadStageBadge
+                                    stage={leadStages[enrollment.id]?.stage}
+                                  />
                                 </div>
                                 <div className="text-xs text-gray-500">
                                   {enrollment.Learner?.phone || ""}
@@ -758,8 +779,13 @@ export default function PaymentTracker() {
                               className="border-b hover:bg-muted/50"
                             >
                               <td className="px-2 py-2">
-                                <div className="font-medium">
-                                  {enrollment.Learner?.name || "Unknown"}
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="font-medium">
+                                    {enrollment.Learner?.name || "Unknown"}
+                                  </span>
+                                  <LeadStageBadge
+                                    stage={leadStages[enrollment.id]?.stage}
+                                  />
                                 </div>
                                 <div className="text-xs text-gray-500">
                                   {enrollment.Learner?.phone || ""}

@@ -8,6 +8,7 @@
 import { format } from "date-fns";
 import { saveAs } from "file-saver";
 
+import type { LeadStageResult } from "@/lib/cratioLeadStage";
 import type { SchedulingRequestDrilldownRow } from "@/queries/preferences";
 
 const HEADER_FILL = "1F2937"; // slate-800
@@ -23,9 +24,7 @@ const solidFill = (hex: string) =>
   }) as const;
 
 export type SchedulingRequestExportKind =
-  | "newToday"
-  | "pending"
-  | "resolvedToday";
+  "newToday" | "pending" | "resolvedToday";
 
 type ExportConfig = {
   sheetName: string;
@@ -51,10 +50,11 @@ const CONFIG: Record<SchedulingRequestExportKind, ExportConfig> = {
       "Learner Name",
       "Phone Number",
       "Email",
+      "Lead Stage",
       "Status",
       "Requested At",
     ],
-    widths: [7, 30, 18, 32, 14, 24],
+    widths: [7, 30, 18, 32, 18, 14, 24],
     timeColumn: "created_at",
     showStatus: true,
     fileName: "new_requests_today",
@@ -64,8 +64,15 @@ const CONFIG: Record<SchedulingRequestExportKind, ExportConfig> = {
     title: "Pending New Requests",
     subtitle: (count, dateLabel) =>
       `New student requests still waiting to be scheduled as of ${dateLabel}. Total: ${count}`,
-    headers: ["S.No", "Learner Name", "Phone Number", "Email", "Requested At"],
-    widths: [7, 30, 18, 32, 24],
+    headers: [
+      "S.No",
+      "Learner Name",
+      "Phone Number",
+      "Email",
+      "Lead Stage",
+      "Requested At",
+    ],
+    widths: [7, 30, 18, 32, 18, 24],
     timeColumn: "created_at",
     showStatus: false,
     fileName: "new_requests_pending",
@@ -75,8 +82,15 @@ const CONFIG: Record<SchedulingRequestExportKind, ExportConfig> = {
     title: "Resolved Today",
     subtitle: (count, dateLabel) =>
       `New requests that were scheduled (resolved) on ${dateLabel}. Total: ${count}`,
-    headers: ["S.No", "Learner Name", "Phone Number", "Email", "Resolved At"],
-    widths: [7, 30, 18, 32, 24],
+    headers: [
+      "S.No",
+      "Learner Name",
+      "Phone Number",
+      "Email",
+      "Lead Stage",
+      "Resolved At",
+    ],
+    widths: [7, 30, 18, 32, 18, 24],
     timeColumn: "updated_at",
     showStatus: false,
     fileName: "resolved_today",
@@ -93,6 +107,7 @@ function formatStatus(status: string | null | undefined): string {
 export async function exportSchedulingRequestsWorkbook(
   rows: SchedulingRequestDrilldownRow[],
   kind: SchedulingRequestExportKind,
+  leadStages: Record<string, LeadStageResult> = {},
   generatedAt: Date = new Date(),
 ): Promise<void> {
   const config = CONFIG[kind];
@@ -140,11 +155,13 @@ export async function exportSchedulingRequestsWorkbook(
 
   // --- data rows -----------------------------------------------------------
   rows.forEach((r, index) => {
+    const stage = leadStages[r.id];
     const values: (string | number | Date | null)[] = [
       index + 1,
       r.Learner?.name || "Unknown learner",
       r.Learner?.phone || "—",
       r.Learner?.email || "—",
+      stage?.found && stage.stage ? stage.stage : "—",
     ];
     if (config.showStatus) values.push(formatStatus(r.status));
 
