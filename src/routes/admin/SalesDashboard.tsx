@@ -1,5 +1,6 @@
 import "@/components/admin/sales-dashboard/sales-dashboard.css";
 
+import { useQuery } from "@tanstack/react-query";
 import {
   ChevronLeft,
   ChevronRight,
@@ -103,6 +104,10 @@ import {
   normalizePhone,
   timeToMinutes,
 } from "@/lib/sales-dashboard/validation";
+import type {
+  WhatsAppSlot,
+  WhatsAppTarget,
+} from "@/lib/sales-dashboard/whatsappSlots";
 import type { InstructorWorkingHours } from "@/lib/sales-dashboard/workingHours";
 import { inferInstructorWorkingHours } from "@/lib/sales-dashboard/workingHours";
 import type { DbZone } from "@/lib/sales-dashboard/zones-db";
@@ -216,6 +221,11 @@ interface SlotInfo {
   // Schedule row id of a tentative hold, so "Send Tentative Slots on WhatsApp"
   // can tell the server which booking to message (the phone stays server-side).
   scheduleId?: number;
+  // batch_id every row of a multi-class tentative booking was saved with
+  // (present on bookings made since batch_id existed). Lets "Send Tentative
+  // Slots on WhatsApp" message EVERY class in the booking, not just whichever
+  // ones happen to be in the currently loaded/expanded part of the calendar.
+  batchId?: string;
 }
 
 type SortKey = "distance" | "freeDesc" | "freeAsc" | "alpha";
@@ -1141,6 +1151,95 @@ function AvailabilityGridInner(props: GridProps) {
 }
 
 const AvailabilityGrid = memo(AvailabilityGridInner);
+
+/**
+ * "Send Tentative Slots on WhatsApp" for a tentative hold clicked on the
+ * calendar. Every class saved together in one booking shares a `batch_id`
+ * (tentative_details.batch_id); when it is present this fetches EVERY
+ * upcoming tentative row of that batch directly from the database, so the
+ * message lists every class the customer booked -- not just whichever ones
+ * happen to be sitting in the currently loaded/expanded part of the on-screen
+ * calendar (which is what the old sibling-scan over `blocksIndex` was limited
+ * to: a different instructor row or a date outside the visible range meant
+ * those classes were silently left out).
+ *
+ * `target={{ batchId }}` also matches exactly how the "Booking saved" flow
+ * already sends its WhatsApp message elsewhere in this file -- not a new
+ * code path, just reusing the one proven to list every class in a batch.
+ *
+ * Falls back to the old phone-based sibling scan only for bookings made
+ * before batch_id existed (no batch_id saved on the row).
+ */
+function TentativeWhatsAppSection({
+  batchId,
+  fallbackSlots,
+  fallbackScheduleIds,
+  customerName,
+  hasPhone,
+  today,
+  reactKey,
+}: {
+  batchId?: string;
+  /** Phone-matched siblings from the visible calendar, for bookings with no batch_id. */
+  fallbackSlots: WhatsAppSlot[];
+  /** Their Schedule ids, same order as fallbackSlots, for bookings with no batch_id. */
+  fallbackScheduleIds: number[];
+  customerName: string;
+  hasPhone: boolean;
+  /** Local YYYY-MM-DD, so the preview only lists classes still ahead. */
+  today: string;
+  reactKey: string;
+}) {
+  const batchQuery = useQuery({
+    queryKey: ["tentative-batch-slots", batchId],
+    enabled: Boolean(batchId),
+    staleTime: 15_000,
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from("Schedule" as never)
+        .select("id, date, start_time, end_time, isTentative")
+        .eq("tentative_details->>batch_id", batchId as string)
+        .limit(50);
+      if (error) throw error;
+      return (data ?? []) as unknown as {
+        id: number;
+        date: string;
+        start_time: string;
+        end_time: string;
+        isTentative: boolean | null;
+      }[];
+    },
+  });
+
+  const batchSlots: WhatsAppSlot[] = (batchQuery.data ?? [])
+    .filter((r) => r.isTentative && r.date >= today)
+    .map((r) => ({
+      date: r.date,
+      startTime: r.start_time.slice(0, 5),
+      endTime: r.end_time.slice(0, 5),
+    }));
+
+  // Prefer the batch's full list whenever one was found; only fall back (to
+  // the phone-scanned siblings, or the single clicked slot) when there is no
+  // batch_id at all, or the batch query hasn't found any upcoming tentative
+  // rows for it (shouldn't happen for a real tentative row, but never worse
+  // than the old single-slot behaviour).
+  const useBatch = Boolean(batchId) && batchSlots.length > 0;
+  const slots: WhatsAppSlot[] = useBatch ? batchSlots : fallbackSlots;
+  const target: WhatsAppTarget = useBatch
+    ? { batchId: batchId as string }
+    : { scheduleIds: fallbackScheduleIds };
+
+  return (
+    <SendSlotsWhatsApp
+      key={reactKey}
+      customerName={customerName}
+      slots={slots}
+      target={target}
+      hasPhone={hasPhone}
+    />
+  );
+}
 
 export default function SalesDashboard() {
   const {
@@ -3757,6 +3856,11 @@ export default function SalesDashboard() {
               : null,
             scheduleBlock: scheduleBlock("Tentative"),
             scheduleId: cover.id,
+            batchId:
+              typeof cover.rawTentativeDetails?.batch_id === "string" &&
+              cover.rawTentativeDetails.batch_id
+                ? cover.rawTentativeDetails.batch_id
+                : undefined,
             // Every tentative hold gets the Learner section. Holds made in
             // Instructor Management carry no phone, so the section then looks
             // the learner up by name instead.
@@ -4477,8 +4581,10 @@ export default function SalesDashboard() {
                           startTime: minutesToTime(selectedSlot.minute),
                           endTime: minutesToTime(selectedSlot.minute + 60),
                         };
-                        // Same phone => same customer: send every upcoming hold,
-                        // not just the one clicked. No phone => just this slot.
+                        // Fallback for bookings with no batch_id (made before
+                        // it existed): same phone => same customer, send every
+                        // upcoming hold found in the currently loaded part of
+                        // the calendar. No phone => just this slot.
                         const siblings: (typeof picked & { id: number })[] = [];
                         if (key) {
                           for (const perDate of blocksIndex.values())
@@ -4503,20 +4609,23 @@ export default function SalesDashboard() {
                                   });
                               }
                         }
+                        const fallbackSlots =
+                          siblings.length > 0 ? siblings : [picked];
+                        const fallbackScheduleIds =
+                          siblings.length > 0
+                            ? siblings.map((x) => x.id)
+                            : selectedSlot.info.scheduleId != null
+                              ? [selectedSlot.info.scheduleId]
+                              : [];
                         return (
-                          <SendSlotsWhatsApp
-                            key={`wa-${selectedSlot.instrId}-${selectedSlot.date}-${selectedSlot.minute}`}
+                          <TentativeWhatsAppSection
+                            reactKey={`wa-${selectedSlot.instrId}-${selectedSlot.date}-${selectedSlot.minute}`}
+                            batchId={selectedSlot.info.batchId}
                             customerName={c.name}
-                            slots={siblings.length > 0 ? siblings : [picked]}
-                            target={{
-                              scheduleIds:
-                                siblings.length > 0
-                                  ? siblings.map((x) => x.id)
-                                  : selectedSlot.info.scheduleId != null
-                                    ? [selectedSlot.info.scheduleId]
-                                    : [],
-                            }}
+                            fallbackSlots={fallbackSlots}
+                            fallbackScheduleIds={fallbackScheduleIds}
                             hasPhone={Boolean(key)}
+                            today={today}
                           />
                         );
                       })()}
