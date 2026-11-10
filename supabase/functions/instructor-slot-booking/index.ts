@@ -315,6 +315,16 @@ async function searchCratio(
     );
     return { error: "CRM_LOOKUP_DAILY_LIMIT" };
   }
+  // "NO RECORDS FOUND" is Cratio's legitimate empty answer (still HTTP 200).
+  // Any OTHER error string (rejected API key, unknown column, malformed
+  // condition, ...) means the lookup could not run at all, so it must not fall
+  // through as "no such lead": that told ops the customer was missing from the
+  // CRM when in fact nothing had been searched.
+  const apiError = String(payload?.error ?? "").trim();
+  if (apiError && !/^no\s*records?\s*found/i.test(apiError)) {
+    console.error("[instructor-slot-booking] CRM API error:", apiError);
+    return { error: "CRM_LOOKUP_API_ERROR" };
+  }
   const rows = Array.isArray(payload?.data)
     ? (payload.data as Record<string, unknown>[])
     : [];
@@ -422,12 +432,14 @@ async function fetchLead(
   let row = pickBestLead(matches);
   // Cratio can SEARCH on `Lead ID` without RETURNING it. When no row carries
   // the field we cannot compare it, so accept the match only if the search is
-  // proven to honour the condition (see searchFilterIsHonoured).
+  // proven to honour the condition (see searchFilterIsHonoured). A column that
+  // comes back EMPTY is just as unusable as a missing one — testing `field in r`
+  // skipped the fallback for those rows and reported a real lead as not found.
   if (
     !row &&
     by === "leadId" &&
     rows.length > 0 &&
-    !rows.some((r) => field in r) &&
+    !rows.some((r) => str(r[field])) &&
     (await searchFilterIsHonoured(field))
   ) {
     row = rows[0];
