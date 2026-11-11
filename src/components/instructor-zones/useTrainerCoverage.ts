@@ -3,10 +3,7 @@ import { useMemo } from "react";
 
 import { trainerRequest } from "@/lib/trainer-reallocation/client";
 import { fetchCoverage } from "@/lib/trainer-reallocation/coverage-loader";
-import {
-  breachedSlaCases,
-  coverageQueueRows,
-} from "@/lib/trainer-reallocation/queue";
+import { coverageQueueRows } from "@/lib/trainer-reallocation/queue";
 import type {
   AffectedResponse,
   ReplacementResponse,
@@ -130,9 +127,19 @@ export function useTrainerCoverage(
     [ids, enabled, accountId],
   );
   const results = useQueries({ queries, combine: summarize<AffectedResponse> });
+  // Removing feature-specific permission keys must not expose retained data
+  // after existing authentication/Operations authorization is revoked.
+  const discoveryDenied = results.failed.some(({ error }) =>
+    /permission|sign in|access.*(?:denied|required)|unauthorized|forbidden/i.test(
+      error.message,
+    ),
+  );
   const contexts = useMemo(
-    () => results.data.filter((data): data is AffectedResponse => !!data),
-    [results.data],
+    () =>
+      discoveryDenied
+        ? []
+        : results.data.filter((data): data is AffectedResponse => !!data),
+    [results.data, discoveryDenied],
   );
   const scheduleIds = useMemo(
     () =>
@@ -161,34 +168,38 @@ export function useTrainerCoverage(
     queries: searchQueries,
     combine: summarize<ReplacementResponse>,
   });
-  // Stuck/SLA are entirely discovery-derived (the canonical SQL projection is
-  // embedded in the same `get_trainer_coverage` payload as `cases`); no
-  // per-class search result is required, matching Stuck's existing
-  // discovery-only readiness below.
-  const breached = useMemo(() => breachedSlaCases(contexts), [contexts]);
+  const accessDenied =
+    discoveryDenied ||
+    searches.failed.some(({ error }) =>
+      /permission|sign in|access.*(?:denied|required)|unauthorized|forbidden/i.test(
+        error.message,
+      ),
+    );
   const rows = useMemo(
     () =>
-      coverageQueueRows(
-        contexts,
-        new Map(
-          searches.data.flatMap(
-            (data, index): [number, ReplacementResponse | null][] =>
-              // Query retains old data after a failed refresh. Explicit failure
-              // overrides cached eligibility and historical no-match cases.
-              searches.failed.some((failure) => failure.index === index)
-                ? [[scheduleIds[index], null]]
-                : data
-                  ? [[scheduleIds[index], data]]
-                  : [],
+      accessDenied
+        ? []
+        : coverageQueueRows(
+            contexts,
+            new Map(
+              searches.data.flatMap(
+                (data, index): [number, ReplacementResponse | null][] =>
+                  // Query retains old data after a failed refresh. Explicit failure
+                  // overrides cached eligibility and historical no-match cases.
+                  searches.failed.some((failure) => failure.index === index)
+                    ? [[scheduleIds[index], null]]
+                    : data
+                      ? [[scheduleIds[index], data]]
+                      : [],
+              ),
+            ),
           ),
-        ),
-      ),
-    [contexts, scheduleIds, searches.data, searches.failed],
+    [contexts, scheduleIds, searches.data, searches.failed, accessDenied],
   );
   return {
-    contexts,
+    contexts: accessDenied ? [] : contexts,
     rows,
-    breachedSlaCases: breached,
+    accessDenied,
     hasUnverifiedClasses: rows.some(
       (row) => row.unverifiedSchedules.length > 0,
     ),

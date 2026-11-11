@@ -159,9 +159,10 @@ const report = {
   database: "verified local Docker / postgres, BEGIN READ ONLY",
   at: baseline.at,
   learners: Object.fromEntries(
-    ["affected", "pending", "no_replacement", "reallocated", "stuck"].map(
-      (view) => [view, count(view)],
-    ),
+    ["affected", "pending", "no_replacement", "reallocated"].map((view) => [
+      view,
+      count(view),
+    ]),
   ),
   classes: Object.fromEntries(
     [

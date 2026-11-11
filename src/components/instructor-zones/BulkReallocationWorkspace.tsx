@@ -10,24 +10,22 @@ import {
 } from "@/components/ui/dialog";
 import { useAuth } from "@/context/auth-context";
 import type { BulkDraft } from "@/lib/trainer-reallocation/bulk";
+import { canBeAssigned } from "@/lib/trainer-reallocation/instructor-label";
 
-import EscalationResolution from "./EscalationResolution";
+import NoReplacementResolution from "./NoReplacementResolution";
 import ReplacementSlots, { orderSlots, slotLabel } from "./ReplacementSlots";
-import TrainerCoveragePermissionGate, {
-  useTrainerCoveragePermissions,
-} from "./TrainerCoveragePermissionGate";
 import { caseStatusLabel } from "./TrainerReallocationPanel";
 import { useBulkReallocation } from "./useBulkReallocation";
 
 type BulkController = ReturnType<typeof useBulkReallocation>;
 function BulkRow({ row, bulk }: { row: BulkDraft; bulk: BulkController }) {
-  const access = useTrainerCoveragePermissions();
   const [slotsOpen, setSlotsOpen] = useState(false);
   const [escalationOpen, setEscalationOpen] = useState(false);
   const search = bulk.searchFor(row.source.key);
-  const candidate = search.data?.candidates.find(
-    (c) => c.id === row.choice?.instructorId,
-  );
+  // A broad search also lists instructors with no valid interval; a bulk row
+  // chooses only among those who can actually take the class.
+  const eligible = search.data?.candidates.filter(canBeAssigned) ?? [];
+  const candidate = eligible.find((c) => c.id === row.choice?.instructorId);
   const problem = bulk.validate(row);
   const saved = row.outcome === "succeeded";
   const context = bulk.coverage.contexts.find(
@@ -98,38 +96,31 @@ function BulkRow({ row, bulk }: { row: BulkDraft; bulk: BulkController }) {
           ) : row.source.escalation ? (
             <div className="space-y-2 rounded border border-amber-300 p-2">
               <p className="font-medium">
-                No Replacement Found · existing escalation
+                No Replacement Found · existing case
               </p>
               <p className="text-xs">
                 Ordinary bulk selection does not relax eligibility. Use the
                 existing supported resolution workflow for this case.
               </p>
-              {access.canEscalate ? (
-                <>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={() => setEscalationOpen((v) => !v)}
-                  >
-                    Existing escalation actions
-                  </Button>
-                  {escalationOpen && (
-                    <EscalationResolution
-                      schedule={row.source.schedule}
-                      caseId={row.source.escalation.id}
-                      onResolved={(status) =>
-                        bulk.escalationSaved(row.source.key, status)
-                      }
-                    />
-                  )}
-                </>
-              ) : (
-                <p className="text-xs">
-                  Trainer Coverage Escalations permission is required for those
-                  actions.
-                </p>
-              )}
+              <>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setEscalationOpen((v) => !v)}
+                >
+                  Resolve No Replacement case
+                </Button>
+                {escalationOpen && (
+                  <NoReplacementResolution
+                    schedule={row.source.schedule}
+                    caseId={row.source.escalation.id}
+                    onResolved={(status) =>
+                      bulk.escalationSaved(row.source.key, status)
+                    }
+                  />
+                )}
+              </>
             </div>
           ) : (
             <>
@@ -156,7 +147,7 @@ function BulkRow({ row, bulk }: { row: BulkDraft; bulk: BulkController }) {
               {!search.fetching &&
                 !search.error &&
                 search.data?.marketSearchComplete === true &&
-                search.data.candidates.length === 0 && (
+                !search.data.candidates.some(canBeAssigned) && (
                   <p role="status" className="font-semibold">
                     No Replacement Found — no ordinary assignment will be
                     submitted.
@@ -168,9 +159,7 @@ function BulkRow({ row, bulk }: { row: BulkDraft; bulk: BulkController }) {
                   search.error ||
                   row.needsRefresh ||
                   search.data?.marketSearchComplete === false ||
-                  !search.data?.candidates.some(
-                    (c) => c.id === row.suggestion?.instructorId,
-                  )
+                  !eligible.some((c) => c.id === row.suggestion?.instructorId)
                     ? "Earlier suggestion — revalidation required: "
                     : "Suggested replacement: "}
                   {row.suggestion.instructorName} ·{" "}
@@ -192,9 +181,7 @@ function BulkRow({ row, bulk }: { row: BulkDraft; bulk: BulkController }) {
                     row.needsRefresh
                   }
                   onChange={(e) => {
-                    const next = search.data?.candidates.find(
-                      (c) => c.id === e.target.value,
-                    );
+                    const next = eligible.find((c) => c.id === e.target.value);
                     const slot = next && orderSlots(next.slots)[0];
                     if (next && slot)
                       bulk.choose(row.source.key, {
@@ -212,7 +199,7 @@ function BulkRow({ row, bulk }: { row: BulkDraft; bulk: BulkController }) {
                       {row.choice.instructorName} (earlier choice — revalidate)
                     </option>
                   )}
-                  {search.data?.candidates.map((c, index) => (
+                  {eligible.map((c, index) => (
                     <option key={c.id} value={c.id}>
                       {index + 1}. {c.name} ·{" "}
                       {c.distanceKm == null
@@ -343,13 +330,7 @@ export default function BulkReallocationWorkspace(props: {
   const { user } = useAuth();
   if (!user?.id)
     return <p role="alert">Sign in required to use bulk reallocation.</p>;
-  return (
-    <TrainerCoveragePermissionGate permission="trainer_coverage_view">
-      <TrainerCoveragePermissionGate permission="trainer_coverage_reassign">
-        <BulkContent key={`${user?.id}:${props.trainerId}`} {...props} />
-      </TrainerCoveragePermissionGate>
-    </TrainerCoveragePermissionGate>
-  );
+  return <BulkContent key={`${user.id}:${props.trainerId}`} {...props} />;
 }
 function BulkContent({
   trainerId,
@@ -391,7 +372,7 @@ function BulkContent({
         (!search.fetching &&
           !search.error &&
           search.data?.marketSearchComplete === true &&
-          search.data.candidates.length === 0))
+          !search.data.candidates.some(canBeAssigned)))
     );
   }).length;
   const close = () => {

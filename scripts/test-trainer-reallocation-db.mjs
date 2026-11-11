@@ -381,13 +381,13 @@ try {
   await sql(
     `UPDATE "Schedule" SET status='cancelled' WHERE id=101; UPDATE trainer_reallocation SET status='expired' WHERE schedule_id=101;`,
   );
-  const stuck = JSON.parse(
+  const recovery = JSON.parse(
     (await sql(`SELECT get_trainer_coverage('${ids.source}');`)).output,
   );
-  check("expired cancelled case stays visible as Stuck", () =>
+  check("expired cancelled case stays visible for reallocation", () =>
     assert.equal(
-      rules.affectedLearners(stuck).learners[0].reallocationStatus,
-      "Stuck",
+      rules.affectedLearners(recovery).learners[0].reallocationStatus,
+      "Reallocation Required",
     ),
   );
   const recovered = await snapshot();

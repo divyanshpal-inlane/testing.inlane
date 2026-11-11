@@ -10,6 +10,10 @@ import {
   sendEnrollmentPaymentLink,
 } from "@/components/admin/learner/enrollmentActions";
 import { PaidInfoDialog } from "@/components/admin/learner/PaidInfoDialog";
+import {
+  CopyableId,
+  displayPaymentId,
+} from "@/components/admin/learner/paymentTrace";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -38,8 +42,6 @@ export function IncompletePaymentsCard() {
   const [deleteLearnerProcessingList, setDeleteLearnerProcessingList] =
     useState<Record<string, boolean>>({});
   // Dialogs shared with the Sales Dashboard (see components/admin/learner).
-  const [paidInfoDialogOpen, setPaidInfoDialogOpen] = useState(false);
-  const [paidInfoDialogData, setPaidInfoDialogData] = useState<any>(null);
   // const installmentType = manualInstallment1 && manualInstallment2 ? "full"
 
   // Search and pagination state
@@ -64,6 +66,10 @@ export function IncompletePaymentsCard() {
 
   const [editDialogOpen, setEditDialogOpen] = useState(false);
   const [editDialogData, setEditDialogData] = useState<any>(null);
+
+  // --- "Add payment info": record paid installments for the row's customer ---
+  const [paidInfoDialogOpen, setPaidInfoDialogOpen] = useState(false);
+  const [paidInfoDialogData, setPaidInfoDialogData] = useState<any>(null);
 
   const { toast } = useToast();
 
@@ -424,6 +430,13 @@ export function IncompletePaymentsCard() {
                               >
                                 {getPaymentStatus(enrollment)}
                               </span>
+                              {enrollment.payment?.id && (
+                                <div className="mt-1">
+                                  <CopyableId
+                                    value={displayPaymentId(enrollment.payment)}
+                                  />
+                                </div>
+                              )}
                             </td>
                             <td className="whitespace-nowrap px-2 py-2 text-right">
                               {/* Show date with tooltip explaining what it represents */}
@@ -576,7 +589,7 @@ export function IncompletePaymentsCard() {
                                 className="whitespace-nowrap"
                               >
                                 <Send size={14} className="mr-1" />
-                                Add paid info
+                                Add payment info
                               </Button>
                             </td>
                           </tr>

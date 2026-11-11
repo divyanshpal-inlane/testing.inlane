@@ -10,6 +10,9 @@ export const usesLocalTrainerData =
 export async function trainerRequest<T>(
   body: Record<string, unknown>,
   signal?: AbortSignal,
+  // Most requests are quick reads. A WhatsApp send makes provider calls and
+  // needs a longer wait with its own wording.
+  options: { timeoutMs?: number; timeoutMessage?: string } = {},
 ): Promise<T> {
   if (signal?.aborted) throw new DOMException("View closed", "AbortError");
   const controller = new AbortController();
@@ -25,10 +28,11 @@ export async function trainerRequest<T>(
       controller.abort();
       reject(
         new Error(
-          "Loading trainer data timed out. Click Retry to load the list again.",
+          options.timeoutMessage ??
+            "Loading trainer data timed out. Click Retry to load the list again.",
         ),
       );
-    }, 20000);
+    }, options.timeoutMs ?? 20000);
   });
   try {
     // New SDKs forward signal; older installed SDKs may ignore it. The race

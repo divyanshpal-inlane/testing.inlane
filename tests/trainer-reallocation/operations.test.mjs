@@ -182,25 +182,15 @@ function row() {
     cases,
   };
 }
-test("queue and reports reuse existing Stuck and no-replacement predicates", () => {
+test("expired no-replacement cases remain recoverable in the existing queue", () => {
   const c = row(),
     r = coverageQueueRows([c])[0];
-  assert.equal(c.learners[0].reallocationStatus, "Stuck");
-  assert.ok(r.stuck && r.noReplacement);
-  assert.ok(inCoverageView(r, "stuck") && inCoverageView(r, "no_replacement"));
+  assert.equal(c.learners[0].reallocationStatus, "Reallocation Required");
+  assert.ok(r.noReplacement);
+  assert.ok(inCoverageView(r, "no_replacement"));
   assert.ok(inCoverageView(r, "affected"));
   assert.equal(inCoverageView(r, "pending"), false);
   assert.equal(inCoverageView(r, "reallocated"), false);
-});
-test("a mixed no-replacement/stuck learner keeps the original failed-case stuck rule", () => {
-  const c = row();
-  c.learners[0].reallocationStatus = "No Replacement"; // Existing display precedence when another class has no match.
-  assert.ok(coverageQueueRows([c])[0].stuck);
-  assert.ok(coverageQueueRows([c])[0].noReplacement);
-  assert.equal(
-    coverageQueueRows([c]).filter((r) => inCoverageView(r, "stuck")).length,
-    1,
-  );
 });
 
 test("completed rows never remain in the no-replacement queue", () => {
@@ -218,7 +208,8 @@ test("queue preserves distinct original-trainer cases without mixing class conte
   b.instructor.id_instructor = "another";
   assert.equal(coverageQueueRows([a, b]).length, 2);
   assert.equal(
-    coverageQueueRows([a, b]).filter((r) => inCoverageView(r, "stuck")).length,
+    coverageQueueRows([a, b]).filter((r) => inCoverageView(r, "no_replacement"))
+      .length,
     2,
   );
 });

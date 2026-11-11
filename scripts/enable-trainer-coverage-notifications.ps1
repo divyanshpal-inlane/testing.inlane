@@ -4,11 +4,11 @@ Manually allow NEW Trainer Coverage WhatsApp attempts in production.
 .DESCRIPTION
 This is NOT a database migration and is never run by builds/migrations.
 Run only after production reconciliation, migrations, template settings,
-provider approval, owner/access checks, current Edge/frontend deployment,
-Vault configuration and controlled delivery/backlog review.
+provider approval, existing Operations access checks, current Edge/frontend
+deployment and an approved controlled delivery check.
 
-This permits BOTH reassignment and escalation WhatsApp attempts. The next real
-assignment or enabled cron tick can send immediately. It does not activate cron,
+This permits reassignment WhatsApp attempts only. The next real
+assignment can send immediately. It does not activate cron,
 change database policy, deploy functions or retry previously claimed events.
 The flag is not a global switch for every legacy app message.
 
@@ -33,7 +33,7 @@ if (-not $ConfirmProduction) {
   throw 'No change made. Explicit -ConfirmProduction is required after deployment, template, recipient and backlog verification. Use -ConfirmProduction -WhatIf to preview safely.'
 }
 
-$Action = 'Set TRAINER_REALLOCATION_DISABLE_NOTIFICATIONS=false; allow NEW reassignment and escalation WhatsApp attempts'
+$Action = 'Set TRAINER_REALLOCATION_DISABLE_NOTIFICATIONS=false; allow NEW learner/trainer reassignment WhatsApp attempts'
 if (-not $PSCmdlet.ShouldProcess("PRODUCTION Supabase project $ProjectRef", $Action)) {
   return
 }
@@ -58,4 +58,4 @@ if ($LASTEXITCODE -ne 0) {
 
 Write-Host 'Supabase CLI reported the production notification flag updated. No database policy, cron or deployment was changed by this script.'
 Write-Host 'This is not proof of delivery. Verify the deployed runtime and an explicitly approved controlled notification.'
-Write-Host 'Automatic escalation also requires its separate policy and cron activation SQL. To pause new coverage WhatsApp attempts later, set TRAINER_REALLOCATION_DISABLE_NOTIFICATIONS=true for the same project.'
+Write-Host 'To pause new reassignment WhatsApp attempts later, set TRAINER_REALLOCATION_DISABLE_NOTIFICATIONS=true for the same project.'

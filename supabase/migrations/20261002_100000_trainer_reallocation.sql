@@ -75,6 +75,221 @@ ALTER TABLE public.trainer_reallocation_event ENABLE ROW LEVEL SECURITY;
 -- Do not add a duplicate/broader authenticated audit policy.
 GRANT ALL ON public.trainer_reallocation,public.trainer_reallocation_event TO service_role;
 
+-- BEGIN manual reassignment notifications
+-- Reassigning a class NEVER sends WhatsApp. Operations sends (or retries) the two
+-- approved reassignment messages from the Reallocated list. There is no trigger,
+-- cron job or post-commit hook that notifies on assignment.
+-- One row per (reallocation event, recipient) is the unique notification
+-- identity. Claims are atomic under the event row lock, so concurrent or
+-- repeated requests (any number of Operations users) can never both send the
+-- same recipient. The row is marked sent only after delivery is confirmed.
+-- A claim records when it started (claimed_at). A recipient still 'sending'
+-- after the lease is STALLED: the UI offers a retry, and the next claim first
+-- looks for proof in notification_log that the abandoned attempt actually
+-- delivered, so a message delivered just before a worker died is not resent.
+CREATE TABLE IF NOT EXISTS public.trainer_reallocation_notification (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  event_id uuid NOT NULL REFERENCES public.trainer_reallocation_event(id),
+  recipient text NOT NULL CHECK (recipient IN ('learner','instructor')),
+  status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','sending','sent','failed')),
+  attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+  claim_token uuid,
+  claimed_at timestamptz,
+  claimed_by uuid,
+  sent_at timestamptz,
+  last_error text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT trainer_reallocation_notification_identity UNIQUE (event_id, recipient),
+  CONSTRAINT trainer_reallocation_notification_state CHECK (
+    (status = 'sending' AND claim_token IS NOT NULL AND claimed_at IS NOT NULL)
+    OR (status = 'sent' AND sent_at IS NOT NULL AND claim_token IS NULL)
+    OR (status IN ('pending','failed') AND claim_token IS NULL))
+);
+ALTER TABLE public.trainer_reallocation_notification ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.trainer_reallocation_notification FROM PUBLIC,anon,authenticated;
+-- Read-only for the service role: every write goes through the functions below.
+GRANT SELECT ON public.trainer_reallocation_notification TO service_role;
+
+-- The ONLY definition of how long a 'sending' claim is trusted. The claim
+-- function, the state reader and the UI's "stalled" label all derive from it.
+CREATE OR REPLACE FUNCTION public.reassignment_notification_lease() RETURNS interval
+LANGUAGE sql IMMUTABLE AS $$ SELECT interval '10 minutes' $$;
+
+-- Keeps the event's existing per-recipient summary (read by the Reallocated
+-- list and history) identical to the authoritative rows, in the same transaction.
+CREATE OR REPLACE FUNCTION public.trainer_reallocation_notification_sync(p_event_id uuid) RETURNS void
+LANGUAGE sql SECURITY DEFINER SET search_path = public AS $$
+  UPDATE public.trainer_reallocation_event e SET
+    notifications = jsonb_build_object(
+      'learner', coalesce((SELECT n.status FROM public.trainer_reallocation_notification n WHERE n.event_id = e.id AND n.recipient = 'learner'), 'pending'),
+      'instructor', coalesce((SELECT n.status FROM public.trainer_reallocation_notification n WHERE n.event_id = e.id AND n.recipient = 'instructor'), 'pending')),
+    notification_errors = coalesce((SELECT jsonb_object_agg(n.recipient, n.last_error) FROM public.trainer_reallocation_notification n
+      WHERE n.event_id = e.id AND n.status = 'failed' AND n.last_error IS NOT NULL), '{}'::jsonb)
+  WHERE e.id = p_event_id;
+$$;
+
+-- Proof of what an attempt did, from the existing notification_log written by
+-- the WhatsApp sender: 'sent' only after the provider accepted the message.
+-- Only rows created at/after the attempt's claim count. NULL = no evidence.
+CREATE OR REPLACE FUNCTION public.reassignment_notification_evidence(p_event_id uuid, p_recipient text, p_since timestamptz)
+RETURNS text LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = public AS $$
+DECLARE result text;
+BEGIN
+  IF to_regclass('public.notification_log') IS NULL OR p_since IS NULL THEN RETURN NULL; END IF;
+  SELECT n.status INTO result FROM public.notification_log n
+  WHERE n.message_type = CASE p_recipient WHEN 'learner' THEN 'REASSIGNMENT_CUSTOMER' ELSE 'REASSIGNMENT_TRAINER' END
+    AND n.payload ->> 'reassignment_event_id' = p_event_id::text
+    AND n.created_at >= p_since
+  ORDER BY CASE n.status WHEN 'sent' THEN 0 ELSE 1 END, n.created_at DESC
+  LIMIT 1;
+  RETURN result;
+END;
+$$;
+
+-- Read-only per-recipient state for the Reallocated list and send responses.
+-- stale = still 'sending' after the lease, i.e. a worker that crashed or hung.
+-- Events never claimed fall back to the event summary (legacy values included).
+CREATE OR REPLACE FUNCTION public.reassignment_notification_states(p_event_ids uuid[])
+RETURNS TABLE(event_id uuid, recipient text, status text, stale boolean, claimed_at timestamptz, attempts integer, last_error text)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
+  SELECT s.event_id, s.recipient, s.status,
+    (s.status = 'sending' AND s.claimed_at < now() - public.reassignment_notification_lease()),
+    s.claimed_at, s.attempts, s.last_error
+  FROM (
+    SELECT e.id AS event_id, r.recipient,
+      coalesce(n.status, CASE coalesce(e.notifications ->> r.recipient, 'pending')
+        WHEN 'sent' THEN 'sent' WHEN 'failed' THEN 'failed' WHEN 'sending' THEN 'sending' ELSE 'pending' END) AS status,
+      CASE WHEN coalesce(n.status, e.notifications ->> r.recipient) = 'sending'
+        THEN coalesce(n.claimed_at, e.notification_claimed_at, e.created_at) END AS claimed_at,
+      coalesce(n.attempts, 0) AS attempts,
+      coalesce(n.last_error, nullif(e.notification_errors ->> r.recipient, '')) AS last_error
+    FROM public.trainer_reallocation_event e
+    CROSS JOIN (VALUES ('learner'), ('instructor')) AS r(recipient)
+    LEFT JOIN public.trainer_reallocation_notification n ON n.event_id = e.id AND n.recipient = r.recipient
+    WHERE e.id = ANY (p_event_ids)
+  ) s;
+$$;
+
+-- Atomically claims every recipient that still needs a message: pending, failed,
+-- or a 'sending' claim abandoned longer than the lease. A sent recipient is
+-- never claimed again. A stalled claim whose attempt is PROVEN delivered by
+-- notification_log is closed as sent ('confirmed_sent') instead of being resent.
+-- Returns only what THIS call decided: 'claimed' (caller must send, with the
+-- token) or 'confirmed_sent' (nothing to send).
+DROP FUNCTION IF EXISTS public.claim_reassignment_notifications(uuid, uuid, interval);
+CREATE FUNCTION public.claim_reassignment_notifications(p_event_id uuid, p_actor uuid, p_lease interval DEFAULT NULL)
+RETURNS TABLE(notify_recipient text, notify_token uuid, notify_action text)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+DECLARE ev public.trainer_reallocation_event; n public.trainer_reallocation_notification; token uuid; claimed boolean := false; stalled boolean;
+BEGIN
+  p_lease := coalesce(p_lease, public.reassignment_notification_lease());
+  IF p_lease < interval '1 minute' THEN p_lease := interval '1 minute'; END IF;
+  -- Serialises every concurrent sender of this reallocation.
+  SELECT * INTO ev FROM public.trainer_reallocation_event WHERE id = p_event_id FOR UPDATE;
+  IF NOT FOUND OR ev.status <> 'reallocated' THEN
+    RAISE EXCEPTION 'Only a committed reallocation can be notified' USING ERRCODE = '22023';
+  END IF;
+  -- Seed from the event summary so historical sent/failed/sending states are
+  -- preserved (a recipient already sent is never sent again).
+  INSERT INTO public.trainer_reallocation_notification(event_id, recipient, status, attempts, claim_token, claimed_at, sent_at, last_error)
+  SELECT ev.id, m.recipient, m.state,
+    CASE WHEN m.state = 'pending' THEN 0 ELSE 1 END,
+    CASE WHEN m.state = 'sending' THEN gen_random_uuid() END,
+    CASE WHEN m.state = 'sending' THEN coalesce(ev.notification_claimed_at, ev.created_at) END,
+    CASE WHEN m.state = 'sent' THEN coalesce(ev.notification_claimed_at, ev.created_at) END,
+    CASE WHEN m.state = 'failed' THEN nullif(ev.notification_errors ->> m.recipient, '') END
+  FROM (SELECT r.recipient, CASE coalesce(ev.notifications ->> r.recipient, 'pending')
+          WHEN 'sent' THEN 'sent' WHEN 'failed' THEN 'failed' WHEN 'sending' THEN 'sending' ELSE 'pending' END AS state
+        FROM (VALUES ('learner'), ('instructor')) AS r(recipient)) m
+  ON CONFLICT (event_id, recipient) DO NOTHING;
+  FOR n IN SELECT t.* FROM public.trainer_reallocation_notification t WHERE t.event_id = ev.id ORDER BY t.recipient DESC FOR UPDATE LOOP -- learner first, then instructor (fixed lock order)
+    stalled := n.status = 'sending' AND n.claimed_at < now() - p_lease;
+    IF stalled AND public.reassignment_notification_evidence(ev.id, n.recipient, n.claimed_at) = 'sent' THEN
+      -- The abandoned attempt did deliver; only its outcome was never recorded.
+      UPDATE public.trainer_reallocation_notification t SET status = 'sent', claim_token = NULL, sent_at = now(),
+        last_error = NULL, updated_at = now() WHERE t.id = n.id;
+      notify_recipient := n.recipient; notify_token := NULL; notify_action := 'confirmed_sent'; RETURN NEXT;
+    ELSIF n.status IN ('pending', 'failed') OR stalled THEN
+      token := gen_random_uuid();
+      UPDATE public.trainer_reallocation_notification t SET status = 'sending', claim_token = token, claimed_at = now(),
+        claimed_by = p_actor, attempts = t.attempts + 1, updated_at = now() WHERE t.id = n.id;
+      claimed := true;
+      notify_recipient := n.recipient; notify_token := token; notify_action := 'claimed'; RETURN NEXT;
+    END IF;
+  END LOOP;
+  IF claimed THEN
+    -- Existing delivery guard: the Heltar reassignment sender requires a claimed event.
+    UPDATE public.trainer_reallocation_event SET notification_claimed_at = coalesce(notification_claimed_at, now()) WHERE id = ev.id;
+  END IF;
+  PERFORM public.trainer_reallocation_notification_sync(ev.id);
+END;
+$$;
+
+-- Records the delivery outcome. Only the holder of the current claim token can
+-- finish it, so a stale worker can never overwrite a newer attempt.
+CREATE OR REPLACE FUNCTION public.finish_reassignment_notification(p_event_id uuid, p_recipient text, p_claim_token uuid, p_success boolean, p_error text DEFAULT NULL)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+DECLARE changed integer;
+BEGIN
+  PERFORM 1 FROM public.trainer_reallocation_event WHERE id = p_event_id FOR UPDATE;
+  IF NOT FOUND THEN RAISE EXCEPTION 'Reallocation event not found' USING ERRCODE = '22023'; END IF;
+  UPDATE public.trainer_reallocation_notification t SET
+    status = CASE WHEN p_success THEN 'sent' ELSE 'failed' END,
+    claim_token = NULL,
+    sent_at = CASE WHEN p_success THEN now() ELSE NULL END,
+    last_error = CASE WHEN p_success THEN NULL ELSE left(coalesce(nullif(btrim(p_error), ''), 'WhatsApp delivery failed'), 500) END,
+    updated_at = now()
+  WHERE t.event_id = p_event_id AND t.recipient = p_recipient AND t.claim_token = p_claim_token AND t.status = 'sending';
+  GET DIAGNOSTICS changed = ROW_COUNT;
+  PERFORM public.trainer_reallocation_notification_sync(p_event_id);
+  RETURN changed = 1;
+END;
+$$;
+
+-- For an attempt whose outcome is uncertain (the call timed out, or the outcome
+-- could not be recorded): settles THIS claim from notification_log evidence.
+-- Returns 'sent' | 'failed' | 'unknown' (no evidence: left 'sending', it becomes
+-- stalled after the lease) | 'superseded' (the claim is no longer current).
+-- It never marks an attempt failed without evidence, so a message that may have
+-- been delivered is never recorded as failed.
+CREATE OR REPLACE FUNCTION public.reconcile_reassignment_notification(p_event_id uuid, p_recipient text, p_claim_token uuid)
+RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
+DECLARE n public.trainer_reallocation_notification; evidence text;
+BEGIN
+  PERFORM 1 FROM public.trainer_reallocation_event WHERE id = p_event_id FOR UPDATE;
+  IF NOT FOUND THEN RAISE EXCEPTION 'Reallocation event not found' USING ERRCODE = '22023'; END IF;
+  SELECT * INTO n FROM public.trainer_reallocation_notification t
+    WHERE t.event_id = p_event_id AND t.recipient = p_recipient AND t.claim_token = p_claim_token AND t.status = 'sending' FOR UPDATE;
+  IF NOT FOUND THEN RETURN 'superseded'; END IF;
+  evidence := public.reassignment_notification_evidence(p_event_id, p_recipient, n.claimed_at);
+  IF evidence = 'sent' THEN
+    UPDATE public.trainer_reallocation_notification t SET status = 'sent', claim_token = NULL, sent_at = now(), last_error = NULL, updated_at = now() WHERE t.id = n.id;
+    PERFORM public.trainer_reallocation_notification_sync(p_event_id);
+    RETURN 'sent';
+  ELSIF evidence = 'failed' THEN
+    UPDATE public.trainer_reallocation_notification t SET status = 'failed', claim_token = NULL, sent_at = NULL,
+      last_error = 'WhatsApp delivery failed; see Notification History.', updated_at = now() WHERE t.id = n.id;
+    PERFORM public.trainer_reallocation_notification_sync(p_event_id);
+    RETURN 'failed';
+  END IF;
+  RETURN 'unknown';
+END;
+$$;
+REVOKE ALL ON FUNCTION public.reassignment_notification_lease(),
+  public.trainer_reallocation_notification_sync(uuid),
+  public.reassignment_notification_evidence(uuid,text,timestamptz),
+  public.reassignment_notification_states(uuid[]),
+  public.claim_reassignment_notifications(uuid,uuid,interval),
+  public.finish_reassignment_notification(uuid,text,uuid,boolean,text),
+  public.reconcile_reassignment_notification(uuid,text,uuid) FROM PUBLIC,anon,authenticated,service_role;
+GRANT EXECUTE ON FUNCTION public.reassignment_notification_states(uuid[]),
+  public.claim_reassignment_notifications(uuid,uuid,interval),
+  public.finish_reassignment_notification(uuid,text,uuid,boolean,text),
+  public.reconcile_reassignment_notification(uuid,text,uuid) TO service_role;
+NOTIFY pgrst, 'reload schema';
+-- END manual reassignment notifications
+
 CREATE FUNCTION public.trainer_coverage_learner(p_id uuid) RETURNS jsonb
 LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = public AS $$
 DECLARE remaining numeric; result jsonb;

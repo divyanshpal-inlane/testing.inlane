@@ -2,8 +2,6 @@
 import type { SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2.47.10";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.47.10";
 
-import { TRAINER_ESCALATION_TEMPLATES } from "./_shared/trainer-escalation-templates.ts";
-
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers":
@@ -12,7 +10,6 @@ const corsHeaders = {
 
 // Template definitions with their IDs and content
 export const TEMPLATES = {
-  ...TRAINER_ESCALATION_TEMPLATES,
   PASSWORD_RESET_OTP: {
     name: "webapp_forgot_pass_otp",
     id: "1882962382451209",
@@ -481,14 +478,10 @@ export type NotificationChannel = "whatsapp" | "in_app";
 export interface NotificationLogContext {
   channel: NotificationChannel;
   messageType: string;
-  // Exactly one supported recipient, matching notification_log's CHECK.
-  // Phase 3.3 adds explicitly typed User/Admin profile references; ambiguous
-  // or absent recipients are still skipped, never inferred from creator IDs.
+  // Exactly one learner/instructor recipient, matching notification_log's CHECK.
+  // Ambiguous or absent recipients are skipped, never inferred from creator IDs.
   learnerId?: string | null;
   instructorId?: string | null;
-  userId?: string | null;
-  adminId?: string | null;
-  reallocationEventId?: string | null;
   relatedScheduleId?: string | number | null;
   payload?: unknown;
 }
@@ -575,20 +568,13 @@ export async function createPendingNotification(
 ): Promise<string | null> {
   const learnerId = context.learnerId || null;
   const instructorId = context.instructorId || null;
-  const userId = context.userId || null;
-  const adminId = context.adminId || null;
-  if ([learnerId, instructorId, userId, adminId].filter(Boolean).length !== 1)
-    return null;
+  if ([learnerId, instructorId].filter(Boolean).length !== 1) return null;
   try {
     const { data, error } = await supabaseClient
       .from("notification_log")
       .insert({
         learner_id: learnerId,
         instructor_id: instructorId,
-        ...(userId || adminId ? { user_id: userId, admin_id: adminId } : {}),
-        ...(context.reallocationEventId
-          ? { reallocation_event_id: context.reallocationEventId }
-          : {}),
         channel: context.channel,
         message_type: context.messageType,
         related_schedule_id: context.relatedScheduleId ?? null,
@@ -846,21 +832,7 @@ class HeltarMessageService {
   ): NotificationLogContext {
     const scheduleId = data?.schedule_id;
     return {
-      channel:
-        messageType === "TRAINER_COVERAGE_ESCALATION" &&
-        data.channel === "in_app"
-          ? "in_app"
-          : "whatsapp",
-      ...(messageType === "TRAINER_COVERAGE_ESCALATION"
-        ? {
-            userId: typeof data.user_id === "string" ? data.user_id : null,
-            adminId: typeof data.admin_id === "string" ? data.admin_id : null,
-            reallocationEventId:
-              typeof data.escalation_event_id === "string"
-                ? data.escalation_event_id
-                : null,
-          }
-        : {}),
+      channel: "whatsapp",
       messageType,
       learnerId: typeof data?.learner_id === "string" ? data.learner_id : null,
       instructorId:
@@ -883,10 +855,6 @@ class HeltarMessageService {
       logContext,
     );
     try {
-      // Escalations require their unique event/channel log before any delivery.
-      // Preserve best-effort logging behavior for every existing message type.
-      if (messageType === "TRAINER_COVERAGE_ESCALATION" && !logId)
-        throw new Error("Escalation notification could not be recorded");
       const result = await this.dispatchMessage(messageType, data);
       await markNotificationSent(
         this.supabaseClient,
@@ -912,96 +880,6 @@ class HeltarMessageService {
   private async dispatchMessage(messageType: string, data: any) {
     try {
       switch (messageType) {
-        case "TRAINER_COVERAGE_ESCALATION": {
-          if (!["whatsapp", "in_app"].includes(data.channel))
-            throw new Error("Invalid escalation notification channel");
-          const { data: context, error } = await this.supabaseClient.rpc(
-            "trainer_escalation_notification_context",
-            { p_event_id: data.escalation_event_id },
-          );
-          if (error) throw error;
-          if (
-            !context ||
-            (context.user_id ?? null) !== (data.user_id ?? null) ||
-            (context.admin_id ?? null) !== (data.admin_id ?? null)
-          )
-            throw new Error(
-              "Escalation is unclaimed, superseded or no longer eligible",
-            );
-          // An in-app delivery is a persisted recipient-addressed log record,
-          // not a provider call or a claim that the owner has read it.
-          if (data.channel === "in_app")
-            return { success: true, inAppStored: true };
-          if (
-            Deno.env.get("TRAINER_REALLOCATION_DISABLE_NOTIFICATIONS") ===
-            "true"
-          )
-            throw new Error(
-              "WhatsApp notifications disabled in this environment",
-            );
-          if (!context.phone || !context.name)
-            throw new Error("Escalation recipient contact is missing");
-          const templateKey = (
-            {
-              1: "TRAINER_COVERAGE_ESCALATION_L1",
-              2: "TRAINER_COVERAGE_ESCALATION_L2",
-              3: "TRAINER_COVERAGE_ESCALATION_L3",
-            } as const
-          )[context.level as 1 | 2 | 3];
-          if (!templateKey)
-            throw new Error("Invalid escalation level for delivery");
-          const expected = TEMPLATES[templateKey];
-          const approved = await this.getTemplateOverride(
-            `whatsapp_${expected.name}_template`,
-          );
-          if (
-            approved?.name !== expected.name ||
-            approved.language !== expected.language ||
-            approved.content !== expected.content
-          )
-            throw new Error(
-              `Approved escalation WhatsApp template content is not configured: ${expected.name} (exact approved 6-variable body required)`,
-            );
-          // All values come from the existing service-only canonical context,
-          // never caller-provided payload, IDs or invented display fallbacks.
-          const notice = context.notification;
-          const fields = {
-            "recipient name": context.name,
-            "learner name": notice?.learner?.name,
-            "class date": notice?.affected_class?.date,
-            "class time": notice?.affected_class?.start_time,
-            "previous trainer name": notice?.previous_trainer?.name,
-            reason: notice?.escalation_reason,
-          };
-          const missing = Object.entries(fields)
-            .filter(([, value]) => typeof value !== "string" || !value.trim())
-            .map(([label]) => label);
-          if (missing.length)
-            throw new Error(
-              `Escalation WhatsApp data is missing: ${missing.join(", ")}`,
-            );
-          const date = fields["class date"];
-          const time = fields["class time"];
-          if (
-            !/^\d{4}-\d{2}-\d{2}$/.test(date) ||
-            !/^([01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,6})?)?$/.test(time)
-          )
-            throw new Error("Escalation WhatsApp class date/time is invalid");
-          return this.sendTemplate(
-            context.phone,
-            templateKey,
-            [
-              fields["recipient name"],
-              fields["learner name"],
-              formatDate(date),
-              formatTime(time),
-              fields["previous trainer name"],
-              fields.reason,
-            ],
-            `escalation-${data.escalation_event_id}`,
-            approved,
-          );
-        }
         case "REASSIGNMENT_CUSTOMER":
         case "REASSIGNMENT_TRAINER": {
           const { schedule, learner, instructor } =

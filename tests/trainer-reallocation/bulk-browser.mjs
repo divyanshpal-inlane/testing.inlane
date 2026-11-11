@@ -45,7 +45,7 @@ export async function bulkBrowserBundle() {
                 : name === "auth"
                   ? "export const useAuth=()=>({user:window.__bulkState.user});"
                   : name === "permissions"
-                    ? "export const useHasPermission=(key)=>({hasPermission:window.__bulkState.permissions.includes(key),isSuperAdmin:window.__bulkState.superAdmin,isLoading:false});"
+                    ? "export const useHasPermission=(key)=>({hasPermission:window.__bulkState.permissions.includes(key),isSuperAdmin:window.__bulkState.superAdmin,isLoading:false});export const useCurrentAdmin=()=>({data:null,isLoading:false});"
                     : "export const useCurrentUser=()=>({data:null,isLoading:false});",
           }));
         },

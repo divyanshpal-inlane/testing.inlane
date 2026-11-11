@@ -204,24 +204,13 @@ export default function NotificationHistory() {
                           <div>
                             {row.learner?.name ||
                               row.instructor?.name ||
-                              row.user?.name ||
-                              row.admin?.name ||
                               "Name unavailable"}
                           </div>
                           <div className="text-xs text-gray-500">
-                            {row.learner_id
-                              ? "Learner"
-                              : row.instructor_id
-                                ? "Instructor"
-                                : row.user_id
-                                  ? "User"
-                                  : "Admin"}
+                            {row.learner_id ? "Learner" : "Instructor"}
                           </div>
                           <div className="break-all text-xs">
-                            {row.learner_id ||
-                              row.instructor_id ||
-                              row.user_id ||
-                              row.admin_id}
+                            {row.learner_id || row.instructor_id}
                           </div>
                         </td>
                         <td className="whitespace-nowrap p-3">

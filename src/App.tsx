@@ -61,6 +61,7 @@ import LearnerIssueFixer from "@/routes/admin/LearnerIssueFixer";
 import LearnerLLDetails from "@/routes/admin/LearnerLLDetails";
 import LearnerManagement from "@/routes/admin/LearnerManagement";
 import LearnerMigration from "@/routes/admin/LearnerMigration";
+import LessonAlertDashboard from "@/routes/admin/LessonAlertDashboard";
 import LessonsDashboard from "@/routes/admin/LessonsDashboard";
 import LLCustomerMigration from "@/routes/admin/LLCustomerMigration";
 import LLPipeline from "@/routes/admin/LLPipeline";
@@ -460,6 +461,10 @@ export default function App() {
                     element={<InstructorPerformance />}
                   />
                   <Route path="control-tower" element={<ControlTower />} />
+                  <Route
+                    path="lesson-alerts"
+                    element={<LessonAlertDashboard />}
+                  />
                 </Route>
                 <Route path="/payment" element={<PaymentPage />} />
                 <Route path="/payment/callback" element={<PaymentCallback />} />

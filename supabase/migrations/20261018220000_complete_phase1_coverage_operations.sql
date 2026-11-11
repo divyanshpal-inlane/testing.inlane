@@ -2,17 +2,10 @@
 -- tracking counters, matcher, worker, approval or notification dispatcher.
 CREATE FUNCTION public.trainer_coverage_case_status(p_cases jsonb) RETURNS jsonb
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path=public,pg_temp AS $$
- WITH policy AS (
-  SELECT CASE WHEN jsonb_typeof(value->'reallocation_sla_hours')='number'
-    THEN nullif(greatest((value->>'reallocation_sla_hours')::double precision,0),0) END AS hours FROM public.app_settings WHERE key='trainer_coverage'
- ), rows AS (
-  SELECT c,(c->>'created_at')::timestamptz AS opened,
-    (c->>'status'='no_replacement' OR (c->>'status' IN ('rejected','expired') AND c->>'escalation_reason' LIKE 'no_replacement:%')) AS unresolved
-  FROM jsonb_array_elements(coalesce(p_cases,'[]')) c
- )
- SELECT coalesce(jsonb_agg(c||jsonb_build_object('no_replacement',coalesce(unresolved,false),
-   'sla_due_at',CASE WHEN unresolved THEN opened+(SELECT hours FROM policy)*interval '1 hour' END,
-   'sla_breached',coalesce(unresolved AND now()>=opened+(SELECT hours FROM policy)*interval '1 hour',false)) ORDER BY opened),'[]') FROM rows;
+ SELECT coalesce(jsonb_agg(c||jsonb_build_object('no_replacement',coalesce(
+   c->>'status'='no_replacement' OR (c->>'status' IN ('rejected','expired') AND c->>'escalation_reason' LIKE 'no_replacement:%'),false))
+   ORDER BY (c->>'created_at')::timestamptz),'[]')
+ FROM jsonb_array_elements(coalesce(p_cases,'[]')) c;
 $$;
 REVOKE ALL ON FUNCTION public.trainer_coverage_case_status(jsonb) FROM PUBLIC,anon,authenticated,service_role;
 GRANT EXECUTE ON FUNCTION public.trainer_coverage_case_status(jsonb) TO postgres,supabase_admin;
@@ -22,7 +15,7 @@ BEGIN
  SELECT pg_get_functiondef(p.oid) INTO definition FROM pg_proc p WHERE p.oid=to_regprocedure('public.get_trainer_coverage(uuid)')
    AND p.prosecdef AND pg_get_userbyid(p.proowner) IN ('postgres','supabase_admin');
  IF definition IS NULL OR (length(definition)-length(replace(definition,needle,'')))/length(needle)<>1 THEN RAISE EXCEPTION 'Inspect installed coverage boundary before applying operations metadata'; END IF;
- EXECUTE replace(definition,needle,$r$'detection_signals',public.trainer_coverage_signals(p_instructor_id),'cases',public.trainer_coverage_case_status(payload->'cases'),'coverage_config',(SELECT value FROM public.app_settings WHERE key='trainer_coverage'))$r$);
+ EXECUTE replace(definition,needle,$r$'detection_signals',public.trainer_coverage_signals(p_instructor_id),'cases',public.trainer_coverage_case_status(payload->'cases'))$r$);
 END $patch$;
 -- Keep the assignment API/signature. New callers can append a justified note
 -- after the catalog code; the same code and complete note reach Phase 0 audit.
@@ -48,7 +41,7 @@ BEGIN
  IF p_today<>(now() AT TIME ZONE 'Asia/Kolkata')::date OR NOT public.phase0_payment_eligible(s) OR s."isTentative" IS TRUE OR s.started_at IS NOT NULL OR s.ended_at IS NOT NULL OR (s.date+s.start_time) AT TIME ZONE 'Asia/Kolkata'<=now() THEN RAISE EXCEPTION 'Class no longer eligible'; END IF;
  SELECT * INTO c FROM public.trainer_reallocation WHERE schedule_id=s.id AND status<>'resolved' FOR UPDATE;
  IF c.id IS NOT NULL AND c.previous_instructor_id=s.instructor_id AND (c.status='no_replacement' OR (c.status IN ('rejected','expired') AND c.escalation_reason LIKE 'no_replacement:%')) THEN
-   RETURN jsonb_build_object('id',c.id,'status',c.status); -- Retry/poll: no writes, event spam or SLA reset.
+   RETURN jsonb_build_object('id',c.id,'status',c.status); -- Retry/poll: preserve existing case timestamps; no writes or event spam.
  END IF;
  fresh:=public.get_trainer_reallocation_context(s.id,p_today);
  IF fresh->>'fingerprint' IS DISTINCT FROM p_fingerprint THEN RAISE EXCEPTION 'Availability changed. Refresh and retry.' USING ERRCODE='40001'; END IF;
@@ -92,7 +85,7 @@ BEGIN
  assigned:=public.phase0_schedule_snapshot(target)||jsonb_build_object('instructor_name',(SELECT name FROM public."Instructor" WHERE id_instructor=target.instructor_id),'learner_name',(SELECT name FROM public."Learner" WHERE id=target.learner_id));
  UPDATE public.trainer_reallocation SET replacement_instructor_id=target.instructor_id,assigned_slot=assigned,previous_slot=previous,status='reallocated',reason=btrim(p_note),assigned_by=auth.uid(),acceptance_deadline=NULL,escalation_reason=NULL,updated_at=now() WHERE id=c.id;
  INSERT INTO public.trainer_reallocation_event(reallocation_id,learner_id,previous_instructor_id,new_instructor_id,previous_slot,new_slot,reason,status,actor_id,notifications)
- VALUES(c.id,target.learner_id,s.instructor_id,target.instructor_id,previous,assigned,btrim(p_note),'reallocated',auth.uid(),'{"learner":"skipped","instructor":"skipped"}');
+ VALUES(c.id,target.learner_id,s.instructor_id,target.instructor_id,previous,assigned,btrim(p_note),'reallocated',auth.uid(),'{"learner":"pending","instructor":"pending"}');
  RETURN jsonb_build_object('id',c.id,'schedule_id',s.id,'status','reallocated','changes',result);
 END $$;
 REVOKE ALL ON FUNCTION public.ops_override_trainer_coverage(bigint,uuid,jsonb,text,text) FROM PUBLIC,anon;

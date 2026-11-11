@@ -574,7 +574,6 @@ export default function UserManagement() {
                       const excludedPermissions = [
                         "kam_management",
                         "instructor_matrix",
-                        "lessons_dashboard",
                         "admin_management",
                       ];
                       if (excludedPermissions.includes(perm.key)) return false;
@@ -677,7 +676,6 @@ export default function UserManagement() {
                     const excludedPermissions = [
                       "kam_management",
                       "instructor_matrix",
-                      "lessons_dashboard",
                       "admin_management",
                     ];
                     if (excludedPermissions.includes(perm.key)) return false;

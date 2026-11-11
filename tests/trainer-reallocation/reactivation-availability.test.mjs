@@ -56,7 +56,7 @@ const until = async (predicate) => {
   }
   assert.fail("Live sales data did not settle");
 };
-function setup(status = "on_break") {
+function setup(status = "active") {
   globalThis.__salesState = [];
   globalThis.__salesEffects = [];
   globalThis.window = new EventTarget();
@@ -200,6 +200,28 @@ const free = (data, id, minute = 600) =>
 const loaded = (state) =>
   state.data?.instructors.length === 2 && !state.data.loading.length;
 
+// Main deliberately limits Sales Dashboard loads to active instructors. Keep
+// the realtime tests on eligible rows and explicitly cover non-active exclusion.
+for (const status of ["on_break", "inactive", "suspended", "offboarded"])
+  test(`Sales Dashboard excludes ${status} without deleting its assigned class`, async () => {
+    const state = setup(status);
+    try {
+      await until(() => state.data !== null);
+      state.hook.loadInstructors(["original", "replacement"]);
+      await until(
+        () => state.data.instructors.length === 1 && !state.data.loading.length,
+      );
+      assert.equal(state.data.instructors[0].id, "replacement");
+      assert.equal(
+        state.data.allInstructors.some((i) => i.id === "original"),
+        false,
+      );
+      assert.equal(state.db.schedules[0].instructor_id, "original");
+    } finally {
+      state.cleanup();
+    }
+  });
+
 test("reassignment refreshes both owners using the cached Schedule identity even when the old payload has only its PK", async () => {
   const state = setup();
   try {
@@ -248,10 +270,16 @@ test("reactivation does not free a real class still assigned to the original ins
   try {
     await until(() => state.data !== null);
     state.hook.loadInstructors(["original", "replacement"]);
-    await until(() => loaded(state));
+    await until(
+      () => state.data.instructors.length === 1 && !state.data.loading.length,
+    );
+    assert.equal(state.data.instructors[0].id, "replacement");
     state.db.instructors[0].status = "active";
     state.db.instructors[0].enabled = true;
-    state.emit("Instructor", { new: { id_instructor: "original" } });
+    await state.hook.loadInstructorIndex(true);
+    // Ineligible instructors are not retained in the displayed roster. Once
+    // reactivated, an explicit selection loads their real existing schedule.
+    state.hook.loadInstructors(["original"]);
     await until(
       () =>
         loaded(state) &&
@@ -374,21 +402,29 @@ test("a reassignment during a silent refresh is rechecked without blanking the g
 });
 
 test("status refresh bypasses the new index cache instead of restoring stale status", async () => {
-  const state = setup();
+  const state = setup("on_break");
   try {
     await until(() => state.data !== null);
     await state.hook.loadInstructorIndex();
-    assert.equal(state.data.allInstructors[0].status, "on_break");
+    assert.equal(
+      state.data.allInstructors.some((i) => i.id === "original"),
+      false,
+    );
     state.db.instructors[0].status = "active";
     await state.hook.loadInstructorIndex(true);
-    assert.equal(state.data.allInstructors[0].status, "active");
+    assert.equal(
+      state.data.allInstructors.find((i) => i.id === "original")?.status,
+      "active",
+    );
   } finally {
     state.cleanup();
   }
 });
 
 test("focus reconciles current status and assignment even without Realtime delivery", async () => {
-  const state = setup("inactive");
+  // A legacy null status is eligible under main's active-only policy. Focus
+  // must pick up its explicit active status and the reassigned class together.
+  const state = setup(null);
   try {
     await until(() => state.data !== null);
     assert.equal(
@@ -399,16 +435,22 @@ test("focus reconciles current status and assignment even without Realtime deliv
     state.hook.loadInstructors(["original", "replacement"]);
     await until(() => loaded(state));
     state.db.instructors[0].status = "active";
-    state.db.instructors[0].enabled = true;
     state.db.schedules[0].instructor_id = "replacement";
     window.dispatchEvent(new Event("focus"));
     await until(
       () =>
         loaded(state) &&
+        state.data.instructors.find((i) => i.id === "original")?.status ===
+          "active" &&
         free(state.data, "original") &&
         !free(state.data, "replacement"),
     );
+    assert.equal(
+      state.data.allInstructors.find((i) => i.id === "original")?.status,
+      "active",
+    );
     assert.equal(state.data.blocks.length, 1);
+    assert.equal(state.data.blocks[0].instructorId, "replacement");
   } finally {
     state.cleanup();
   }

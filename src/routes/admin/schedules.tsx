@@ -7,7 +7,10 @@ import { useQuery } from "@tanstack/react-query";
 import { format } from "date-fns";
 import {
   ArrowLeft,
+  CheckCircle2,
+  Clock,
   Download,
+  Inbox,
   Loader2,
   MoreHorizontal,
   RefreshCcw,
@@ -15,7 +18,14 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useNavigate } from "react-router-dom";
 
 import InstructorAnalytics from "@/components/admin/InstructorAnalytics";
@@ -29,8 +39,10 @@ import CreateSchedule from "@/components/lesson/CreateSchedule";
 import CreateScheduleWithInstructor from "@/components/lesson/CreateSchedule";
 import { ScheduleChangeReason } from "@/components/scheduling/ScheduleChangeReason";
 import { ScheduleOperationsHealth } from "@/components/scheduling/ScheduleOperationsHealth";
+import { TrainerReallocationSidebar } from "@/components/scheduling/TrainerReallocationTab";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogContent,
@@ -68,11 +80,14 @@ import {
 } from "@/lib/scheduling/operations";
 import { supabase } from "@/lib/supabaseClient";
 import { generateRandomOTP } from "@/lib/utils";
+import { useMutationCompleteRescheduleRequest } from "@/queries/learner";
 import {
   SchedulingRequests,
   useEnrollmentTypesByLearner,
   useInfiniteSchedulingRequests,
+  useResolvedTodayRequests,
   useSchedulingRequests,
+  useSchedulingRequestStats,
 } from "@/queries/preferences";
 import type { Json } from "@/types/database.types";
 import {
@@ -189,6 +204,48 @@ function useInfiniteScrollSentinel(
   return sentinelRef;
 }
 
+// Small header metric card for the live new-student-request counters.
+// Optionally clickable to drill into the underlying list (used by "Resolved
+// today").
+function RequestStatCard({
+  icon,
+  label,
+  value,
+  loading,
+  tone,
+  onClick,
+}: {
+  icon: ReactNode;
+  label: string;
+  value: number | undefined;
+  loading: boolean;
+  tone: string;
+  onClick?: () => void;
+}) {
+  const Tag = onClick ? "button" : "div";
+  return (
+    <Tag
+      type={onClick ? "button" : undefined}
+      onClick={onClick}
+      className={`flex items-center gap-3 rounded-lg border bg-white p-3 text-left ${
+        onClick ? "cursor-pointer transition hover:shadow-md" : ""
+      }`}
+    >
+      <div className="rounded-full bg-muted p-2 text-muted-foreground">
+        {icon}
+      </div>
+      <div>
+        <div className="text-xs text-muted-foreground">{label}</div>
+        {loading ? (
+          <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
+        ) : (
+          <div className={`text-xl font-bold ${tone}`}>{value ?? "—"}</div>
+        )}
+      </div>
+    </Tag>
+  );
+}
+
 export default function AdminSchedules() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -204,6 +261,18 @@ export default function AdminSchedules() {
     hasNextPage: hasNextRequestsPage,
     isFetchingNextPage: isFetchingNextRequestsPage,
   } = useInfiniteSchedulingRequests();
+
+  // Live header counters: new student requests today, still pending, and
+  // resolved today. Independent of the paginated queue above so they stay
+  // accurate even before later pages have loaded.
+  const { data: requestStats, isLoading: requestStatsLoading } =
+    useSchedulingRequestStats();
+
+  // "Resolved today" drill-down dialog: fetched lazily, only once the admin
+  // actually clicks the card.
+  const [showResolvedTodayDialog, setShowResolvedTodayDialog] = useState(false);
+  const { data: resolvedTodayRequests, isLoading: resolvedTodayLoading } =
+    useResolvedTodayRequests(showResolvedTodayDialog);
 
   // Log any query errors
   useEffect(() => {
@@ -249,6 +318,10 @@ export default function AdminSchedules() {
   const [selectedRequest, setSelectedRequest] = useState<
     SchedulingRequests[number] | null
   >(null);
+  const [affectedDetailTarget, setAffectedDetailTarget] =
+    useState<HTMLDivElement | null>(null);
+  const [affectedDetailOpen, setAffectedDetailOpen] = useState(false);
+  const [affectedDetailResetKey, setAffectedDetailResetKey] = useState(0);
   const { toast } = useToast();
   const [dialogOpen, setDialogOpen] = useState(false);
   const [selectedLearnerForDialog, setSelectedLearnerForDialog] =
@@ -259,6 +332,13 @@ export default function AdminSchedules() {
   const [newRequestFilter, setNewRequestFilter] = useState<
     "all" | "course" | "demo" | "topup"
   >("all");
+
+  const completeRescheduleRequestMutation =
+    useMutationCompleteRescheduleRequest();
+  const [isSelectingReschedules, setIsSelectingReschedules] = useState(false);
+  const [selectedRescheduleRequestIds, setSelectedRescheduleRequestIds] =
+    useState<Set<string>>(new Set());
+  const completingReschedulesRef = useRef(false);
 
   const createScheduleMutation = useMutation({
     mutationFn: async ({
@@ -313,8 +393,9 @@ export default function AdminSchedules() {
       // the just-scheduled learner appears immediately in Active Learners
       // and the New Schedule list refreshes. The bare refetchActiveLearners
       // call in handleScheduleCreate is kept as a belt-and-suspenders.
+      // Keep main's new request counters fresh after the audited RPC commits.
       void Promise.all(
-        schedulingQueryKeys.map((key) =>
+        [...schedulingQueryKeys, "scheduling-request-stats"].map((key) =>
           queryClient.invalidateQueries({ queryKey: [key] }),
         ),
       );
@@ -351,6 +432,8 @@ export default function AdminSchedules() {
   };
 
   const handleRequestSelect = (request: SchedulingRequests[number]) => {
+    setAffectedDetailOpen(false);
+    setAffectedDetailResetKey((key) => key + 1);
     // If this request is already selected, open the dialog
     if (selectedRequest?.id === request.id) {
       handleOpenLearnerInfo({
@@ -494,6 +577,81 @@ export default function AdminSchedules() {
     }
   };
 
+  const handleMarkRescheduleCompleted = async () => {
+    if (
+      !isSelectingReschedules ||
+      selectedRescheduleRequests.length === 0 ||
+      completingReschedulesRef.current ||
+      completeRescheduleRequestMutation.isPending ||
+      createScheduleMutation.isPending
+    ) {
+      return;
+    }
+
+    completingReschedulesRef.current = true;
+    const requestIds = selectedRescheduleRequests.map((request) => request.id);
+
+    try {
+      const updatedRequests =
+        await completeRescheduleRequestMutation.mutateAsync({ requestIds });
+      // Only clear rows the backend confirms; RLS may allow a partial update.
+      const completedIds = new Set(
+        (updatedRequests ?? [])
+          .filter(
+            (updated) =>
+              requestIds.includes(updated.id) && updated.status === "completed",
+          )
+          .map((updated) => updated.id),
+      );
+      if (completedIds.size === 0) {
+        throw new Error(
+          "No requests were completed. Please refresh and try again.",
+        );
+      }
+
+      // This queue only shows pending requests, including its tab count.
+      queryClient.setQueryData<typeof requestsData>(
+        ["scheduling-requests-infinite"],
+        (previous) =>
+          previous && {
+            ...previous,
+            pages: previous.pages.map((page) => ({
+              ...page,
+              data: page.data.filter((item) => !completedIds.has(item.id)),
+            })),
+          },
+      );
+      setSelectedRescheduleRequestIds(
+        (current) =>
+          new Set([...current].filter((id) => !completedIds.has(id))),
+      );
+      setSelectedRequest((current) =>
+        current && completedIds.has(current.id) ? null : current,
+      );
+      const partiallyCompleted = completedIds.size < requestIds.length;
+      toast({
+        title: partiallyCompleted
+          ? "Some requests could not be completed"
+          : "Requests completed",
+        description: partiallyCompleted
+          ? `${completedIds.size} of ${requestIds.length} requests completed. The remaining requests are still selected. Please try again.`
+          : `${completedIds.size} reschedule request${completedIds.size === 1 ? "" : "s"} marked as completed.`,
+        variant: partiallyCompleted ? "destructive" : "default",
+      });
+    } catch (error) {
+      toast({
+        title: "Unable to complete requests",
+        description:
+          error instanceof Error
+            ? error.message
+            : "Please try again. The reschedule requests could not be completed.",
+        variant: "destructive",
+      });
+    } finally {
+      completingReschedulesRef.current = false;
+    }
+  };
+
   const newRequests = useMemo(
     () => requests?.filter((r) => (r.type as string) === "new"),
     [requests],
@@ -553,6 +711,31 @@ export default function AdminSchedules() {
     () => requests?.filter((r) => (r.type as string) === "reschedule"),
     [requests],
   );
+
+  const eligibleRescheduleRequests = useMemo(
+    () => rescheduleRequests.filter((request) => request.status === "pending"),
+    [rescheduleRequests],
+  );
+  const selectedRescheduleRequests = eligibleRescheduleRequests.filter(
+    (request) => selectedRescheduleRequestIds.has(request.id),
+  );
+  const allReschedulesSelected =
+    eligibleRescheduleRequests.length > 0 &&
+    selectedRescheduleRequests.length === eligibleRescheduleRequests.length;
+  const rescheduleSelectionDisabled =
+    completeRescheduleRequestMutation.isPending ||
+    createScheduleMutation.isPending;
+
+  // A request completed elsewhere must no longer be selected for bulk actions.
+  useEffect(() => {
+    const eligibleIds = new Set(
+      eligibleRescheduleRequests.map((request) => request.id),
+    );
+    setSelectedRescheduleRequestIds((current) => {
+      const next = new Set([...current].filter((id) => eligibleIds.has(id)));
+      return next.size === current.size ? current : next;
+    });
+  }, [eligibleRescheduleRequests]);
 
   const tenthLessonRequests = useMemo(
     () => requests?.filter((r) => (r.type as string) === "lesson10"),
@@ -989,7 +1172,83 @@ export default function AdminSchedules() {
             Scheduling requests could not be loaded. Please refresh to retry.
           </p>
         )}
+
+        {/* Live new-student-request counters: today's intake, what's still
+            pending, and what got resolved (scheduled) today. Refreshes every
+            30s and whenever a request is created/completed anywhere. */}
+        <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
+          <RequestStatCard
+            icon={<Inbox className="h-4 w-4" />}
+            label="New requests today"
+            value={requestStats?.new_today}
+            loading={requestStatsLoading}
+            tone="text-foreground"
+          />
+          <RequestStatCard
+            icon={<Clock className="h-4 w-4" />}
+            label="New requests pending"
+            value={requestStats?.new_pending}
+            loading={requestStatsLoading}
+            tone={
+              requestStats?.new_pending ? "text-amber-700" : "text-foreground"
+            }
+          />
+          <RequestStatCard
+            icon={<CheckCircle2 className="h-4 w-4" />}
+            label="Resolved today"
+            value={requestStats?.new_resolved_today}
+            loading={requestStatsLoading}
+            tone="text-emerald-700"
+            onClick={() => setShowResolvedTodayDialog(true)}
+          />
+        </div>
       </div>
+
+      <Dialog
+        open={showResolvedTodayDialog}
+        onOpenChange={setShowResolvedTodayDialog}
+      >
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>
+              Resolved today ({requestStats?.new_resolved_today ?? 0})
+            </DialogTitle>
+            <DialogDescription>
+              New requests that were scheduled (resolved) today.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="max-h-[60vh] space-y-2 overflow-y-auto">
+            {resolvedTodayLoading ? (
+              <div className="flex justify-center py-6">
+                <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
+              </div>
+            ) : resolvedTodayRequests && resolvedTodayRequests.length > 0 ? (
+              resolvedTodayRequests.map((r) => (
+                <div
+                  key={r.id}
+                  className="flex items-center justify-between rounded-lg border p-3"
+                >
+                  <div>
+                    <div className="font-medium">
+                      {r.Learner?.name || "Unknown learner"}
+                    </div>
+                    <div className="text-sm text-muted-foreground">
+                      {r.Learner?.phone || "—"}
+                    </div>
+                  </div>
+                  <div className="text-right text-sm text-muted-foreground">
+                    {format(new Date(r.updated_at), "dd MMM, hh:mm a")}
+                  </div>
+                </div>
+              ))
+            ) : (
+              <p className="py-6 text-center text-sm text-muted-foreground">
+                No requests resolved yet today.
+              </p>
+            )}
+          </div>
+        </DialogContent>
+      </Dialog>
 
       <Tabs
         defaultValue="active"
@@ -1165,62 +1424,243 @@ export default function AdminSchedules() {
             </div>
           </TabsContent>
 
-          <TabsContent value="reschedule" className="h-full">
-            <div className="grid h-full grid-cols-12 gap-2 p-4">
-              {/* Learners List */}
-              <Card className="md:col-span-2">
-                <CardHeader className="p-3">
-                  <CardTitle className="text-sm">Reschedule Requests</CardTitle>
-                </CardHeader>
-                <CardContent className="p-3 pt-0">
-                  <ScrollArea className="h-[calc(100vh-240px)]">
-                    {rescheduleRequests?.map((request) => (
-                      <div key={request.id} className="mb-2">
-                        <LearnerInfoCard
-                          learner={{
-                            id: request.Learner?.id || "",
-                            name: request.Learner?.name || "",
-                            phone: request.Learner?.phone || "",
-                            email: request.Learner?.email || "",
-                            area: request.Learner?.area || "",
-                            pick_up_location: request.Learner?.pick_up_location,
-                            pincode: request.Learner?.pincode,
-                            signed_up: request.Learner?.signed_up,
-                            created_at: request.Learner?.created_at,
-                            address_lat: request.Learner?.address_lat,
-                            address_lng: request.Learner?.address_lng,
-                            preferred_start_date:
-                              request.Learner?.preferred_start_date,
-                            preferred_completion_days:
-                              request.Learner?.preferred_completion_days,
-                            prefers_two_hour_classes:
-                              request.Learner?.prefers_two_hour_classes,
-                            preferred_two_hour_days:
-                              request?.Learner?.two_hour_days,
-                            DL_test_date: request.Learner?.DL_test_date,
-                          }}
-                          compact={true}
-                          onClick={(learner) => {
-                            handleRequestSelect(request);
-                          }}
-                        />
-                      </div>
-                    ))}
-                    {/* Infinite scroll sentinel */}
-                    {hasNextRequestsPage && (
-                      <div
-                        ref={requestsSentinelRef}
-                        className="py-4 text-center"
-                      >
-                        <Loader2 className="mx-auto h-4 w-4 animate-spin text-gray-400" />
-                      </div>
-                    )}
-                  </ScrollArea>
-                </CardContent>
-              </Card>
+          <TabsContent
+            value="reschedule"
+            className="h-full overflow-y-auto lg:overflow-hidden"
+          >
+            <div className="grid min-h-full grid-cols-12 gap-3 p-4 lg:h-full lg:min-h-0">
+              {/* Requests retain main's completion controls above the embedded coverage workflow. */}
+              <div
+                className="col-span-12 min-h-0 min-w-0 lg:col-span-3"
+                data-testid="reschedule-sidebar"
+              >
+                <ScrollArea className="h-[calc(100dvh-240px)]">
+                  <div className="min-w-0 space-y-3 pr-3">
+                    <Card data-testid="reschedule-requests-box">
+                      <CardHeader className="p-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <CardTitle className="text-sm">
+                            Reschedule Requests{" "}
+                            <span className="text-muted-foreground">
+                              ({rescheduleRequests.length})
+                            </span>
+                          </CardTitle>
+                          {isSelectingReschedules && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              disabled={
+                                selectedRescheduleRequests.length === 0 ||
+                                rescheduleSelectionDisabled
+                              }
+                              onClick={handleMarkRescheduleCompleted}
+                            >
+                              {completeRescheduleRequestMutation.isPending ? (
+                                <>
+                                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                                  Completing...
+                                </>
+                              ) : (
+                                "Mark as Completed"
+                              )}
+                            </Button>
+                          )}
+                        </div>
+                        <p className="text-xs text-muted-foreground">
+                          Select the requests you want to complete.
+                        </p>
+                      </CardHeader>
+                      <CardContent className="p-3 pt-0">
+                        <div className="min-w-0 space-y-4">
+                          <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-t pt-3">
+                            {isSelectingReschedules ? (
+                              <>
+                                <div className="flex items-center gap-2">
+                                  <Checkbox
+                                    id="select-all-reschedule-requests"
+                                    className="rounded-full"
+                                    checked={
+                                      allReschedulesSelected
+                                        ? true
+                                        : selectedRescheduleRequests.length > 0
+                                          ? "indeterminate"
+                                          : false
+                                    }
+                                    disabled={
+                                      eligibleRescheduleRequests.length === 0 ||
+                                      rescheduleSelectionDisabled
+                                    }
+                                    onCheckedChange={(checked) =>
+                                      setSelectedRescheduleRequestIds(
+                                        new Set(
+                                          checked === true
+                                            ? eligibleRescheduleRequests.map(
+                                                (request) => request.id,
+                                              )
+                                            : [],
+                                        ),
+                                      )
+                                    }
+                                  />
+                                  <label
+                                    htmlFor="select-all-reschedule-requests"
+                                    className="cursor-pointer text-xs font-medium"
+                                  >
+                                    Select all
+                                  </label>
+                                </div>
+                                <div className="flex items-center gap-2">
+                                  <span
+                                    aria-live="polite"
+                                    className="text-xs text-muted-foreground"
+                                  >
+                                    {selectedRescheduleRequests.length} selected
+                                  </span>
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="sm"
+                                    disabled={rescheduleSelectionDisabled}
+                                    onClick={() => {
+                                      if (completingReschedulesRef.current)
+                                        return;
+                                      setIsSelectingReschedules(false);
+                                      setSelectedRescheduleRequestIds(
+                                        new Set(),
+                                      );
+                                    }}
+                                  >
+                                    Cancel
+                                  </Button>
+                                </div>
+                              </>
+                            ) : (
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                disabled={
+                                  eligibleRescheduleRequests.length === 0 ||
+                                  rescheduleSelectionDisabled
+                                }
+                                onClick={() => setIsSelectingReschedules(true)}
+                              >
+                                Select
+                              </Button>
+                            )}
+                          </div>
+                          <div
+                            className="max-h-72 overflow-y-auto pr-1"
+                            data-testid="reschedule-request-list"
+                          >
+                            {rescheduleRequests?.map((request) => (
+                              <div
+                                key={request.id}
+                                className={`mb-2 flex items-center gap-2 rounded-lg p-1 transition-colors ${selectedRescheduleRequestIds.has(request.id) ? "bg-primary/10" : ""}`}
+                              >
+                                {isSelectingReschedules && (
+                                  <Checkbox
+                                    aria-label={`Select reschedule request for ${request.Learner?.name || "learner"}`}
+                                    className="rounded-full"
+                                    checked={selectedRescheduleRequestIds.has(
+                                      request.id,
+                                    )}
+                                    disabled={
+                                      request.status !== "pending" ||
+                                      rescheduleSelectionDisabled
+                                    }
+                                    onCheckedChange={(checked) =>
+                                      setSelectedRescheduleRequestIds(
+                                        (current) => {
+                                          const next = new Set(current);
+                                          if (checked === true)
+                                            next.add(request.id);
+                                          else next.delete(request.id);
+                                          return next;
+                                        },
+                                      )
+                                    }
+                                  />
+                                )}
+                                <div className="min-w-0 flex-1">
+                                  <LearnerInfoCard
+                                    learner={{
+                                      id: request.Learner?.id || "",
+                                      name: request.Learner?.name || "",
+                                      phone: request.Learner?.phone || "",
+                                      email: request.Learner?.email || "",
+                                      area: request.Learner?.area || "",
+                                      pick_up_location:
+                                        request.Learner?.pick_up_location,
+                                      pincode: request.Learner?.pincode,
+                                      signed_up: request.Learner?.signed_up,
+                                      created_at: request.Learner?.created_at,
+                                      address_lat: request.Learner?.address_lat,
+                                      address_lng: request.Learner?.address_lng,
+                                      preferred_start_date:
+                                        request.Learner?.preferred_start_date,
+                                      preferred_completion_days:
+                                        request.Learner
+                                          ?.preferred_completion_days,
+                                      prefers_two_hour_classes:
+                                        request.Learner
+                                          ?.prefers_two_hour_classes,
+                                      preferred_two_hour_days:
+                                        request?.Learner?.two_hour_days,
+                                      DL_test_date:
+                                        request.Learner?.DL_test_date,
+                                    }}
+                                    compact={true}
+                                    onClick={(learner) => {
+                                      handleRequestSelect(request);
+                                    }}
+                                  />
+                                </div>
+                              </div>
+                            ))}
+                            {/* Infinite scroll sentinel */}
+                            {hasNextRequestsPage && (
+                              <div
+                                ref={requestsSentinelRef}
+                                className="py-4 text-center"
+                              >
+                                <Loader2 className="mx-auto h-4 w-4 animate-spin text-gray-400" />
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </CardContent>
+                    </Card>
+                    {/* Its own box: Reschedule Requests and Trainer Reallocation are separate workflows. */}
+                    <TrainerReallocationSidebar
+                      detailTarget={affectedDetailTarget}
+                      onDetailOpenChange={setAffectedDetailOpen}
+                      detailResetKey={affectedDetailResetKey}
+                    />
+                  </div>
+                </ScrollArea>
+              </div>
 
-              {/* Schedule Creation */}
-              <Card className="md:col-span-10">
+              <div
+                ref={setAffectedDetailTarget}
+                data-testid="affected-learner-detail-pane"
+                role="region"
+                aria-label="Trainer reallocation learner details"
+                className={
+                  affectedDetailOpen
+                    ? "col-span-12 min-h-0 min-w-0 overflow-y-auto lg:col-span-9"
+                    : "hidden"
+                }
+              />
+              {/* Keep request state intact while coverage uses the detail column. */}
+              <Card
+                className={
+                  affectedDetailOpen
+                    ? "hidden"
+                    : "col-span-12 min-w-0 lg:col-span-9"
+                }
+                data-testid="reschedule-request-detail"
+              >
                 <CardHeader className="p-3">
                   <CardTitle className="text-sm">
                     {selectedRequest
@@ -2079,7 +2519,7 @@ export const LearnerSchedulesManager = ({
       // reassigning a class here left that panel showing a stale class list
       // or a stale date/time until its own 20s poll happened to catch up.
       void Promise.all(
-        schedulingQueryKeys.map((key) =>
+        [...schedulingQueryKeys, "scheduling-request-stats"].map((key) =>
           queryClient.invalidateQueries({ queryKey: [key] }),
         ),
       );

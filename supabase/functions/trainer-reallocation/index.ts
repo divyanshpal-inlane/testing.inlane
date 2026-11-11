@@ -2,18 +2,19 @@
 // import graph when the global map opens several instructor workers.
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.47.10?target=denonext&bundle";
 
+import { loadReassignmentDetails } from "./reassignment-details.ts";
 import {
-  canUseTrainerCoverage,
-  trainerCoveragePermissions,
-} from "../_shared/trainer-coverage-permissions.ts";
-import { escalationQueueReply } from "./escalation-queue.ts";
-import { afterCommittedReassignment } from "./reassignment-notifications.ts";
+  NotificationRequestError,
+  sendReassignmentNotifications,
+} from "./reassignment-notifications.ts";
 import {
   affectedLearners,
   buildCoverageProgress,
+  findAllInstructorReplacements,
   findOverrideReplacements,
-  findReplacements,
   findRescheduleReplacements,
+  formatReassignmentReason,
+  hasAssignableSlot,
   isOpenNoReplacementCase,
   istTodayISO,
 } from "./rules.generated.mjs";
@@ -44,7 +45,8 @@ const uuid = (v: unknown): v is string =>
 const env = (key: string) =>
   Deno.env.get(key) || Deno.env.get(`MY_${key}`) || "";
 
-// Resolving an existing "No Replacement Found" escalation. These actions only
+// Resolving an existing "No Replacement Found" case. Legacy action names below
+// are kept for compatibility with the manual resolution workflow. These actions only
 // ever UPDATE that escalation's case (through the same RPCs the rest of the
 // feature uses); none can create one, so a class never gains a second open case.
 const ESCALATION_ACTIONS = [
@@ -65,42 +67,87 @@ const IDENTITY_KEYS = [
   "status",
 ] as const;
 
-// Display-only: attach each already-ranked candidate's registered
-// `Instructor.address`. Eligibility, status filtering, distance and ordering
-// are decided entirely by findReplacements() before this runs; this read-only
-// lookup never adds, drops or reorders a candidate. A failed lookup degrades
-// to "address not recorded" rather than failing a valid search.
+// Display-only: attach each listed instructor's registered `Instructor.address`
+// and `areas` (the picker label). Eligibility, distance and ordering are decided
+// entirely by the search before this runs; this read-only lookup never adds,
+// drops or reorders a candidate. A broad search lists the whole roster, so ids
+// are read in batches of 60 to keep each request small. A failed lookup degrades
+// to "not recorded" rather than failing a valid search.
 async function withAddresses<T extends { candidates: { id: string }[] }>(
   service: ReturnType<typeof createClient>,
   ranked: T,
 ): Promise<
   Omit<T, "candidates"> & {
-    candidates: (T["candidates"][number] & { address: string | null })[];
+    candidates: (T["candidates"][number] & {
+      address: string | null;
+      areas: string[];
+    })[];
   }
 > {
-  const addresses = new Map<string, string>();
-  if (ranked.candidates.length) {
+  const details = new Map<string, { address: string; areas: string[] }>();
+  const ids = ranked.candidates.map((c) => c.id);
+  for (let offset = 0; offset < ids.length; offset += 60) {
     const { data, error } = await service
       .from("Instructor")
-      .select("id_instructor,address")
-      .in(
-        "id_instructor",
-        ranked.candidates.map((c) => c.id),
-      );
-    if (error) console.error("Instructor address lookup failed", error);
+      .select("id_instructor,address,areas")
+      .in("id_instructor", ids.slice(offset, offset + 60));
+    if (error) {
+      console.error("Instructor address lookup failed", error);
+      continue;
+    }
     for (const row of data ?? []) {
-      const address = typeof row.address === "string" ? row.address.trim() : "";
-      if (address) addresses.set(row.id_instructor, address);
+      details.set(row.id_instructor, {
+        address: typeof row.address === "string" ? row.address.trim() : "",
+        areas: Array.isArray(row.areas)
+          ? row.areas
+              .filter((a: unknown): a is string => typeof a === "string")
+              .map((a: string) => a.trim())
+              .filter(Boolean)
+          : [],
+      });
     }
   }
   return {
     ...ranked,
     candidates: ranked.candidates.map((c) => ({
       ...c,
-      address: addresses.get(c.id) ?? null,
+      address: details.get(c.id)?.address || null,
+      areas: details.get(c.id)?.areas ?? [],
     })),
   };
 }
+
+// The assignment backend re-validates every save and refuses with a short code.
+// Show Operations what that code means instead of the raw text. The code is
+// returned too, and nothing here bypasses or relaxes the backend's decision.
+const REFUSAL_REASONS: Record<string, string> = {
+  trainer_unavailable:
+    "The instructor is not available at this time: not confirmed active for the whole class (inactive or on break), on approved leave, or blocked by a calendar event.",
+  no_available_slot:
+    "The instructor has no free time for the whole class: another class, the travel buffer or the working hours get in the way.",
+  trainer_capacity_full: "The instructor has reached their daily class limit.",
+  customer_timing_mismatch:
+    "This time clashes with the learner's availability, another of their classes, or the consecutive / two-hour class rules.",
+  customer_preference_mismatch:
+    "A mandatory learner requirement is not met (for example instructor gender), or this is a company-backup instructor, who is assigned by Operations only.",
+  location_outside_service_area:
+    "The learner's pickup location is outside this instructor's verified service area, which this type of assignment requires.",
+  vehicle_mismatch:
+    "This type of assignment requires a matching vehicle: the instructor has no car details, or their transmission differs from the learner's requirement.",
+  language_mismatch:
+    "This type of assignment requires a shared language, and this instructor does not speak the learner's requested language.",
+  payment_operational_hold:
+    "The class or learner is on a payment or operational hold.",
+};
+const refusalOf = (message: string) => {
+  const code =
+    /(?:Replacement unavailable|Assignment validation failed): ([a-z_]+)/.exec(
+      message,
+    )?.[1];
+  return code && REFUSAL_REASONS[code]
+    ? { code, message: REFUSAL_REASONS[code] }
+    : null;
+};
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return response({});
@@ -108,19 +155,6 @@ Deno.serve(async (req) => {
     return response({ error: "Method not allowed" }, 405);
   try {
     const url = env("SUPABASE_URL");
-    // Internal pg_cron/pg_net delivery only. Human routes retain ALL of their
-    // existing auth/Operations/Phase-3.1 checks below. No browser role claim is
-    // accepted in place of the exact existing service credential.
-    if (req.headers.get("X-Trainer-Escalation-Job") === "1") {
-      const { escalationJobRequest } = await import(
-        "./escalation-notifications.ts"
-      );
-      const serviceKey = env("SUPABASE_SERVICE_ROLE_KEY");
-      const service = createClient(url, serviceKey, {
-        auth: { persistSession: false, autoRefreshToken: false },
-      });
-      return escalationJobRequest(req, serviceKey, service);
-    }
     const caller = createClient(url, env("SUPABASE_ANON_KEY"), {
       global: {
         headers: { Authorization: req.headers.get("Authorization") ?? "" },
@@ -148,7 +182,7 @@ Deno.serve(async (req) => {
     if (permissionError) throw permissionError;
     if (permitted !== true)
       return response({ error: "Admin/Support access required" }, 403);
-    // Searches may persist one idempotent escalation, never an assignment.
+    // Searches may persist one idempotent No Replacement case, never an assignment.
     if (
       [
         "assign",
@@ -168,39 +202,28 @@ Deno.serve(async (req) => {
     const service = createClient(url, env("SUPABASE_SERVICE_ROLE_KEY"), {
       auth: { persistSession: false, autoRefreshToken: false },
     });
-    const coveragePermissions = await trainerCoveragePermissions(
-      service,
-      auth.user,
-    );
-    if (!canUseTrainerCoverage(coveragePermissions, input.action))
-      return response({ error: "Trainer Coverage permission required" }, 403);
-    if (["escalationQueue", "escalationCase"].includes(input.action)) {
-      const reply = await escalationQueueReply(
-        input,
-        async (params) => {
-          const { data, error } = await service.rpc(
-            "trainer_coverage_escalation_queue",
-            params,
-          );
-          if (error) throw error;
-          return data;
-        },
-        async (scheduleId) => {
-          const { data, error } = await service.rpc(
-            "get_trainer_reallocation_context",
-            {
-              p_schedule_id: scheduleId,
-              p_today: istTodayISO(),
-            },
-          );
-          if (error) throw error;
-          return data;
-        },
-      );
-      const result = response(reply.body, reply.status);
-      result.headers.set("Cache-Control", "no-store");
-      result.headers.set("Vary", "Authorization");
-      return result;
+    // Manual WhatsApp notification for ONE reallocated class. Assignment never
+    // sends; this is the only path that delivers the reassignment messages.
+    if (input.action === "sendReassignmentNotifications") {
+      if (
+        !Number.isSafeInteger(input.scheduleId) ||
+        input.scheduleId < 1 ||
+        (input.eventId !== undefined && !uuid(input.eventId))
+      )
+        return response({ error: "Invalid class or notification record" }, 400);
+      try {
+        return response(
+          await sendReassignmentNotifications(service, {
+            scheduleId: input.scheduleId,
+            eventId: input.eventId,
+            actorId: auth.user.id,
+          }),
+        );
+      } catch (error) {
+        if (error instanceof NotificationRequestError)
+          return response({ error: error.message }, error.status);
+        throw error;
+      }
     }
     const affected = async (instructorId: string) => {
       const { data, error } = await service.rpc(
@@ -216,6 +239,11 @@ Deno.serve(async (req) => {
         data as ReallocationProgress,
       );
       const learners = [];
+      // Per-class audit facts (reason, responsible party, notifications).
+      const details = await loadReassignmentDetails(
+        service,
+        result.learners.flatMap((item) => item.reallocatedClasses ?? []),
+      );
       for (const item of result.learners) {
         // Discovery/progress are read-only; only committed records drive status.
         const l = item.learner;
@@ -223,6 +251,7 @@ Deno.serve(async (req) => {
           ...item,
           reallocatedClasses: item.reallocatedClasses?.map((e) => ({
             ...e,
+            details: details.get(e.schedule_id) ?? null,
             schedule: {
               id: e.schedule.id,
               learner_id: e.schedule.learner_id,
@@ -275,9 +304,6 @@ Deno.serve(async (req) => {
       const i = result.instructor;
       return {
         learners,
-        // Canonical SQL projection already applies class/payment/current-state
-        // guards. Do not reimplement the six conditions or SLA in the Edge/UI.
-        stuck: data.coverage.stuck,
         cases: (data.coverage.cases ?? []).map(
           (c: Record<string, unknown>) => ({
             id: c.id,
@@ -496,16 +522,6 @@ Deno.serve(async (req) => {
           },
         );
         if (error) throw error;
-        await afterCommittedReassignment(service, {
-          result: data,
-          resultKind: "case",
-          scheduleId: input.scheduleId,
-          learnerId: context.schedule.learner_id,
-          previousInstructorId: context.schedule.instructor_id,
-          instructorId: candidate.id,
-          actorId: auth.user.id,
-          slot: context.schedule,
-        });
         return response({
           id: data?.id,
           schedule_id: data?.schedule_id,
@@ -541,20 +557,33 @@ ${note}`,
         p_fingerprint: snapshot.fingerprint,
       });
       if (error) throw error;
-      await afterCommittedReassignment(service, {
-        result: data,
-        resultKind: "event",
-        scheduleId: input.scheduleId,
-        learnerId: context.schedule.learner_id,
-        previousInstructorId: context.schedule.instructor_id,
-        instructorId: candidate.id,
-        actorId: auth.user.id,
-        slot,
-      });
       return response(data);
     }
-    const ranked = findReplacements(context);
+    // EVERY active, non-backup instructor (no service-area / vehicle /
+    // transmission / language exclusion, no early stop at a radius stage),
+    // merged once per instructor with the unchanged class time. Instructors who
+    // cannot take the class are listed with their reasons and NO slots. Commit
+    // validation below uses this same fresh result, so only an interval that is
+    // currently valid can be assigned.
+    const ranked = findAllInstructorReplacements(context);
     if (input.action === "reschedule") {
+      // Structured reason (code + responsible party + optional context). The
+      // free-text `reason` remains for bulk reallocation.
+      let auditReason: string | null = null;
+      if (input.changeReason !== undefined) {
+        const { data: catalog, error: catalogError } = await service
+          .from("cancel_reasons")
+          .select("code")
+          .eq("active", true)
+          .eq("category", "reassignment");
+        if (catalogError) throw catalogError;
+        const formatted = formatReassignmentReason(
+          input.changeReason,
+          new Set((catalog ?? []).map((row: { code: string }) => row.code)),
+        );
+        if (!formatted.ok) return response({ error: formatted.error }, 400);
+        auditReason = formatted.text;
+      }
       if (!actionable)
         return response(
           {
@@ -565,14 +594,17 @@ ${note}`,
         );
       if (
         !uuid(input.replacementId) ||
-        typeof input.reason !== "string" ||
-        !input.reason.trim() ||
-        input.reason.trim().length > 480
+        (auditReason === null &&
+          (typeof input.reason !== "string" ||
+            !input.reason.trim() ||
+            input.reason.trim().length > 480))
       )
         return response(
           {
             error:
-              "Select an instructor and enter a reason (1–480 characters).",
+              auditReason === null
+                ? "Select an instructor and enter a reason (1–480 characters)."
+                : "Select an instructor.",
           },
           400,
         );
@@ -619,35 +651,44 @@ ${note}`,
           },
           409,
         );
-      const { data, error } = await service.rpc("assign_trainer_slot", {
+      const assignment = {
         p_schedule_id: input.scheduleId,
         p_replacement_id: input.replacementId,
         p_date: slot.date,
         p_start: slot.start_time,
         p_end: slot.end_time,
-        p_reason: `trainer_unavailable\n${input.reason.trim()}`,
+        p_reason: auditReason ?? `trainer_unavailable\n${input.reason.trim()}`,
         p_actor: auth.user.id,
         p_today: istTodayISO(),
         p_fingerprint: snapshot.fingerprint,
-      });
+      };
+      // The standard assignment is validated by the database at the AFFECTED class
+      // time (confirmed active for the whole class, no overlapping approved leave) and
+      // without a service-area / vehicle / transmission / language blocker. Every
+      // scheduling check, payment, company-backup and gender rule still runs, on a
+      // fresh snapshot. Only this RPC does that; Manual Recovery keeps calling
+      // assign_trainer_slot directly and is validated exactly as before.
+      let { data, error } = await service.rpc(
+        "assign_trainer_slot_standard",
+        assignment,
+      );
+      // A database that does not have assign_trainer_slot_standard yet: fall back to
+      // the strict validation assign_trainer_slot always applied. Never to anything
+      // weaker than that.
+      if (schemaNotReady(error))
+        ({ data, error } = await service.rpc(
+          "assign_trainer_slot",
+          assignment,
+        ));
       if (error) throw error;
-      await afterCommittedReassignment(service, {
-        result: data,
-        resultKind: "event",
-        scheduleId: input.scheduleId,
-        learnerId: context.schedule.learner_id,
-        previousInstructorId: context.schedule.instructor_id,
-        instructorId: input.replacementId,
-        actorId: auth.user.id,
-        slot,
-      });
       return response(data);
     }
     if (
       actionable &&
       ranked.marketSearchComplete === true &&
       ranked.stage === "service-area" &&
-      !ranked.candidates.length
+      // Listing an instructor is not assigning one: only a real slot counts.
+      !ranked.candidates.some(hasAssignableSlot)
     ) {
       const { data: escalation, error } = await service.rpc(
         "mark_trainer_no_replacement",
@@ -674,13 +715,16 @@ ${note}`,
         503,
       );
     const code = (error as { code?: string })?.code;
+    const message =
+      error instanceof Error
+        ? error.message
+        : ((error as { message?: string })?.message ??
+          "Trainer reallocation request failed");
+    const refusal = refusalOf(message);
     return response(
       {
-        error:
-          error instanceof Error
-            ? error.message
-            : ((error as { message?: string })?.message ??
-              "Trainer reallocation request failed"),
+        error: refusal?.message ?? message,
+        ...(refusal ? { reason: refusal.code } : {}),
       },
       code === "42501" ? 403 : 409,
     );

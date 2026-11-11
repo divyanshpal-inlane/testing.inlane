@@ -156,7 +156,7 @@ try {
   // seeds, and the dumped coverage functions already require it.
   sql(
     sandbox.db,
-    `INSERT INTO app_settings(key,value) VALUES('trainer_coverage','{"stuck_risk_window_hours":36,"stuck_no_class_threshold_days":5,"reallocation_sla_hours":24,"reschedule_search_window_days":7,"repeated_reschedule_trigger":3,"trainer_caused_miss_trigger":1}') ON CONFLICT(key) DO UPDATE SET value=excluded.value;`,
+    `INSERT INTO app_settings(key,value) VALUES('trainer_coverage','{"stuck_risk_window_hours":36,"stuck_no_class_threshold_days":5,"reschedule_search_window_days":7,"repeated_reschedule_trigger":3,"trainer_caused_miss_trigger":1}') ON CONFLICT(key) DO UPDATE SET value=excluded.value;`,
   );
   // Same installed-metadata reconstruction as operations-db.mjs, so this test is
   // repeatable whether or not the coverage operations migrations are installed.
@@ -164,6 +164,8 @@ try {
     sandbox.db,
     `DO $r$ DECLARE d text; BEGIN
  d:=pg_get_functiondef('public.get_trainer_coverage(uuid)'::regprocedure);
+ -- An installed schema may still embed the retired 'stuck' projection (the
+ -- revised migration has none): strip it if present, no-op otherwise.
  d:=replace(d,$stuck$'cases',public.trainer_coverage_case_status(payload->'cases'),'stuck',public.trainer_coverage_stuck(p_instructor_id))$stuck$,$bare$'cases',public.trainer_coverage_case_status(payload->'cases'))$bare$);
  d:=replace(d,$new$'detection_signals',public.trainer_coverage_signals(p_instructor_id),'cases',public.trainer_coverage_case_status(payload->'cases'),'coverage_config',(SELECT value FROM public.app_settings WHERE key='trainer_coverage'))$new$,$old$'detection_signals',public.trainer_coverage_signals(p_instructor_id))$old$);
  d:=replace(d,$new$'detection_signals',public.trainer_coverage_signals(p_instructor_id),'cases',public.trainer_coverage_case_status(payload->'cases'))$new$,$old$'detection_signals',public.trainer_coverage_signals(p_instructor_id))$old$); EXECUTE d;

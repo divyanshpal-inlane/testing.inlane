@@ -61,7 +61,7 @@ const progress = () => {
 const counts = () => {
   const { view } = progress();
   const rows = rules.coverageQueueRows([view]);
-  return ["affected", "pending", "reallocated", "stuck", "no_replacement"].map(
+  return ["affected", "pending", "reallocated", "no_replacement"].map(
     (view) =>
       new Set(
         rows
@@ -115,13 +115,13 @@ try {
       sandbox.db,
       `BEGIN; ${readFileSync("supabase/migrations/20261021120000_reconcile_reactivated_trainer_coverage.sql", "utf8")} COMMIT;`,
     );
-  // See stuck-sla-db.mjs: schema-only clone lacks the trainer_coverage
+  // See detection-db.mjs: schema-only clone lacks the trainer_coverage
   // app_settings row that 20261021140000_phase1_stuck_and_sla.sql seeds;
   // get_trainer_reallocation_progress -> get_trainer_coverage ->
   // trainer_coverage_signals now requires it unconditionally.
   sql(
     sandbox.db,
-    `INSERT INTO app_settings(key,value) VALUES('trainer_coverage','{"stuck_risk_window_hours":36,"stuck_no_class_threshold_days":5,"reallocation_sla_hours":24,"reschedule_search_window_days":7,"repeated_reschedule_trigger":3,"trainer_caused_miss_trigger":1}') ON CONFLICT(key) DO UPDATE SET value=excluded.value;`,
+    `INSERT INTO app_settings(key,value) VALUES('trainer_coverage','{"stuck_risk_window_hours":36,"stuck_no_class_threshold_days":5,"reschedule_search_window_days":7,"repeated_reschedule_trigger":3,"trainer_caused_miss_trigger":1}') ON CONFLICT(key) DO UPDATE SET value=excluded.value;`,
   );
   sql(
     sandbox.db,
@@ -157,7 +157,7 @@ try {
     );
     check(`${status} admits the pending class and its saved escalation`, () => {
       assert.equal(progress().view.learners[0].coverageStatus, "pending");
-      assert.equal(counts()[4], 1);
+      assert.equal(counts()[3], 1);
     });
     const unchanged = historyHashes();
     sql(
@@ -165,9 +165,9 @@ try {
       `UPDATE "Instructor" SET status='active',enabled=true WHERE id_instructor='${source}';`,
     );
     check(
-      `${status} -> active removes unfinished classes from all five counts without rewriting them`,
+      `${status} -> active removes unfinished classes from all four counts without rewriting them`,
       () => {
-        assert.deepEqual(counts(), [0, 0, 0, 0, 0]);
+        assert.deepEqual(counts(), [0, 0, 0, 0]);
         assert.deepEqual(progress().data.coverage.detection_signals, []);
         assert.deepEqual(historyHashes(), unchanged);
         assert.equal(rules.findReplacements(context(100)).candidates.length, 0);
@@ -261,7 +261,7 @@ try {
         [101],
       );
       assert.equal(row.schedules[0].instructor_id, replacement);
-      assert.deepEqual(counts(), [1, 0, 1, 0, 0]);
+      assert.deepEqual(counts(), [1, 0, 1, 0]);
       assert.deepEqual(historyHashes(), unchanged);
     },
   );

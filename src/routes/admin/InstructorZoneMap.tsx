@@ -27,28 +27,16 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
 import NotificationHistoryDialog from "@/components/admin/NotificationHistoryDialog";
-import BreachedSlaPanel from "@/components/instructor-zones/BreachedSlaPanel";
-import BulkReallocationWorkspace from "@/components/instructor-zones/BulkReallocationWorkspace";
 import {
   DistanceMeasure,
   type MeasureFrom,
 } from "@/components/instructor-zones/DistanceMeasure";
-import EscalationQueuePanel from "@/components/instructor-zones/EscalationQueuePanel";
 import { MAP_PANEL_CLASS } from "@/components/instructor-zones/mapPanel";
 import { ServiceAreaEditor } from "@/components/instructor-zones/ServiceAreaEditor";
 import { drawServiceAreaMask } from "@/components/instructor-zones/serviceAreaMask";
-import TrainerCoveragePermissionGate, {
-  useTrainerCoveragePermissions,
-} from "@/components/instructor-zones/TrainerCoveragePermissionGate";
-import TrainerReallocationPanel, {
-  type CoverageVisualization,
-  fetchAffectedLearners,
-  TRAINER_LEARNER_VIEWS,
-  type TrainerLearnerView,
-} from "@/components/instructor-zones/TrainerReallocationPanel";
 import type { ZoneCoordinate } from "@/components/instructor-zones/types";
+import { useInstructorRoster } from "@/components/instructor-zones/useInstructorRoster";
 import { usePlacesAutocomplete } from "@/components/instructor-zones/usePlacesAutocomplete";
-import { useTrainerCoverage } from "@/components/instructor-zones/useTrainerCoverage";
 import {
   arraysEqual,
   closeRing,
@@ -74,8 +62,8 @@ import {
   INSTRUCTOR_STATUSES,
   type InstructorStatus,
   instructorStatusMeta,
-  resolveInstructorStatus,
 } from "@/constants/instructorStatus";
+import { useAuth } from "@/context/auth-context";
 import { isCompanyInstructor } from "@/lib/sales-dashboard/company-instructors";
 import { pointInPolygon } from "@/lib/sales-dashboard/kml";
 import {
@@ -86,37 +74,23 @@ import {
   invalidateDbZoneCache,
   updateZoneById,
 } from "@/lib/sales-dashboard/zones-db";
-import { supabase } from "@/lib/supabaseClient";
-import {
-  countCoverageLearners,
-  matchesTrainerQuery,
-} from "@/lib/trainer-reallocation/queue";
-import {
-  type AffectedResponse,
-  isReallocationSource,
-  learnerPoint,
-} from "@/lib/trainer-reallocation/rules";
+import { matchesTrainerQuery } from "@/lib/trainer-reallocation/queue";
 import { cn } from "@/lib/utils";
 import { googleMapsLoader } from "@/utils/googleMaps";
+
+// Suspended/Offboarded instructors are managed in Schedule Management's
+// overview, not on this map. Their records and saved zones remain intact.
+const MAP_INSTRUCTOR_STATUSES = INSTRUCTOR_STATUSES.filter(
+  ({ value }) => value !== "suspended" && value !== "offboarded",
+);
+const isMapInstructorStatus = (status: InstructorStatus | undefined) =>
+  MAP_INSTRUCTOR_STATUSES.some(({ value }) => value === (status ?? "active"));
 
 const FALLBACK_CENTER: ZoneCoordinate = { lat: 12.9716, lng: 77.5946 };
 const DEFAULT_ZOOM = 11;
 const SELECTED_STROKE = "#ea580c";
 const SELECTED_FILL = "#f97316";
 const MARKER_RADIUS_METERS = 130;
-// Active sources may qualify through approved leave OR Phase 0 pair signals.
-// Check response status too: a stale Inactive response is not proof.
-const hasDetectedAffectedClasses = (
-  data: AffectedResponse | undefined,
-  id: string | null,
-) =>
-  !!id &&
-  data?.instructor.id_instructor === id &&
-  resolveInstructorStatus(data.instructor) === "active" &&
-  data.learners.some(
-    (item) =>
-      item.coverageStatus !== "reallocated" && item.schedules.length > 0,
-  );
 /** Stroke/fill for the polygon while it is being reshaped in place. */
 const EDITING_STROKE = "#16a34a";
 const EDITING_FILL = "#16a34a";
@@ -177,29 +151,6 @@ function colorFor(instructorId: string): string {
   return PALETTE[h % PALETTE.length];
 }
 
-/**
- * Coerces a legacy `Instructor.latitude/longitude` pair into a coordinate.
- *
- * Returns null unless BOTH values are finite numbers inside valid lat/lng
- * ranges. These columns predate validation, so a single bad row would
- * otherwise throw inside the Maps API rather than being skipped.
- */
-function toZoneCoordinate(lat: unknown, lng: unknown): ZoneCoordinate | null {
-  if (typeof lat !== "number" || typeof lng !== "number") return null;
-  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
-  if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return null;
-  return { lat, lng };
-}
-
-interface RosterRow {
-  id_instructor: string;
-  name: string;
-  latitude: unknown;
-  longitude: unknown;
-  status: unknown;
-  enabled: unknown;
-}
-
 function ringsEqual(
   a: ZoneCoordinate[] | null,
   b: ZoneCoordinate[] | null,
@@ -255,6 +206,7 @@ function ZoneStatusTag({ status }: { status?: InstructorStatus }) {
 }
 
 export default function InstructorZoneMap() {
+  const { user } = useAuth();
   const navigate = useNavigate();
   const { toast } = useToast();
   const queryClient = useQueryClient();
@@ -271,10 +223,11 @@ export default function InstructorZoneMap() {
   const [showNonService, setShowNonService] = useState(true);
 
   /**
-   * Which instructor statuses are SHOWN, as three independent toggles.
+   * Which instructor statuses are SHOWN, as independent toggles.
    *
-   * All three start on, so the sidebar and map list every Instructor out of the
-   * box. Turning one off removes that status from the sidebar lists AND from the
+   * Active starts on; On Break and Inactive can be revealed with their toggles.
+   * Suspended and Offboarded are not offered here. Turning a status off removes
+   * it from the sidebar lists AND from the
    * drawn overlays, so an admin can answer "show me only who is available right
    * now" without the on-break outlines getting in the way.
    *
@@ -282,25 +235,28 @@ export default function InstructorZoneMap() {
    * next to the rough toggle, because the zone memos below read it and `useState`
    * results are in the temporal dead zone until their line executes.
    *
-   * Inactive instructors are now a normal view filter: their polygons ARE drawn
-   * (and their rows listed) unless "Inactive" is switched off. This is a
+   * Inactive instructors are a normal view filter: their polygons are drawn
+   * (and their rows listed) when "Inactive" is switched on. This is a
    * display concern only — inactive instructors are still excluded from sales
    * and customer booking by the availability engine, independent of anything
    * toggled here.
    */
+  // Keep the complete canonical record and main's active-only initial view.
+  // Only the three operational map statuses have visibility switches.
   const [statusFilter, setStatusFilter] = useState<
     Record<InstructorStatus, boolean>
   >({
     active: true,
-    on_break: true,
-    inactive: true,
-    suspended: true,
-    offboarded: true,
+    on_break: false,
+    inactive: false,
+    suspended: false,
+    offboarded: false,
   });
 
   /** True when this instructor's status is currently visible to the admin. */
   const statusVisible = useCallback(
-    (status: InstructorStatus | undefined) => statusFilter[status ?? "active"],
+    (status: InstructorStatus | undefined) =>
+      isMapInstructorStatus(status) && statusFilter[status ?? "active"],
     [statusFilter],
   );
 
@@ -348,104 +304,13 @@ export default function InstructorZoneMap() {
     void queryClient.invalidateQueries({ queryKey: ["service-area-layer"] });
   }, [queryClient]);
 
-  const {
-    data: instructors = [],
-    isLoading: rosterLoading,
-    error: rosterError,
-    refetch: refetchRoster,
-  } = useQuery({
-    queryKey: ["instructor-zone-roster"],
-    refetchInterval: 20000,
-    queryFn: async (): Promise<
-      {
-        id: string;
-        name: string;
-        company: boolean;
-        status: InstructorStatus;
-        lat: number | null;
-        lng: number | null;
-      }[]
-    > => {
-      // Deliberately not selecting `is_company_instructor`: until migration
-      // 20260929_100000 is applied PostgREST rejects the whole select. The name
-      // list in company-instructors.ts covers the pre-migration case.
-      //
-      // latitude/longitude are safe to select — they predate this feature and
-      // are already read by the booking engine's haversine fallback. They are
-      // the instructor's RESIDENCE, which is a real address and is frequently
-      // outside the service polygon it sits beside; they are never used to
-      // derive or centre that polygon. They are nullable, so an instructor
-      // without them still loads; toZoneCoordinate just drops those from the
-      // marker layer.
-      //
-      // status/enabled drive the active / on-break / inactive behaviour below.
-      const { data, error } = await supabase
-        .from("Instructor")
-        .select("id_instructor, name, latitude, longitude, status, enabled");
-      if (error) throw error;
-      return (
-        (data ?? [])
-          .map((r) => r as unknown as RosterRow)
-          .filter((r) => typeof r.id_instructor === "string")
-          .map((r) => ({
-            r,
-            status: resolveInstructorStatus({
-              status: typeof r.status === "string" ? r.status : null,
-              enabled: typeof r.enabled === "boolean" ? r.enabled : null,
-            }),
-            point: toZoneCoordinate(r.latitude, r.longitude),
-          }))
-          // Every instructor is listed, whatever their status: Ops needs to see
-          // that an inactive person still HAS a drawn area (so they can judge
-          // what reactivating them would restore), and that an on-break person's
-          // boundary is intact before it comes back into service. What their
-          // status changes is the DRAWING, further down — an inactive polygon is
-          // withheld from the map entirely and an on-break one is outline-only.
-          // Nothing is deleted either way, so flipping the status back restores
-          // the area exactly as it was. `enabled` is only consulted as a fallback
-          // for rows written before the status column existed.
-          .map(({ r, status, point }) => ({
-            id: r.id_instructor,
-            name: (r.name ?? "").trim() || "Unnamed",
-            company: isCompanyInstructor(r.name),
-            status,
-            lat: point?.lat ?? null,
-            lng: point?.lng ?? null,
-          }))
-          .sort((a, b) => a.name.localeCompare(b.name))
-      );
-    },
-  });
-
-  // Global learner views use the entire roster, never the map's status/name/
-  // rough filters. The existing endpoint discovers approved leave for Active
-  // instructors too; a status-only client filter would silently miss them.
-  const coverageInstructorIds = useMemo(
-    () => instructors.map((i) => i.id),
-    [instructors],
-  );
-  // One shared read/polling owner for counts and every learner panel. Never
-  // display a partial roster's total as a complete learner count.
-  const coverageAccess = useTrainerCoveragePermissions();
-  // No coverage reads/polling (including cached class searches) before access.
-  const learnerCoverage = useTrainerCoverage(
-    coverageAccess.canView ? coverageInstructorIds : [],
-  );
-  const coverageRows = learnerCoverage.rows;
-  const learnerCountsReady =
-    !rosterLoading &&
-    !rosterError &&
-    !learnerCoverage.isDiscoveryLoading &&
-    !learnerCoverage.discoveryError;
-  const learnerCounts = useMemo(
+  const { data: instructors = [] } = useInstructorRoster();
+  const mapRoster = useMemo(
     () =>
-      Object.fromEntries(
-        TRAINER_LEARNER_VIEWS.map(({ value }) => [
-          value,
-          countCoverageLearners(coverageRows, value),
-        ]),
+      instructors.filter((instructor) =>
+        isMapInstructorStatus(instructor.status),
       ),
-    [coverageRows],
+    [instructors],
   );
 
   /** Instructor id -> resolved status, for polygon/marker styling. */
@@ -495,9 +360,9 @@ export default function InstructorZoneMap() {
    * verified polygon stayed on screen alongside the rough ones. Filtering to
    * exactly one kind is what makes it legible for the Ops review it exists for.
    *
-   * The canonical statusFilter gates ALL visibility (including Suspended and
-   * Offboarded). All statuses default ON; stored polygons are retained. Toggling
-   * "Inactive" off hides them — this is the explicit control the user requested.
+   * The status filter gates visibility for Active, On Break and Inactive.
+   * Suspended and Offboarded are always hidden here; their stored polygons
+   * remain available to metadata/editing code and are never deleted.
    */
   const zones = useMemo(
     () =>
@@ -577,8 +442,12 @@ export default function InstructorZoneMap() {
    * currently on screen.
    */
   const roughCount = useMemo(
-    () => allRosterZones.filter((z) => z.isRough).length,
-    [allRosterZones],
+    () =>
+      allRosterZones.filter(
+        (z) =>
+          z.isRough && isMapInstructorStatus(statusById.get(z.instructorId)),
+      ).length,
+    [allRosterZones, statusById],
   );
 
   /** Instructors with no usable lat/lng — drives the marker-mode hint. */
@@ -790,32 +659,6 @@ export default function InstructorZoneMap() {
 
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [coverageId, setCoverageId] = useState<string | null>(null);
-  const [coverageGlobal, setCoverageGlobal] = useState(false);
-  // Breached SLA is its own Support report (case-level, not learner-level),
-  // so it is mutually exclusive with the coverage panel rather than one of
-  // its TrainerLearnerView tabs - see openLearnerView()/openBreachedSla().
-  const [showBreachedSla, setShowBreachedSla] = useState(false);
-  const [showEscalationQueue, setShowEscalationQueue] = useState(false);
-  const [bulkTrainer, setBulkTrainer] = useState<{
-    id: string;
-    name: string;
-  } | null>(null);
-  const [coverageEntry, setCoverageEntry] = useState<{
-    caseId: string;
-    learnerId: string;
-    scheduleId: number | null;
-  } | null>(null);
-  const [coverageView, setCoverageView] =
-    useState<TrainerLearnerView>("affected");
-  const [coverageReplacementId, setCoverageReplacementId] = useState<
-    string | null
-  >(null);
-  const [coverage, setCoverage] = useState<CoverageVisualization | null>(null);
-  const coverageCandidates = useMemo(
-    () => new Set(coverage?.candidateIds ?? []),
-    [coverage],
-  );
   const [showPolygons, setShowPolygons] = useState(true);
   const [showMarkers, setShowMarkers] = useState(true);
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -1164,20 +1007,8 @@ export default function InstructorZoneMap() {
         }
 
         const selected = z.instructorId === selectedId;
-        const color =
-          coverage?.learner && coverage.sourceId === z.instructorId
-            ? "#dc2626"
-            : coverageCandidates.has(z.instructorId)
-              ? "#16a34a"
-              : colorFor(z.instructorId);
-        const highlightColor =
-          coverage?.learner &&
-          (coverage.sourceId === z.instructorId ||
-            coverageCandidates.has(z.instructorId))
-            ? color
-            : selected
-              ? SELECTED_STROKE
-              : color;
+        const color = colorFor(z.instructorId);
+        const highlightColor = selected ? SELECTED_STROKE : color;
         const onBreak = statusById.get(z.instructorId) === "on_break";
         // Outline-only for both non-serviceable cases, and for different
         // reasons: a rough polygon has not been verified, and an on-break
@@ -1196,11 +1027,7 @@ export default function InstructorZoneMap() {
             map,
             strokeColor: highlightColor,
             strokeWeight: selected ? 3 : 2,
-            fillColor: coverage?.learner
-              ? highlightColor
-              : selected
-                ? SELECTED_FILL
-                : color,
+            fillColor: selected ? SELECTED_FILL : color,
             fillOpacity: outlineOnly ? 0 : selected ? 0.3 : 0.18,
             // Clickable so clicking a polygon in the map selects its sidebar
             // row, matching My Maps' two-way layer/map selection. `setMap(null)`
@@ -1265,11 +1092,7 @@ export default function InstructorZoneMap() {
             map,
             center: rosterPoint ?? centroidOf(z.ring),
             radius: MARKER_RADIUS_METERS,
-            fillColor: coverage?.learner
-              ? highlightColor
-              : selected
-                ? SELECTED_FILL
-                : color,
+            fillColor: selected ? SELECTED_FILL : color,
             // Hollow for the same outline-vs-filled distinction the polygons
             // use, so an on-break instructor reads as offline at a glance.
             fillOpacity: outlineOnly ? 0.15 : 0.95,
@@ -1288,47 +1111,8 @@ export default function InstructorZoneMap() {
           overlaysRef.current.set(z.instructorId, { polygon, marker, dash });
         }
       }
-      // An unavailable instructor without a drawn polygon (including a hidden
-      // rough boundary) can still show its residence, never invented coverage.
-      // Reuse the same Circle marker style and existing visibility controls.
-      const source = coverage?.learner
-        ? instructors.find((i) => i.id === coverage.sourceId)
-        : null;
-      const residence = source ? rosterPointById.get(source.id) : null;
-      if (
-        showMarkers &&
-        source &&
-        residence &&
-        !overlaysRef.current.has(source.id) &&
-        statusVisible(source.status) &&
-        !hiddenIds.has(source.id) &&
-        (!locationMatchedIds || locationMatchedIds.has(source.id))
-      ) {
-        const marker = new ML.Circle({
-          map,
-          center: residence,
-          radius: MARKER_RADIUS_METERS,
-          fillColor: "#dc2626",
-          fillOpacity: 0.95,
-          strokeColor: "#ffffff",
-          strokeWeight: 2,
-          zIndex: 4,
-        });
-        marker.addListener("click", () =>
-          measureOnRef.current
-            ? startMeasureRef.current(source.id)
-            : onSelectRef.current(source.id),
-        );
-        overlaysRef.current.set(source.id, {
-          marker,
-          polygon: null,
-          dash: null,
-        });
-      }
     }
   }, [
-    coverage,
-    coverageCandidates,
     instructors,
     statusVisible,
     mapInstance,
@@ -1891,7 +1675,7 @@ export default function InstructorZoneMap() {
          * so a name-keyed assertion can pass against the wrong person's row.
          */
         hiddenInactive: { instructorId: string; name: string }[];
-        /** Instructors the sidebar lists, whatever their status. */
+        /** Full roster metadata, including statuses excluded from the map UI. */
         roster: {
           instructorId: string;
           name: string;
@@ -2317,37 +2101,9 @@ export default function InstructorZoneMap() {
    * vehicle, languages). `zones-db` does not select it today, so the card reads
    * it defensively rather than pretending it is always present.
    */
-  const selectedIsCandidate =
-    !!selectedId && coverageCandidates.has(selectedId);
-  // Observe the same read-only discovery used by the counts; the shared hook
-  // above owns fetching and polling, including leave and Phase 0 pair signals.
-  const selectedCoverage = useQuery({
-    queryKey: ["trainer-coverage", selectedId],
-    queryFn: () => fetchAffectedLearners(selectedId!),
-    enabled: false,
-    retry: false,
-  });
-  // Subscribe to the panel's shared cache without making a second request. The
-  // original source must remain eligible when a green replacement is selected.
-  const coverageSourceId = coverage?.learner
-    ? coverage.queueSourceId
-    : coverageId;
-  const sourceCoverage = useQuery({
-    queryKey: ["trainer-coverage", coverageSourceId],
-    queryFn: () => fetchAffectedLearners(coverageSourceId!),
-    enabled: false,
-  });
-  const selectedHasDetectedClasses = hasDetectedAffectedClasses(
-    selectedCoverage.data,
-    selectedId,
-  );
-  const sourceCanReallocate =
-    !!coverageSourceId &&
-    (isReallocationSource({ status: statusById.get(coverageSourceId) }) ||
-      hasDetectedAffectedClasses(sourceCoverage.data, coverageSourceId));
-
   const selectedCard = useMemo(() => {
-    if (!selectedId) return null;
+    if (!selectedId || !isMapInstructorStatus(statusById.get(selectedId)))
+      return null;
     const zone = zoneByInstructor.get(selectedId);
     const roster = instructors.find((i) => i.id === selectedId);
     return {
@@ -2360,182 +2116,18 @@ export default function InstructorZoneMap() {
       zoneId: zone?.rowId ?? null,
       isCompany: isCompanyInstructor(zone?.name ?? roster?.name),
       status: statusById.get(selectedId),
-      canReallocate:
-        isReallocationSource({
-          status: statusById.get(selectedId),
-        }) ||
-        (!selectedIsCandidate && selectedHasDetectedClasses),
       description: (zone as { description?: string } | undefined)?.description,
       rosterLabel:
         roster?.lat != null && roster?.lng != null
           ? `${roster.lat.toFixed(4)}, ${roster.lng.toFixed(4)}`
           : null,
     };
-  }, [
-    selectedId,
-    zoneByInstructor,
-    instructors,
-    statusById,
-    selectedIsCandidate,
-    selectedHasDetectedClasses,
-  ]);
-
-  const openLearnerView = (view: TrainerLearnerView, instructorId?: string) => {
-    if (
-      !coverageAccess.canView ||
-      (view === "no_replacement" && !coverageAccess.canEscalate)
-    )
-      return;
-    if (editingId && dirty) {
-      toast({
-        title: "Save or discard polygon changes",
-        description: `Finish editing ${editingName} before opening learner views. Your unsaved area is still preserved.`,
-        variant: "destructive",
-      });
-      return;
-    }
-    if (serviceEditorOpen) return;
-    if (editingId) closeEditor();
-    setMeasureOn(false);
-    setMeasureFrom(null);
-    setShowBreachedSla(false);
-    setShowEscalationQueue(false);
-    setCoverageEntry(null);
-    setCoverageGlobal(!instructorId);
-    setCoverageView(view);
-    setCoverageId(instructorId ?? null);
-    setCoverageReplacementId(null);
-  };
-
-  const openBreachedSla = () => {
-    if (!coverageAccess.canView) return;
-    if (editingId && dirty) {
-      toast({
-        title: "Save or discard polygon changes",
-        description: `Finish editing ${editingName} before opening Breached SLA. Your unsaved area is still preserved.`,
-        variant: "destructive",
-      });
-      return;
-    }
-    if (serviceEditorOpen) return;
-    if (editingId) closeEditor();
-    setMeasureOn(false);
-    setMeasureFrom(null);
-    setCoverageGlobal(false);
-    setCoverageId(null);
-    setCoverageReplacementId(null);
-    setShowEscalationQueue(false);
-    setCoverageEntry(null);
-    setShowBreachedSla(true);
-  };
-
-  const openBulkReallocation = (id: string, name: string) => {
-    if (
-      !coverageAccess.canView ||
-      !coverageAccess.canReassign ||
-      serviceEditorOpen
-    )
-      return;
-    if (editingId && dirty) {
-      toast({
-        title: "Save or discard polygon changes",
-        description:
-          "Finish editing before opening Bulk Reallocate. Your unsaved area is preserved.",
-        variant: "destructive",
-      });
-      return;
-    }
-    setBulkTrainer({ id, name });
-  };
-
-  const openEscalationQueue = () => {
-    if (!coverageAccess.canView || !coverageAccess.canEscalate) return;
-    if (editingId && dirty) {
-      toast({
-        title: "Save or discard polygon changes",
-        description:
-          "Finish editing before opening Escalation Queue. Your unsaved area is preserved.",
-        variant: "destructive",
-      });
-      return;
-    }
-    if (serviceEditorOpen) return;
-    if (editingId) closeEditor();
-    setMeasureOn(false);
-    setMeasureFrom(null);
-    setCoverageGlobal(false);
-    setCoverageId(null);
-    setCoverageReplacementId(null);
-    setCoverage(null);
-    setCoverageEntry(null);
-    setShowBreachedSla(false);
-    setShowEscalationQueue(true);
-  };
+  }, [selectedId, zoneByInstructor, instructors, statusById]);
 
   const selectZone = (id: string, fit = true) => {
     setSelectedId(id);
-    if (coverageCandidates.has(id)) setCoverageReplacementId(id);
-    else if (!coverageGlobal && id !== coverageId) {
-      setCoverageEntry(null);
-      setCoverageId(null);
-      setCoverageReplacementId(null);
-      setCoverage(null);
-    }
     if (fit) fitZone(id);
   };
-
-  // Open a view explicitly from its action button. Empty views stay usable;
-  // an old selected learner/overlay still closes when the source ceases to
-  // qualify (reactivation or cancelled approved leave).
-  useEffect(() => {
-    if (
-      !coverageGlobal &&
-      coverageId &&
-      coverage?.learner &&
-      coverage.coverageStatus !== "reallocated" &&
-      !sourceCanReallocate
-    ) {
-      setCoverageEntry(null);
-      setCoverageId(null);
-      setCoverageReplacementId(null);
-      setCoverage(null);
-    }
-  }, [
-    coverageGlobal,
-    coverageId,
-    coverage?.learner,
-    coverage?.coverageStatus,
-    sourceCanReallocate,
-  ]);
-
-  const coveragePoint = coverage?.learner
-    ? learnerPoint(coverage.learner)
-    : null;
-  const learnerLat = coveragePoint?.lat;
-  const learnerLng = coveragePoint?.lng;
-  const learnerName = coverage?.learner?.name;
-  useEffect(() => {
-    if (!mapInstance || !mapsLib || learnerLat == null || learnerLng == null)
-      return;
-    const at = { lat: learnerLat, lng: learnerLng };
-    const marker = new mapsLib.Marker({
-      map: mapInstance,
-      position: at,
-      title: `Learner: ${learnerName}`,
-      label: { text: "L", color: "white" },
-      icon: {
-        path: mapsLib.SymbolPath.CIRCLE,
-        scale: 11,
-        fillColor: "#2563eb",
-        fillOpacity: 1,
-        strokeColor: "white",
-        strokeWeight: 2,
-      },
-      zIndex: 20,
-    });
-    fitTo([at]);
-    return () => marker.setMap(null);
-  }, [mapInstance, mapsLib, learnerLat, learnerLng, learnerName, fitTo]);
 
   // Kept in a ref so the overlay effect can select without rebuilding every
   // polygon on each render (see onSelectRef). Map clicks pass fit=false: the
@@ -2564,13 +2156,6 @@ export default function InstructorZoneMap() {
         });
         return;
       }
-      setCoverageGlobal(false);
-      setCoverageId(null);
-      setCoverageReplacementId(null);
-      setCoverage(null);
-      setShowBreachedSla(false);
-      setShowEscalationQueue(false);
-      setCoverageEntry(null);
       setMeasureFrom({ id, name, at: home });
       setMeasureOn(true);
     },
@@ -2679,7 +2264,7 @@ export default function InstructorZoneMap() {
           </Button>
         </div>
 
-        {coverageAccess.canView && <NotificationHistoryDialog />}
+        {user?.id && <NotificationHistoryDialog />}
 
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
@@ -2744,15 +2329,15 @@ export default function InstructorZoneMap() {
                     Instructor Zone Map
                   </h2>
                   <p className="text-xs text-muted-foreground">
-                    {/* Counted from `zoneByInstructor`, not `zones`. `zones` is
-                      the drawn set, so this number used to drop every time Ops
-                      toggled rough polygons on, and again for each instructor
-                      marked inactive — the same answer, two different numbers,
-                      for a field that means "how many instructors have an area".
-                      `zoneByInstructor` is status- and mode-agnostic, which is
-                      what "mapped" should mean here. */}
-                    {zoneByInstructor.size} of {instructors.length} instructors
-                    mapped
+                    {/* Inventory of the three map statuses. Existence comes
+                        from zoneByInstructor, not the currently drawn set, so
+                        rough/status visibility switches cannot change it. */}
+                    {
+                      mapRoster.filter((instructor) =>
+                        zoneByInstructor.has(instructor.id),
+                      ).length
+                    }{" "}
+                    of {mapRoster.length} instructors mapped
                   </p>
                 </div>
                 <Button
@@ -3029,18 +2614,7 @@ export default function InstructorZoneMap() {
                             ? "Finish or cancel the instructor edit first"
                             : undefined
                         }
-                        onClick={() => {
-                          if (!serviceEditorOpen) {
-                            setCoverageGlobal(false);
-                            setCoverageId(null);
-                            setCoverageReplacementId(null);
-                            setCoverage(null);
-                            setShowBreachedSla(false);
-                            setShowEscalationQueue(false);
-                            setCoverageEntry(null);
-                          }
-                          setServiceEditorOpen((v) => !v);
-                        }}
+                        onClick={() => setServiceEditorOpen((v) => !v)}
                       >
                         <Pencil className="mr-1.5 h-3.5 w-3.5" />
                         {serviceEditorOpen
@@ -3058,21 +2632,14 @@ export default function InstructorZoneMap() {
                         matching.
                       </p>
                     ) : null}
-                    {/* Status filters. Three independent toggles rather than a
-                single "hide inactive" switch, because Ops review questions are
-                per-status: "who is on break", "who has left". Each shows its
-                own live count, which also makes the control self-describing
-                instead of a blank switch that changes an unrelated list.
-
-                These only gate what is LISTED and DRAWN. They never write to
-                Instructor, and switching "Inactive" on can never put an
-                inactive polygon on the map — that exclusion is unconditional in
-                `allRosterZones`. */}
+                    {/* View-only filters for the three map statuses. Suspended
+                        and Offboarded live in the Schedule Management overview;
+                        no status switch writes to Instructor or its zones. */}
                     <div className="mt-1 space-y-1 border-t pt-2">
                       <p className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
                         Show instructors by status
                       </p>
-                      {INSTRUCTOR_STATUSES.map(({ value: status }) => {
+                      {MAP_INSTRUCTOR_STATUSES.map(({ value: status }) => {
                         const count = instructors.filter(
                           (i) => i.status === status,
                         ).length;
@@ -3102,94 +2669,6 @@ export default function InstructorZoneMap() {
                         );
                       })}
                     </div>
-                    <TrainerCoveragePermissionGate permission="trainer_coverage_view">
-                      <div
-                        className="space-y-2 border-t pt-2"
-                        data-testid="global-learner-actions"
-                      >
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          className="w-full"
-                          data-testid="global-breached"
-                          aria-pressed={showBreachedSla && !editingId}
-                          disabled={
-                            serviceEditorOpen ||
-                            saveZone.isPending ||
-                            deleteZone.isPending
-                          }
-                          onClick={openBreachedSla}
-                        >
-                          Breached SLA{" "}
-                          <span className="ml-1 tabular-nums">
-                            (
-                            {learnerCountsReady
-                              ? learnerCoverage.breachedSlaCases.length
-                              : "—"}
-                            )
-                          </span>
-                        </Button>
-                        {coverageAccess.canEscalate && (
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            className="w-full"
-                            data-testid="global-escalation-queue"
-                            aria-pressed={showEscalationQueue && !editingId}
-                            disabled={
-                              serviceEditorOpen ||
-                              saveZone.isPending ||
-                              deleteZone.isPending
-                            }
-                            onClick={openEscalationQueue}
-                          >
-                            Escalation Queue
-                          </Button>
-                        )}
-                        {TRAINER_LEARNER_VIEWS.filter(
-                          ({ value }) =>
-                            value !== "no_replacement" ||
-                            coverageAccess.canEscalate,
-                        ).map(({ value: view, label }) => (
-                          <Button
-                            key={view}
-                            type="button"
-                            size="sm"
-                            variant="outline"
-                            className="w-full"
-                            data-testid={`global-${view}`}
-                            aria-pressed={
-                              coverageGlobal &&
-                              coverageView === view &&
-                              !editingId
-                            }
-                            disabled={
-                              serviceEditorOpen ||
-                              saveZone.isPending ||
-                              deleteZone.isPending
-                            }
-                            onClick={() => openLearnerView(view)}
-                          >
-                            {label}{" "}
-                            <span className="ml-1 tabular-nums">
-                              (
-                              {learnerCountsReady &&
-                              (!(
-                                view === "pending" || view === "no_replacement"
-                              ) ||
-                                (!learnerCoverage.isLoading &&
-                                  !learnerCoverage.error &&
-                                  !learnerCoverage.hasUnverifiedClasses))
-                                ? learnerCounts[view]
-                                : "—"}
-                              )
-                            </span>
-                          </Button>
-                        ))}
-                      </div>
-                    </TrainerCoveragePermissionGate>
                     {showMarkers ? (
                       <div className="flex items-center justify-between gap-2">
                         <label
@@ -3627,81 +3106,6 @@ export default function InstructorZoneMap() {
             </div>
           ) : null}
 
-          {coverageAccess.canView && showEscalationQueue && !editingId ? (
-            <div hidden={!!coverageEntry}>
-              <EscalationQueuePanel
-                onClose={() => {
-                  setShowEscalationQueue(false);
-                  setCoverageEntry(null);
-                }}
-                onOpenCoverage={(row) => {
-                  openLearnerView("affected", row.source_instructor_id);
-                  setCoverageEntry({
-                    caseId: row.id,
-                    learnerId: row.learner_id,
-                    scheduleId: row.schedule_id,
-                  });
-                  setShowEscalationQueue(true);
-                }}
-              />
-            </div>
-          ) : null}
-
-          {coverageAccess.canView && showBreachedSla && !editingId ? (
-            <BreachedSlaPanel
-              cases={learnerCoverage.breachedSlaCases}
-              isLoading={learnerCoverage.isDiscoveryLoading}
-              error={learnerCoverage.discoveryError}
-              onRetry={() => void learnerCoverage.refetch()}
-              onClose={() => setShowBreachedSla(false)}
-            />
-          ) : null}
-
-          {coverageAccess.canView &&
-          (coverageGlobal || coverageId) &&
-          !editingId ? (
-            <TrainerReallocationPanel
-              key={`${coverageGlobal ? "global" : coverageId}:${coverageView}:${coverageEntry?.caseId ?? ""}`}
-              initialCase={coverageEntry ?? undefined}
-              instructorId={coverageGlobal ? undefined : coverageId!}
-              instructorIds={coverageGlobal ? coverageInstructorIds : undefined}
-              instructorRoster={instructors}
-              rosterLoading={coverageGlobal && rosterLoading}
-              rosterError={coverageGlobal ? rosterError : undefined}
-              onRetryRoster={() => void refetchRoster()}
-              onSelectInstructor={coverageGlobal ? setSelectedId : undefined}
-              view={coverageView}
-              replacementId={coverageReplacementId}
-              onVisualization={setCoverage}
-              onSelectReplacement={(id) => {
-                setCoverageReplacementId(id);
-                if (id) setSelectedId(id);
-              }}
-              onClose={() => {
-                setCoverageGlobal(false);
-                setCoverageId(null);
-                setCoverageReplacementId(null);
-                setCoverageEntry(null);
-                if (showEscalationQueue) {
-                  void queryClient.invalidateQueries({
-                    queryKey: ["trainer-escalation-queue"],
-                  });
-                  void queryClient.invalidateQueries({
-                    queryKey: ["trainer-escalation-case"],
-                  });
-                }
-              }}
-            />
-          ) : null}
-
-          {bulkTrainer && (
-            <BulkReallocationWorkspace
-              trainerId={bulkTrainer.id}
-              trainerName={bulkTrainer.name}
-              onClose={() => setBulkTrainer(null)}
-            />
-          )}
-
           {selectedCard ? (
             <div
               className="absolute bottom-6 left-3 z-10 w-72 rounded-md border bg-background p-3 shadow-md"
@@ -3788,109 +3192,6 @@ export default function InstructorZoneMap() {
                   {selectedCard.hasZone ? "Edit points" : "Draw area"}
                 </Button>
               </div>
-              {coverageAccess.canView &&
-                !coverageGlobal &&
-                selectedCard.status === "active" &&
-                !selectedIsCandidate &&
-                selectedCoverage.isFetching &&
-                !sourceCanReallocate && (
-                  <p className="mt-2 text-xs text-muted-foreground">
-                    Checking affected lessons…
-                  </p>
-                )}
-              {coverageAccess.canView &&
-                !coverageGlobal &&
-                selectedCard.status === "active" &&
-                !selectedIsCandidate &&
-                selectedCoverage.error &&
-                !sourceCanReallocate && (
-                  <div className="mt-2 text-xs" role="alert">
-                    Could not check leave-affected lessons.{" "}
-                    {selectedCoverage.error.message}
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => void selectedCoverage.refetch()}
-                    >
-                      Retry
-                    </Button>
-                  </div>
-                )}
-              {coverageAccess.canView && (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  className="mt-2 w-full"
-                  data-testid="info-card-affected-learners"
-                  aria-pressed={
-                    !coverageGlobal &&
-                    coverageId === selectedCard.instructorId &&
-                    !editingId
-                  }
-                  disabled={
-                    serviceEditorOpen ||
-                    saveZone.isPending ||
-                    deleteZone.isPending
-                  }
-                  title={
-                    editingId
-                      ? dirty
-                        ? "Save or discard your polygon changes before opening learner views"
-                        : "Close the unchanged polygon editor and open the learner view"
-                      : undefined
-                  }
-                  onClick={() =>
-                    openLearnerView("affected", selectedCard.instructorId)
-                  }
-                >
-                  Affected Learners{" "}
-                  <span className="ml-1 tabular-nums">
-                    (
-                    {selectedCoverage.data && !selectedCoverage.error
-                      ? countCoverageLearners(
-                          coverageRows.filter(
-                            (row) =>
-                              row.context.instructor.id_instructor ===
-                              selectedCard.instructorId,
-                          ),
-                          "affected",
-                        )
-                      : "—"}
-                    )
-                  </span>
-                </Button>
-              )}
-              {coverageAccess.canView &&
-                coverageAccess.canReassign &&
-                selectedCard.canReallocate && (
-                  <Button
-                    type="button"
-                    size="sm"
-                    className="mt-2 w-full"
-                    data-testid="info-card-bulk-reallocate"
-                    disabled={
-                      serviceEditorOpen ||
-                      saveZone.isPending ||
-                      deleteZone.isPending
-                    }
-                    onClick={() =>
-                      openBulkReallocation(
-                        selectedCard.instructorId,
-                        selectedCard.name,
-                      )
-                    }
-                  >
-                    Bulk Reallocate
-                  </Button>
-                )}
-              {coverageAccess.canView && editingId && (
-                <p className="mt-1 text-xs text-muted-foreground">
-                  {dirty
-                    ? `Save or discard changes to ${editingName} first.`
-                    : "Opening a learner view closes the unchanged polygon editor; no area is saved or deleted."}
-                </p>
-              )}
               {/* Works for an instructor with no drawn area too (the card opens
                   from the sidebar's "Not mapped" list), where there is no home
                   dot to click. */}

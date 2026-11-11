@@ -32,7 +32,12 @@ INSERT INTO public.cancel_reasons(code,display_name,category) VALUES
  ('ops_reschedule','Operational reschedule (cause unspecified)','reschedule'),
  ('booking_slot_change','Booking slot change','reschedule'),
  ('legacy_reallocation','Existing reallocation workflow','reassignment'),
- ('stale_unstarted_class','Scheduled class ended without a recorded start','system')
+ ('stale_unstarted_class','Scheduled class ended without a recorded start','system'),
+ -- category 'reassignment' is the only one shown everywhere this shared
+ -- selector is used (Reschedule Requests, 10th Lesson Requests AND Trainer
+ -- Reallocation); 'reschedule' is excluded from the reallocation-only list.
+ ('learner_requested_reschedule','Learner request','reassignment'),
+ ('reschedule_other','Other','reassignment')
  ON CONFLICT(code) DO NOTHING;
 ALTER TABLE public.cancel_reasons ENABLE ROW LEVEL SECURITY;
 CREATE POLICY phase0_reasons_read ON public.cancel_reasons FOR SELECT TO authenticated USING (true);

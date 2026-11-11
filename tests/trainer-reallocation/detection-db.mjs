@@ -19,7 +19,7 @@ const sandbox = await installedSandbox();
 // unconditionally so this pre-existing test is unaffected either way.
 sql(
   sandbox.db,
-  `INSERT INTO app_settings(key,value) VALUES('trainer_coverage','{"stuck_risk_window_hours":36,"stuck_no_class_threshold_days":5,"reallocation_sla_hours":24,"reschedule_search_window_days":7,"repeated_reschedule_trigger":3,"trainer_caused_miss_trigger":1}') ON CONFLICT(key) DO UPDATE SET value=excluded.value;`,
+  `INSERT INTO app_settings(key,value) VALUES('trainer_coverage','{"stuck_risk_window_hours":36,"stuck_no_class_threshold_days":5,"reschedule_search_window_days":7,"repeated_reschedule_trigger":3,"trainer_caused_miss_trigger":1}') ON CONFLICT(key) DO UPDATE SET value=excluded.value;`,
 );
 const actor = "00000000-0000-4000-8000-000000000001",
   learner = "00000000-0000-4000-8000-000000000020",
@@ -90,6 +90,16 @@ const original = (name) =>
       new RegExp(`CREATE FUNCTION public\\.${name}\\([\\s\\S]*?END \\$\\$;`),
     )[0]
     .replace("CREATE FUNCTION", "CREATE OR REPLACE FUNCTION");
+// get_trainer_reallocation_context now calls trainer_available_at_class_time() /
+// trainer_status_at(), defined in the SAME migration file just before it. Replay
+// those prerequisites too (idempotent CREATE OR REPLACE / CREATE TABLE IF NOT
+// EXISTS in the source), or this reset to the pre-Phase-1 boundary leaves them
+// undefined in this isolated clone.
+const classTimePrereqs = phase0.slice(
+  phase0.indexOf("-- BEGIN class-time instructor eligibility"),
+  phase0.indexOf("-- END class-time instructor eligibility") +
+    "-- END class-time instructor eligibility".length,
+);
 const progress = readFileSync(
   "supabase/migrations/20261016140000_trainer_reallocation_progress.sql",
   "utf8",
@@ -113,7 +123,13 @@ try {
   // Only the isolated clone is changed; no historical migration is replayed.
   sql(
     sandbox.db,
-    `${original("get_trainer_coverage")} ${original("get_trainer_reallocation_context")} ${progress}
+    // A newline (not a space) between chunks: classTimePrereqs ends in a `--`
+    // line comment, so joining it to the next statement on the same line would
+    // silently comment that statement's first line out too.
+    `${classTimePrereqs}
+${original("get_trainer_coverage")}
+${original("get_trainer_reallocation_context")}
+${progress}
  DROP FUNCTION IF EXISTS public.trainer_coverage_signals(uuid); DROP FUNCTION IF EXISTS public.trainer_coverage_unavailable(text,boolean);
  DROP INDEX IF EXISTS public.phase1_detection_pair_idx;
  ALTER TABLE "Instructor" DROP CONSTRAINT instructor_status_check;

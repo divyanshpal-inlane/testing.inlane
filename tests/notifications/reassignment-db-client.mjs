@@ -7,6 +7,9 @@ export function reassignmentDbClient(sandbox, token, options = {}) {
     "Instructor",
     "trainer_reallocation",
     "trainer_reallocation_event",
+    "trainer_reallocation_notification",
+    "schedule_change_event",
+    "cancel_reasons",
     "notification_log",
     "app_settings",
     "Admin",
@@ -29,6 +32,13 @@ export function reassignmentDbClient(sandbox, token, options = {}) {
     },
     rpc: async (name, args) => {
       options.calls?.push({ kind: "rpc", name, args });
+      // Synthetic transport/database failure for one RPC (crash simulation).
+      const fault = options.rpcFault?.(name, args);
+      if (fault)
+        return {
+          data: null,
+          error: { code: "SYNTHETIC", message: "Synthetic RPC failure" },
+        };
       return decode(
         sandbox.request(`/rest/v1/rpc/${name}`, {
           method: "POST",

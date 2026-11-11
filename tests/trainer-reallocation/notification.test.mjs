@@ -76,6 +76,11 @@ const { heltarMessageService, TEMPLATES } = await bundle(
 );
 await bundle("../../supabase/functions/send-message/index.ts");
 
+test("normal learner and replacement-trainer templates remain available", () => {
+  assert.equal(TEMPLATES.REASSIGNMENT_CUSTOMER.name, "reassignment_customer");
+  assert.equal(TEMPLATES.REASSIGNMENT_TRAINER.name, "reassignment_trainer");
+});
+
 test("learner-decision template is absent from the shared Heltar registry", () => {
   assert.ok(!Object.hasOwn(TEMPLATES, "INSTRUCTOR_LEAVE_PREFERENCE"));
   assert.ok(
@@ -191,4 +196,89 @@ test("retired dispatcher and Quick Reply mapper are deleted, not just disabled",
     endpoint,
     /dispatchDecisionNotification|claim_trainer_decision_notification|set_trainer_decision_leave_dates|functions\.invoke/,
   );
+});
+
+test("assigning a class has no automatic WhatsApp hook: the endpoint, its module and the migrations only notify on the explicit manual action", async () => {
+  const read = (path) =>
+    readFile(new URL(path, import.meta.url), "utf8").then((text) =>
+      text.replace(/\r\n/g, "\n"),
+    );
+  const endpoint = await read(
+    "../../supabase/functions/trainer-reallocation/index.ts",
+  );
+  const notifier = await read(
+    "../../supabase/functions/trainer-reallocation/reassignment-notifications.ts",
+  );
+  assert.doesNotMatch(
+    endpoint,
+    /afterCommittedReassignment|notifyCommittedReassignment|EdgeRuntime|waitUntil|heltar|processMessageRequest/i,
+  );
+  assert.doesNotMatch(notifier, /afterCommittedReassignment/);
+  // The runtime hook exists only to settle a late provider answer of a manual
+  // send; it is never reachable from an assignment path.
+  // Every executable use sits inside defaultBackground (comments excluded).
+  const executable = notifier
+    .split("\n")
+    .filter((line) => {
+      const text = line.trim();
+      return !(
+        text.startsWith("//") ||
+        text.startsWith("/*") ||
+        text.startsWith("*")
+      );
+    })
+    .join("\n");
+  // Type, guard and call: all inside the one defaultBackground helper.
+  const helper = executable.slice(
+    executable.indexOf("const defaultBackground"),
+    executable.indexOf("export async function sendReassignmentNotifications"),
+  );
+  assert.equal(
+    helper.match(/waitUntil/g).length,
+    executable.match(/waitUntil/g).length,
+  );
+  assert.match(notifier, /const defaultBackground = [\s\S]{0,400}waitUntil/);
+  // The only caller of the sender is the explicit action.
+  assert.equal(endpoint.match(/sendReassignmentNotifications\(/g).length, 1);
+  assert.match(
+    endpoint,
+    /input\.action === "sendReassignmentNotifications"[\s\S]{0,400}sendReassignmentNotifications\(service/,
+  );
+  // No database trigger/job can send or claim a reallocation notification.
+  const { readdir } = await import("node:fs/promises");
+  const dir = new URL("../../supabase/migrations/", import.meta.url);
+  for (const file of await readdir(dir)) {
+    if (!file.endsWith(".sql")) continue;
+    const sql = await readFile(new URL(file, dir), "utf8");
+    assert.doesNotMatch(
+      sql,
+      /CREATE\s+(OR\s+REPLACE\s+)?TRIGGER[^;]*ON\s+(public\.)?"?trainer_reallocation(_event|_notification)?"?/i,
+      file,
+    );
+  }
+  const migration = await read(
+    "../../supabase/migrations/20261002_100000_trainer_reallocation.sql",
+  );
+  const block = migration.slice(
+    migration.indexOf("-- BEGIN manual reassignment notifications"),
+    migration.indexOf("-- END manual reassignment notifications"),
+  );
+  assert.ok(block.length > 1000);
+  // Comments may say "no trigger"; only executable SQL is inspected.
+  const code = block.replace(/--.*$/gm, "");
+  assert.doesNotMatch(code, /TRIGGER|pg_net|http_post|cron[.]schedule/i);
+  assert.match(block, /UNIQUE \(event_id, recipient\)/);
+  assert.match(block, /FOR UPDATE/);
+});
+test("no new or rollback migration files were added for the manual notification change", async () => {
+  const { readdir } = await import("node:fs/promises");
+  const files = await readdir(
+    new URL("../../supabase/migrations/", import.meta.url),
+  );
+  assert.ok(
+    !files.some((f) =>
+      /manual.*notif|notif.*manual|reassignment_notification/i.test(f),
+    ),
+  );
+  assert.ok(files.includes("20261002_100000_trainer_reallocation.sql"));
 });

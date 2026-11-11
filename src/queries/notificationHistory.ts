@@ -12,10 +12,6 @@ export interface NotificationHistoryRow {
   id: string;
   learner_id: string | null;
   instructor_id: string | null;
-  user_id?: string | null;
-  admin_id?: string | null;
-  user?: { id: string; name: string | null } | null;
-  admin?: { id: string; name: string | null } | null;
   message_type: string;
   channel: string;
   related_schedule_id: number | null;

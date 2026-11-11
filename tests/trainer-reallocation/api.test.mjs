@@ -67,17 +67,9 @@ function setup({
   cancelled = false,
   paymentLocked = false,
   tentative = false,
-  legacySla = false,
   addresses = {},
   addressLookupError = null,
   escalated = false,
-  coveragePermissions = [
-    "trainer_coverage_view",
-    "trainer_coverage_reassign",
-    "trainer_coverage_escalations",
-    "trainer_coverage_config",
-  ],
-  superAdmin = false,
 } = {}) {
   const calls = [];
   const c = context();
@@ -121,8 +113,8 @@ function setup({
       if (name === "get_trainer_reallocation_progress")
         return {
           data: {
-            reassignments: [],
-            learners: [],
+            reassignments: c.reassignments ?? [],
+            learners: c.progressLearners ?? [],
             coverage: {
               instructor: {
                 ...c.instructors[0],
@@ -137,29 +129,20 @@ function setup({
                 },
               ],
               schedules: [{ ...c.schedule, otp: "PRIVATE" }],
-              cases: legacySla
-                ? [
-                    {
-                      id: "old-case",
-                      schedule_id: c.schedule.id,
-                      status: "no_replacement",
-                      no_replacement: true,
-                      sla_due_at: "2020-01-01T00:00:00Z",
-                      sla_breached: true,
-                    },
-                  ]
-                : recordedCase
-                  ? [recordedCase]
-                  : [],
-              ...(legacySla
-                ? { coverage_config: { reallocation_sla_hours: 1 } }
-                : {}),
+              cases: recordedCase ? [recordedCase] : [],
               detection_signals: c.detection_signals,
               leaves: c.leaves,
               history: [],
             },
           },
         };
+      // Per-recipient notification state reader. Absent (older database) unless
+      // a test supplies rows, so the event-summary fallback stays covered.
+      if (name === "reassignment_notification_states") {
+        if (!c.notificationStates)
+          return { error: { code: "PGRST202", message: "not installed" } };
+        return { data: c.notificationStates };
+      }
       if (name === "get_trainer_reallocation_context")
         return { data: { context: c, fingerprint: "fresh-snapshot" } };
       if (name === "mark_trainer_no_replacement") {
@@ -186,10 +169,27 @@ function setup({
                 changes: [{ otp: "PRIVATE" }],
               },
             };
-      if (name === "assign_trainer_slot")
+      if (
+        name === "assign_trainer_slot" ||
+        name === "assign_trainer_slot_standard"
+      ) {
+        if (
+          c.missingAssignTrainerSlotStandard &&
+          name === "assign_trainer_slot_standard"
+        )
+          return {
+            error: {
+              code: "PGRST202",
+              message:
+                "Could not find the function public.assign_trainer_slot_standard in the schema cache",
+            },
+          };
+        const forced = c.assignmentErrorFor?.(params);
+        if (forced) return { error: forced };
         return c.assignmentError
           ? { error: c.assignmentError }
           : { data: { id: "case-1", status: "reallocated" } };
+      }
       throw Error(`Forbidden RPC: ${name}`);
     },
     functions: {
@@ -201,20 +201,52 @@ function setup({
     // `Instructor.address` lookup. The builder deliberately has no
     // insert/update/upsert/delete, so any mutation attempt throws.
     from: (table) => {
-      if (table === "Admin")
-        return {
-          select: async () => ({
-            data: [{ id: ids.actor, phone: null, is_super_admin: superAdmin }],
-          }),
-        };
-      if (table === "admin_permissions")
-        return {
-          select: () => ({
-            eq: async () => ({
-              data: coveragePermissions.map((permission) => ({ permission })),
+      if (table === "cancel_reasons") {
+        // Read-only active reassignment catalog used to validate reason codes.
+        calls.push({ name: "table:cancel_reasons.select", key });
+        const query = {
+          select: () => query,
+          eq: () => query,
+          then: (resolve) =>
+            resolve({
+              data: [
+                {
+                  code: "trainer_unavailable",
+                  display_name: "Trainer unavailable",
+                },
+                {
+                  code: "no_available_slot",
+                  display_name: "No available slot",
+                },
+                {
+                  code: "legacy_reallocation",
+                  display_name: "Existing reallocation workflow",
+                },
+              ],
+              error: null,
             }),
-          }),
         };
+        return query;
+      }
+      const readOnlyAudit = {
+        schedule_change_event: c.audits ?? [],
+        trainer_reallocation: c.reallocationCases ?? [],
+        trainer_reallocation_event: c.reallocationEvents ?? [],
+      };
+      if (table in readOnlyAudit) {
+        calls.push({ name: `table:${table}.select`, key });
+        const query = {
+          select: () => query,
+          in: () => query,
+          then: (resolve) =>
+            resolve(
+              c.auditError
+                ? { data: null, error: c.auditError }
+                : { data: readOnlyAudit[table], error: null },
+            ),
+        };
+        return query;
+      }
       if (table !== "Instructor")
         throw Error(`Direct table access is forbidden: ${table}`);
       return {
@@ -230,6 +262,9 @@ function setup({
               data: values.map((id) => ({
                 id_instructor: id,
                 address: addresses[id] ?? null,
+                areas:
+                  c.instructors.find((i) => i.id_instructor === id)?.areas ??
+                  null,
               })),
               error: null,
             };
@@ -269,18 +304,14 @@ for (const action of [
   "escalationRescheduleSearch",
   "escalationReschedule",
 ]) {
-  test(`coverage permissions deny ${action} before context/assignment access even to a legacy manager`, async () => {
-    const { calls } = setup({ coveragePermissions: [] });
+  test(`existing module authorization denies ${action} before context/assignment access`, async () => {
+    const { calls } = setup({ allowed: false });
     const r = await request({
       action,
       instructorId: ids.source,
       instructorIds: [ids.source],
       scheduleId: 101,
-      permissions: [
-        "trainer_coverage_view",
-        "trainer_coverage_reassign",
-        "trainer_coverage_escalations",
-      ],
+      permissions: ["untrusted-client-grant"],
     });
     assert.equal(r.status, 403);
     assert.deepEqual(
@@ -289,69 +320,23 @@ for (const action of [
     );
   });
 }
-test("view permission permits existing discovery/search but not ordinary reassignment or escalation actions", async () => {
-  setup({ coveragePermissions: ["trainer_coverage_view"] });
+test("existing module authorization permits discovery, matching and manual recovery without feature grants", async () => {
+  setup();
   assert.equal(
     (await request({ action: "affected", instructorId: ids.source })).status,
     200,
   );
   assert.equal((await search()).status, 200);
-  for (const action of [
-    "reschedule",
-    "overrideSearch",
-    "overrideAssign",
-    "escalationRescheduleSearch",
-    "escalationReschedule",
-  ])
-    assert.equal((await request({ action, scheduleId: 101 })).status, 403);
-});
-test("coverage reassign permits the normal action's existing validation, not escalation resolution", async () => {
-  const { calls } = setup({
-    coveragePermissions: ["trainer_coverage_view", "trainer_coverage_reassign"],
-  });
-  assert.notEqual(
-    (await request({ action: "reschedule", scheduleId: 101 })).status,
-    403,
-  );
-  assert(
-    calls.some((call) => call.name === "get_trainer_reallocation_context"),
-  );
-  assert.equal(
-    (await request({ action: "overrideAssign", scheduleId: 101 })).status,
-    403,
-  );
-});
-test("coverage escalation permission permits existing escalation search without granting ordinary reschedule", async () => {
-  setup({
-    escalated: true,
-    coveragePermissions: [
-      "trainer_coverage_view",
-      "trainer_coverage_escalations",
-    ],
-  });
+  setup({ escalated: true });
   assert.equal(
     (await request({ action: "overrideSearch", scheduleId: 101 })).status,
     200,
   );
   assert.equal(
-    (await request({ action: "reschedule", scheduleId: 101 })).status,
-    403,
+    (await request({ action: "escalationRescheduleSearch", scheduleId: 101 }))
+      .status,
+    200,
   );
-});
-test("configuration permission does not grant view/reassign; super admin bypasses the new keys", async () => {
-  setup({ coveragePermissions: ["trainer_coverage_config"] });
-  assert.equal((await search()).status, 403);
-  setup({ coveragePermissions: [], superAdmin: true });
-  assert.equal((await search()).status, 200);
-});
-
-test("affected responses omit removed SLA metadata even from an older backend", async () => {
-  setup({ legacySla: true });
-  const r = await request({ action: "affected", instructorId: ids.source });
-  assert.equal(r.status, 200);
-  assert.equal(r.body.cases[0].status, "no_replacement");
-  assert.equal(r.body.cases[0].no_replacement, true);
-  assert.doesNotMatch(JSON.stringify(r.body), /sla|breach/i);
 });
 test("worker uses a fixed bundled native-Deno SDK", async () => {
   const source = await readFile(
@@ -408,6 +393,295 @@ for (const legacyState of [
     );
     noDecisions(calls);
   });
+// ---- Broad discovery: list everyone, assign only what is valid ---------------
+const extra = (n, lat, overrides = {}, zone = true) => {
+  const id = `10000000-0000-4000-8000-${String(n + 20).padStart(12, "0")}`;
+  return { id, lat, overrides, zone };
+};
+function addRoster(c, entries) {
+  for (const { id, lat, overrides, zone } of entries) {
+    c.instructors.push({
+      ...c.instructors[1],
+      id_instructor: id,
+      name: `Roster ${id.slice(-2)}`,
+      latitude: lat,
+      unavailability: [],
+      ...overrides,
+    });
+    if (zone) c.zones.push({ ...c.zones[0], instructor_id: id });
+  }
+}
+test("the standard search lists every active instructor once, whatever their polygon, vehicle, transmission or language", async () => {
+  const { c, calls } = setup({
+    addresses: { [ids.candidate]: "12 MG Road, Indiranagar" },
+  });
+  c.learner.coverage_preferences = {
+    transmission: "manual",
+    languages: ["Kannada"],
+  };
+  c.instructors[1].areas = ["Indiranagar", "CV Raman Nagar"];
+  const outside = extra(1, 12.036, {}, false); // no polygon, ~4 km
+  const noCar = extra(2, 12.009, { car_make: null, car_mode: null });
+  const wrongGear = extra(3, 12.018, { car_make: "automatic" });
+  const wrongLanguage = extra(4, 12.063, { languages: ["English"] }, false);
+  const farOutside = extra(5, 12.2, {}, false); // ~22 km, no polygon
+  addRoster(c, [outside, noCar, wrongGear, wrongLanguage, farOutside]);
+  const r = await search();
+  assert.equal(r.status, 200);
+  assert.equal(r.body.marketSearchComplete, true);
+  assert.equal(r.body.stage, "service-area");
+  assert.deepEqual(r.body.searchedRadii, [3, 5, 8]);
+  const listed = r.body.candidates.map((i) => i.id);
+  assert.equal(new Set(listed).size, listed.length, "each instructor once");
+  assert.deepEqual(
+    listed.sort(),
+    [
+      ids.candidate,
+      outside.id,
+      noCar.id,
+      wrongGear.id,
+      wrongLanguage.id,
+      farOutside.id,
+    ].sort(),
+  );
+  const by = (id) => r.body.candidates.find((i) => i.id === id);
+  assert.equal(by(outside.id).inServiceArea, false);
+  assert.equal(by(outside.id).radiusKm, 5);
+  assert.equal(by(wrongLanguage.id).radiusKm, 8);
+  assert.equal(by(farOutside.id).radiusKm, null);
+  assert.equal(by(ids.candidate).inServiceArea, true);
+  assert.equal(by(ids.candidate).radiusKm, 3);
+  // Location shown next to the name: areas and the registered address.
+  assert.deepEqual(by(ids.candidate).areas, ["Indiranagar", "CV Raman Nagar"]);
+  assert.equal(by(ids.candidate).address, "12 MG Road, Indiranagar");
+  // 3 km group first, then 5 km, then 8 km, then everyone else.
+  assert.deepEqual(
+    r.body.candidates.map((i) => i.radiusKm),
+    [3, 3, 3, 5, 8, null],
+  );
+  assert.ok(r.body.candidates.every((i) => i.slots.length > 0));
+  assert.equal(r.body.escalation, undefined);
+  assert.ok(!calls.some((c) => c.name === "mark_trainer_no_replacement"));
+  assert.ok(!calls.some((c) => /^assign_trainer_slot/.test(c.name)));
+});
+test("a full roster is enriched with addresses and areas in batches of at most 60 ids", async () => {
+  const { c, calls } = setup();
+  addRoster(
+    c,
+    Array.from({ length: 130 }, (_, n) => extra(n + 1, 12 + (n % 40) / 500)),
+  );
+  const r = await search();
+  assert.equal(r.status, 200);
+  assert.equal(r.body.candidates.length, 131);
+  const reads = calls.filter((x) => x.name === "table:Instructor.select");
+  assert.equal(reads.length, 3);
+  assert.ok(reads.every((x) => x.params.values.length <= 60));
+  assert.equal(
+    new Set(reads.flatMap((x) => x.params.values)).size,
+    131,
+    "every listed instructor is read exactly once",
+  );
+});
+test("an instructor with no valid time is listed with reasons, but cannot be assigned", async () => {
+  const { c, calls } = setup();
+  const away = extra(1, 12.009, {
+    unavailability: [
+      { start_date: "2030-01-01", end_date: "2030-01-10", range_all_day: true },
+    ],
+  });
+  addRoster(c, [away]);
+  const r = await search();
+  assert.equal(r.status, 200);
+  const blocked = r.body.candidates.find((i) => i.id === away.id);
+  assert.deepEqual(blocked.slots, []);
+  assert.match(blocked.unassignableReasons.join(" "), /leave|unavailab/i);
+  // Others are still assignable, so the learner is not No Replacement.
+  assert.ok(r.body.candidates.some((i) => i.slots.length > 0));
+  assert.equal(r.body.escalation, undefined);
+  // Forging a slot for a listed-but-blocked instructor is refused server-side.
+  const forged = await request({
+    action: "reschedule",
+    scheduleId: c.schedule.id,
+    replacementId: away.id,
+    slot: {
+      date: c.schedule.date,
+      start_time: c.schedule.start_time,
+      end_time: c.schedule.end_time,
+      preferred: false,
+    },
+    expected: c.schedule,
+    reason: "Trying to assign a blocked instructor",
+  });
+  assert.equal(forged.status, 409);
+  assert.ok(!calls.some((x) => /^assign_trainer_slot/.test(x.name)));
+});
+for (const [code, text] of [
+  [
+    "location_outside_service_area",
+    /outside this instructor's verified service area/,
+  ],
+  ["vehicle_mismatch", /matching vehicle/],
+  ["language_mismatch", /shared language/],
+  [
+    "customer_preference_mismatch",
+    /company-backup|mandatory learner requirement/,
+  ],
+  ["trainer_unavailable", /not available at this time/],
+  ["trainer_capacity_full", /daily class limit/],
+  ["customer_timing_mismatch", /learner's availability/],
+])
+  test(`a listed instructor the assignment backend still refuses (${code}) gets a plain-language reason and is never bypassed`, async () => {
+    const { c, calls } = setup();
+    const r = await search();
+    const slot = r.body.candidates[0].slots[0];
+    c.assignmentError = {
+      code: "23514",
+      message: `Replacement unavailable: ${code}`,
+    };
+    const saved = await request({
+      action: "reschedule",
+      scheduleId: c.schedule.id,
+      replacementId: r.body.candidates[0].id,
+      slot,
+      expected: c.schedule,
+      reason: "Backend validation decides",
+    });
+    assert.equal(saved.status, 409);
+    assert.match(saved.body.error, text);
+    assert.equal(saved.body.reason, code);
+    assert.doesNotMatch(saved.body.error, /Replacement unavailable/);
+    // The backend was asked exactly once (via the standard RPC) and its refusal stands.
+    assert.equal(
+      calls.filter((x) => x.name === "assign_trainer_slot_standard").length,
+      1,
+    );
+    assert.ok(!calls.some((x) => x.name === "assign_trainer_slot"));
+  });
+// ---- Eligibility at the affected class time ---------------------------------
+// The standard reschedule action calls a DIFFERENT RPC (assign_trainer_slot_standard)
+// so the database can tell which validation mode applies without a new argument on
+// the original assign_trainer_slot (other migrations/scripts patch and hash that
+// function by its exact signature). Manual Recovery's reschedule is unaffected.
+const standardCalls = (calls) =>
+  calls.filter((x) => x.name === "assign_trainer_slot_standard");
+const strictCalls = (calls) =>
+  calls.filter((x) => x.name === "assign_trainer_slot");
+test("only the standard reschedule asks for class-time validation; Manual Recovery's reschedule does not", async () => {
+  const standard = setup();
+  const body = await rescheduleInput(standard.c);
+  assert.equal((await request(body)).status, 200);
+  assert.equal(standardCalls(standard.calls).length, 1);
+  assert.equal(strictCalls(standard.calls).length, 0);
+
+  const recovery = setup({ escalated: true });
+  const recoveryBody = await escalationRescheduleBody(recovery.c);
+  assert.equal((await request(recoveryBody)).status, 200);
+  assert.equal(strictCalls(recovery.calls).length, 1);
+  assert.equal(standardCalls(recovery.calls).length, 0);
+});
+test("a database without assign_trainer_slot_standard falls back to the original strict RPC, once, never to a weaker validation", async () => {
+  const { c, calls } = setup();
+  const body = await rescheduleInput(c);
+  c.missingAssignTrainerSlotStandard = true;
+  const r = await request(body);
+  assert.equal(r.status, 200);
+  assert.equal(standardCalls(calls).length, 1, "attempted first");
+  assert.equal(strictCalls(calls).length, 1, "fell back exactly once");
+});
+test("any other refusal is not retried, and a status or leave refusal is explained in plain language", async () => {
+  const { c, calls } = setup();
+  const body = await rescheduleInput(c);
+  c.assignmentError = {
+    code: "23514",
+    message: "Replacement unavailable: trainer_unavailable",
+  };
+  const r = await request(body);
+  assert.equal(r.status, 409);
+  assert.equal(r.body.reason, "trainer_unavailable");
+  assert.match(r.body.error, /not confirmed active for the whole class/);
+  assert.match(r.body.error, /approved leave/);
+  assert.equal(standardCalls(calls).length, 1, "a real refusal is not retried");
+  assert.equal(strictCalls(calls).length, 0);
+});
+test("the search follows the database's class-time answer: unavailable is never listed, a recorded return is", async () => {
+  const { c } = setup();
+  const away = extra(1, 12.009, {
+    available_at_class_time: false,
+    status_at_class: "on_break",
+  });
+  const returning = extra(2, 12.018, {
+    status: "on_break",
+    available_at_class_time: true,
+    status_at_class: "active",
+  });
+  const stillOut = extra(3, 12.027, { status: "on_break" }); // no recorded return, no evidence
+  addRoster(c, [away, returning, stillOut]);
+  const r = await search();
+  assert.equal(r.status, 200);
+  const ids_ = r.body.candidates.map((i) => i.id);
+  assert.ok(
+    !ids_.includes(away.id),
+    "active now, unavailable at the class time",
+  );
+  assert.ok(
+    !ids_.includes(stillOut.id),
+    "a non-active instructor is not assumed to return",
+  );
+  assert.ok(ids_.includes(returning.id), "recorded return before the class");
+  assert.ok(
+    r.body.candidates.find((i) => i.id === returning.id).slots.length > 0,
+  );
+});
+test("an instructor discovered as available who becomes unavailable before assignment is refused, not assigned", async () => {
+  const { c, calls } = setup();
+  const returning = extra(2, 12.018, {
+    status: "on_break",
+    available_at_class_time: true,
+  });
+  addRoster(c, [returning]);
+  const r = await search();
+  const slot = r.body.candidates.find((i) => i.id === returning.id).slots[0];
+  // Their recorded return is withdrawn before the save: the fresh server context
+  // no longer lists them, so nothing is sent to the assignment RPC.
+  c.instructors.find(
+    (i) => i.id_instructor === returning.id,
+  ).available_at_class_time = false;
+  const saved = await request({
+    action: "reschedule",
+    scheduleId: c.schedule.id,
+    replacementId: returning.id,
+    slot,
+    expected: c.schedule,
+    reason: "Assign after their status changed",
+  });
+  assert.equal(saved.status, 409);
+  assert.equal(standardCalls(calls).length, 0);
+  assert.equal(strictCalls(calls).length, 0);
+});
+test("a candidate becoming unavailable after the search fails fresh server matching", async () => {
+  const { c, calls } = setup();
+  const r = await search();
+  const slot = r.body.candidates[0].slots[0];
+  c.leaves = [
+    {
+      instructor_id: ids.candidate,
+      status: "approved",
+      from_date: slot.date,
+      to_date: slot.date,
+      all_day: true,
+    },
+  ];
+  const saved = await request({
+    action: "reschedule",
+    scheduleId: c.schedule.id,
+    replacementId: ids.candidate,
+    slot,
+    expected: c.schedule,
+    reason: "Review and assign",
+  });
+  assert.equal(saved.status, 409);
+  assert.ok(!calls.some((c) => /^assign_trainer_slot/.test(c.name)));
+});
 test("a qualified trainer beyond 8 km prevents No Replacement classification", async () => {
   const { c, calls } = setup();
   c.instructors[1].latitude = 12.2;
@@ -428,7 +702,11 @@ test("a completed empty whole-market search persists the affected learner as No 
   assert.equal(r.status, 200);
   assert.equal(r.body.marketSearchComplete, true);
   assert.deepEqual(r.body.searchedRadii, [3, 5, 8]);
-  assert.equal(r.body.candidates.length, 0);
+  // The instructor is still LISTED (the whole roster is shown) but has no
+  // assignable slot, and says why; nobody can be assigned, so it is No Replacement.
+  assert.equal(r.body.candidates.length, 1);
+  assert.deepEqual(r.body.candidates[0].slots, []);
+  assert.ok(r.body.candidates[0].unassignableReasons.length > 0);
   assert.equal(r.body.escalation.status, "no_replacement");
   const coverage = await request({
     action: "affected",
@@ -437,15 +715,9 @@ test("a completed empty whole-market search persists the affected learner as No 
   assert.equal(coverage.body.learners[0].reallocationStatus, "No Replacement");
   assert.equal(coverage.body.learners[0].coverageStatus, "pending");
   assert.equal(coverage.body.cases[0].schedule_id, c.schedule.id);
-  assert.ok(!calls.some((c) => c.name === "assign_trainer_slot"));
+  assert.ok(!calls.some((c) => /^assign_trainer_slot/.test(c.name)));
 });
 for (const [label, change] of [
-  [
-    "location missing",
-    (c) => {
-      c.learner.address_lat = null;
-    },
-  ],
   [
     "booking configuration disabled",
     (c) => {
@@ -475,21 +747,45 @@ for (const [label, change] of [
     assert.equal(r.body.escalation, undefined);
     assert.ok(!calls.some((c) => c.name === "mark_trainer_no_replacement"));
   });
+test("a missing pickup location still lists instructors (no distance) and creates no No Replacement case", async () => {
+  const { c, calls } = setup();
+  c.learner.address_lat = null;
+  const r = await search();
+  assert.equal(r.status, 200);
+  assert.equal(r.body.marketSearchComplete, true);
+  assert.equal(r.body.candidates[0].distanceKm, null);
+  assert.equal(r.body.candidates[0].radiusKm, null);
+  assert.ok(r.body.candidates[0].slots.length > 0);
+  assert.equal(r.body.escalation, undefined);
+  assert.ok(!calls.some((c) => c.name === "mark_trainer_no_replacement"));
+});
 for (const noMatch of [false, true])
   test(`far-future persisted appointment with complete date evidence is classified by the existing search: noMatch=${noMatch}`, async () => {
     const { c, calls } = setup();
     c.schedule.date = "2030-04-01";
     c.preferences = [];
     c.evidence_dates = [c.schedule.date];
-    if (noMatch) c.zones = [];
+    if (noMatch)
+      c.leaves = [
+        {
+          instructor_id: ids.candidate,
+          status: "approved",
+          from_date: c.schedule.date,
+          to_date: c.schedule.date,
+          all_day: true,
+        },
+      ];
     const r = await search();
     assert.equal(r.status, 200);
     assert.equal(r.body.marketSearchComplete, true);
+    // Approved leave over the class excludes the instructor entirely; otherwise
+    // they are listed with a real slot.
     assert.equal(r.body.candidates.length, noMatch ? 0 : 1);
+    if (!noMatch) assert.ok(r.body.candidates[0].slots.length > 0);
     assert.equal(r.body.availabilitySource, "scheduled_class");
     if (noMatch) assert.equal(r.body.escalation.status, "no_replacement");
     else assert.equal(r.body.candidates[0].slots[0].date, c.schedule.date);
-    assert.ok(!calls.some((call) => call.name === "assign_trainer_slot"));
+    assert.ok(!calls.some((call) => /^assign_trainer_slot/.test(call.name)));
   });
 // A mixed roster: one valid active instructor ~5.6 km away, plus instructors
 // that are NEARER (0 km) with a valid zone, vehicle and free slot but a
@@ -521,9 +817,10 @@ test("search lists only active instructors; non-active ones never appear, even w
     r.body.candidates.map((i) => i.id),
     [ids.candidate],
   );
-  // Filtered BEFORE ranking: the 0 km non-active instructors cannot satisfy the
-  // 3 km radius stage, so the search widens to the active instructor at 8 km.
-  assert.equal(r.body.stage, 8);
+  // Filtered BEFORE ranking: the non-active instructors are never listed, and
+  // no radius stage cuts the list short.
+  assert.equal(r.body.stage, "service-area");
+  assert.deepEqual(r.body.searchedRadii, [3, 5, 8]);
   assert.equal(r.body.reasons["Trainer unavailable"], NON_ACTIVE_ROSTER.length);
   const body = JSON.stringify(r.body);
   for (const [label] of NON_ACTIVE_ROSTER)
@@ -547,7 +844,7 @@ test("each eligible instructor carries their registered address next to the exis
   assert.ok(candidate.distanceKm > 0 && candidate.distanceKm < 3);
   const lookups = calls.filter((x) => x.name === "table:Instructor.select");
   assert.deepEqual(lookups[0].params, {
-    columns: "id_instructor,address",
+    columns: "id_instructor,address,areas",
     column: "id_instructor",
     values: [ids.candidate],
   });
@@ -615,24 +912,44 @@ test("the Edge response filters by saved learner timing even when a client reque
   // windows, rather than forcing the original Wednesday appointment.
   assert.ok(result.body.candidates.length);
   assert.equal(result.body.escalation, undefined);
+  const all = result.body.candidates.flatMap((i) => i.slots);
+  // Alternatives still obey the learner's saved windows...
   assert.ok(
-    result.body.candidates
-      .flatMap((i) => i.slots)
+    all
+      .filter((s) => s.preferred)
       .every(
         (s) =>
           s.date === "2030-01-01" &&
           s.start_time >= "06:00" &&
-          s.end_time <= "09:00" &&
-          s.preferred,
+          s.end_time <= "09:00",
+      ),
+  );
+  assert.ok(all.some((s) => s.preferred));
+  // ...and the ONLY other option is the class's own saved date/time with a
+  // different instructor (never a browser-supplied or invented time).
+  assert.ok(
+    all
+      .filter((s) => !s.preferred)
+      .every(
+        (s) =>
+          s.date === c.schedule.date &&
+          s.start_time === c.schedule.start_time &&
+          s.end_time === c.schedule.end_time,
       ),
   );
   c.instructors[1].unavailability = [{ day_of_week: "tuesday", all_day: true }];
   result = await search();
-  assert.equal(result.body.candidates.length, 0);
-  assert.ok(!calls.some((c) => c.name === "assign_trainer_slot"));
+  // Tuesday (the learner's only window) is now blocked: no learner-window
+  // alternative remains, only the class's own saved time.
+  assert.ok(
+    result.body.candidates
+      .flatMap((i) => i.slots)
+      .every((s) => !s.preferred && s.date === c.schedule.date),
+  );
+  assert.ok(!calls.some((c) => /^assign_trainer_slot/.test(c.name)));
   noDecisions(calls);
 });
-test("preference-first discovery excludes nearer trainers with wrong timing or language even if browser asks to relax choices", async () => {
+test("the learner's selected windows still gate every listed trainer's slots (even if the browser asks to relax choices); language no longer excludes", async () => {
   const { c, calls } = setup();
   c.strict_preferences = false;
   c.preferences = [{ day_of_week: 2, time_slot: "6-9" }];
@@ -676,20 +993,38 @@ test("preference-first discovery excludes nearer trainers with wrong timing or l
     coverage_preferences: { languages: ["English"] },
   });
   assert.equal(r.status, 200);
-  assert.equal(r.body.stage, 5);
+  assert.equal(r.body.stage, "service-area");
+  const listed = Object.fromEntries(r.body.candidates.map((i) => [i.id, i]));
+  // Everyone is listed once: the English-only instructor is NOT excluded for
+  // the learner's Kannada preference, and nobody is dropped for timing.
   assert.deepEqual(
-    r.body.candidates.map((i) => i.id),
-    [matching],
+    Object.keys(listed).sort(),
+    [ids.candidate, matching, wrongTime].sort(),
   );
-  assert.ok(
-    r.body.candidates[0].slots.every(
-      (s) =>
+  assert.equal(r.body.candidates.length, 3);
+  // The learner's selected Tuesday 6-9 window still gates every alternative slot.
+  for (const i of r.body.candidates)
+    for (const s of i.slots.filter((s) => s.preferred))
+      assert.ok(
         s.date === "2030-01-01" &&
-        s.start_time >= "06:00" &&
-        s.end_time <= "09:00" &&
-        s.preferred,
+          s.start_time >= "06:00" &&
+          s.end_time <= "09:00",
+        `${i.id} offered ${s.date} ${s.start_time}`,
+      );
+  assert.ok(listed[matching].slots.some((s) => s.preferred));
+  assert.ok(listed[ids.candidate].slots.some((s) => s.preferred));
+  // The wrong-timing trainer is offered only the class's saved time.
+  assert.ok(listed[wrongTime].slots.length > 0);
+  assert.ok(
+    listed[wrongTime].slots.every(
+      (s) =>
+        !s.preferred &&
+        s.date === c.schedule.date &&
+        s.start_time === c.schedule.start_time,
     ),
   );
+  // Ordered by distance within the same group (3 km first, then 5 km).
+  assert.equal(r.body.candidates.at(-1).id, matching);
   assert.ok(
     !calls.some((c) => /assign_trainer_slot|ops_override/.test(c.name)),
   );
@@ -950,7 +1285,7 @@ test("selected-slot rescheduling reuses the existing atomic RPC with authenticat
     body = await rescheduleInput(c);
   const r = await request({ ...body, actor: "forged", fingerprint: "forged" });
   assert.equal(r.status, 200);
-  const write = calls.find((c) => c.name === "assign_trainer_slot");
+  const write = calls.find((c) => c.name === "assign_trainer_slot_standard");
   assert.deepEqual(write.params, {
     p_schedule_id: 101,
     p_replacement_id: body.replacementId,
@@ -963,6 +1298,400 @@ test("selected-slot rescheduling reuses the existing atomic RPC with authenticat
     p_fingerprint: "fresh-snapshot",
   });
   assert.equal(write.key, "service");
+});
+test("the affected class's own date/time can be kept with another instructor even outside the learner's windows", async () => {
+  const { c, calls } = setup();
+  // Learner windows exclude the saved class time entirely.
+  c.preferences = [{ day_of_week: 2, time_slot: "18-21" }];
+  const r = await search();
+  const candidate = r.body.candidates.find((i) =>
+    i.slots.some(
+      (s) =>
+        s.date === c.schedule.date && s.start_time === c.schedule.start_time,
+    ),
+  );
+  assert.ok(candidate, "same-time option is offered");
+  const slot = candidate.slots.find(
+    (s) => s.date === c.schedule.date && s.start_time === c.schedule.start_time,
+  );
+  assert.equal(slot.preferred, false);
+  const write = await request({
+    action: "reschedule",
+    scheduleId: 101,
+    replacementId: candidate.id,
+    slot,
+    expected: identity(c),
+    reason: "Keep the same class time with a new instructor",
+  });
+  assert.equal(write.status, 200);
+  const rpc = calls.find((x) => x.name === "assign_trainer_slot_standard");
+  assert.equal(rpc.params.p_replacement_id, candidate.id);
+  assert.equal(rpc.params.p_date, c.schedule.date);
+  assert.equal(rpc.params.p_start, c.schedule.start_time);
+  assert.equal(rpc.params.p_end, c.schedule.end_time);
+  assert.equal(rpc.key, "service");
+});
+test("a same-time option for an instructor who is busy then is never offered or committed", async () => {
+  const { c, calls } = setup();
+  c.preferences = [{ day_of_week: 2, time_slot: "18-21" }];
+  c.schedules.push({
+    ...c.schedule,
+    id: 777,
+    learner_id: "someone-else",
+    instructor_id: c.instructors[1].id_instructor,
+  });
+  const r = await search();
+  assert.ok(
+    r.body.candidates
+      .flatMap((i) => i.slots)
+      .every(
+        (s) =>
+          !(
+            s.date === c.schedule.date && s.start_time === c.schedule.start_time
+          ),
+      ),
+  );
+  const forged = await request({
+    action: "reschedule",
+    scheduleId: 101,
+    replacementId: c.instructors[1].id_instructor,
+    slot: {
+      date: c.schedule.date,
+      start_time: c.schedule.start_time,
+      end_time: c.schedule.end_time,
+    },
+    expected: identity(c),
+    reason: "Forged same-time attempt",
+  });
+  assert.equal(forged.status, 409);
+  assert.ok(!calls.some((x) => /^assign_trainer_slot/.test(x.name)));
+});
+const classRecord = (n, over = {}) => ({
+  audit_id: `audit-${n}`,
+  original_instructor_id: ids.source,
+  learner_id: ids.learner,
+  schedule_id: 500 + n,
+  new_instructor_id: ids.candidate,
+  new_instructor_name: "Replacement",
+  reassigned_at: "2030-01-01T00:00:00Z",
+  awaiting_acceptance: false,
+  schedule: {
+    id: 500 + n,
+    learner_id: ids.learner,
+    instructor_id: ids.candidate,
+    course_id: null,
+    lesson_id: null,
+    date: `2099-02-0${n}`,
+    start_time: "10:00:00",
+    end_time: "11:00:00",
+    status: "booked",
+    isTentative: false,
+    started_at: null,
+  },
+  ...over,
+});
+function seedReallocated(c, count = 2) {
+  c.progressLearners = [c.learner];
+  c.reassignments = Array.from({ length: count }, (_, i) => classRecord(i + 1));
+  c.audits = [
+    {
+      id: "audit-1",
+      schedule_id: 501,
+      responsible_party: "unknown",
+      reason_note:
+        "trainer_unavailable\nResponsible party: instructor\nContext: Called Operations",
+      actor_id: ids.actor,
+      occurred_at: "2030-01-01T00:00:00Z",
+      previous_schedule: {
+        date: "2099-01-01",
+        start_time: "09:00:00",
+        end_time: "10:00:00",
+      },
+      reason: {
+        code: "legacy_reallocation",
+        display_name: "Existing reallocation workflow",
+      },
+    },
+    {
+      id: "audit-2",
+      schedule_id: 502,
+      responsible_party: "operations",
+      reason_note: "On leave",
+      actor_id: ids.actor,
+      occurred_at: "2030-01-02T00:00:00Z",
+      previous_schedule: null,
+      reason: { code: "no_available_slot", display_name: "No available slot" },
+    },
+  ];
+  c.reallocationCases = [
+    { id: "case-501", schedule_id: 501 },
+    { id: "case-502", schedule_id: 502 },
+  ];
+  c.reallocationEvents = [
+    {
+      id: "event-501-new",
+      reallocation_id: "case-501",
+      new_instructor_id: ids.candidate,
+      created_at: "2030-01-01T00:00:01Z",
+      notifications: { learner: "sent", instructor: "failed" },
+      notification_errors: { instructor: "WhatsApp delivery failed" },
+    },
+    // An older event for the SAME class must not override the newest one.
+    {
+      id: "event-501-old",
+      reallocation_id: "case-501",
+      new_instructor_id: ids.candidate,
+      created_at: "2029-12-31T00:00:00Z",
+      notifications: { learner: "pending", instructor: "pending" },
+      notification_errors: {},
+    },
+    // Another class's event must never be attached to this class.
+    {
+      id: "event-502",
+      reallocation_id: "case-502",
+      new_instructor_id: ids.candidate,
+      created_at: "2030-01-02T00:00:01Z",
+      notifications: { learner: "skipped", instructor: "sent" },
+      notification_errors: {},
+    },
+  ];
+}
+test("each reallocated class carries its own reason, responsible party, context, previous slot and notification status", async () => {
+  const { c } = setup();
+  seedReallocated(c);
+  const r = await request({ action: "affected", instructorId: ids.source });
+  assert.equal(r.status, 200);
+  const classes = r.body.learners.flatMap((l) => l.reallocatedClasses);
+  assert.equal(classes.length, 2);
+  const one = classes.find((x) => x.schedule_id === 501);
+  const two = classes.find((x) => x.schedule_id === 502);
+  assert.deepEqual(one.details, {
+    reason_code: "trainer_unavailable",
+    reason_label: "Trainer unavailable",
+    responsible_party: "instructor",
+    context: "Called Operations",
+    actor_id: ids.actor,
+    occurred_at: "2030-01-01T00:00:00Z",
+    previous_schedule: {
+      date: "2099-01-01",
+      start_time: "09:00:00",
+      end_time: "10:00:00",
+    },
+    // The newest event for THIS class; its id lets Operations send/retry it.
+    notification_event_id: "event-501-new",
+    notifications: { learner: "sent", instructor: "failed" },
+    notification_errors: { instructor: "WhatsApp delivery failed" },
+    // Only the database state reader can supply claim start times.
+    notification_claimed_at: null,
+  });
+  // Older free-text reassignments keep their structured column and note.
+  assert.equal(two.details.reason_code, "no_available_slot");
+  assert.equal(two.details.responsible_party, "operations");
+  assert.equal(two.details.context, "On leave");
+  // The legacy "skipped" value is reported as pending: it has not been sent.
+  assert.equal(two.details.notification_event_id, "event-502");
+  assert.deepEqual(two.details.notifications, {
+    learner: "pending",
+    instructor: "sent",
+  });
+  assert.equal(two.details.previous_schedule, null);
+});
+test("the database state reader supplies sending / stalled / sent, with claim start times, for the Reallocated list", async () => {
+  const { c } = setup();
+  seedReallocated(c);
+  const started = "2030-01-01T00:00:05Z";
+  c.notificationStates = [
+    // Class 501 (event-501-new): learner delivered, instructor stalled.
+    {
+      event_id: "event-501-new",
+      recipient: "learner",
+      status: "sent",
+      stale: false,
+      claimed_at: null,
+      attempts: 1,
+      last_error: null,
+    },
+    {
+      event_id: "event-501-new",
+      recipient: "instructor",
+      status: "sending",
+      stale: true,
+      claimed_at: started,
+      attempts: 1,
+      last_error: null,
+    },
+    // Class 502 (event-502): learner still sending (fresh), instructor failed.
+    {
+      event_id: "event-502",
+      recipient: "learner",
+      status: "sending",
+      stale: false,
+      claimed_at: started,
+      attempts: 1,
+      last_error: null,
+    },
+    {
+      event_id: "event-502",
+      recipient: "instructor",
+      status: "failed",
+      stale: false,
+      claimed_at: null,
+      attempts: 1,
+      last_error: "WhatsApp delivery failed; see Notification History.",
+    },
+  ];
+  const r = await request({ action: "affected", instructorId: ids.source });
+  assert.equal(r.status, 200);
+  const classes = r.body.learners.flatMap((l) => l.reallocatedClasses);
+  const one = classes.find((x) => x.schedule_id === 501).details;
+  const two = classes.find((x) => x.schedule_id === 502).details;
+  assert.deepEqual(one.notifications, {
+    learner: "sent",
+    instructor: "stalled",
+  });
+  assert.deepEqual(one.notification_claimed_at, { instructor: started });
+  assert.deepEqual(one.notification_errors, {});
+  assert.deepEqual(two.notifications, {
+    learner: "sending",
+    instructor: "failed",
+  });
+  assert.deepEqual(two.notification_claimed_at, { learner: started });
+  assert.deepEqual(two.notification_errors, {
+    instructor: "WhatsApp delivery failed; see Notification History.",
+  });
+  // Only the newest event of the class is used; the older one is never queried.
+  assert.equal(one.notification_event_id, "event-501-new");
+});
+test("an older database without the state reader falls back to the event summary (never stalled)", async () => {
+  const { c } = setup();
+  seedReallocated(c);
+  delete c.notificationStates;
+  const r = await request({ action: "affected", instructorId: ids.source });
+  const one = r.body.learners
+    .flatMap((l) => l.reallocatedClasses)
+    .find((x) => x.schedule_id === 501).details;
+  assert.deepEqual(one.notifications, {
+    learner: "sent",
+    instructor: "failed",
+  });
+  assert.equal(one.notification_claimed_at, null);
+});
+test("a failed audit read leaves the queue intact and the details explicitly unavailable", async () => {
+  const { c } = setup();
+  seedReallocated(c);
+  c.auditError = { code: "XX000", message: "audit unavailable" };
+  const r = await request({ action: "affected", instructorId: ids.source });
+  assert.equal(r.status, 200);
+  const classes = r.body.learners.flatMap((l) => l.reallocatedClasses);
+  assert.equal(classes.length, 2);
+  for (const item of classes) assert.equal(item.details, null);
+});
+test("an audit row for a different class is never attached", async () => {
+  const { c } = setup();
+  seedReallocated(c, 1);
+  c.audits[0].schedule_id = 999;
+  const r = await request({ action: "affected", instructorId: ids.source });
+  const [item] = r.body.learners.flatMap((l) => l.reallocatedClasses);
+  assert.equal(item.details, null);
+});
+test("no audit reads happen when nothing was reallocated", async () => {
+  const { calls } = setup();
+  await request({ action: "affected", instructorId: ids.source });
+  assert.ok(
+    !calls.some((x) => x.name === "table:schedule_change_event.select"),
+  );
+});
+async function structuredBody(c, changeReason) {
+  const body = await rescheduleInput(c);
+  delete body.reason;
+  return { ...body, changeReason };
+}
+test("a structured reason (code + responsible party + optional context) is the audit text of the existing atomic RPC", async () => {
+  const { c, calls } = setup();
+  const body = await structuredBody(c, {
+    reasonCode: "trainer_unavailable",
+    responsibleParty: "instructor",
+    note: "  Called Operations at 9am  ",
+  });
+  assert.equal((await request(body)).status, 200);
+  const write = calls.find((x) => x.name === "assign_trainer_slot_standard");
+  assert.equal(
+    write.params.p_reason,
+    "trainer_unavailable\nResponsible party: instructor\nContext: Called Operations at 9am",
+  );
+  assert.equal(write.params.p_actor, ids.actor);
+  assert.equal(write.key, "service");
+});
+test("additional context is optional", async () => {
+  const { c, calls } = setup();
+  const body = await structuredBody(c, {
+    reasonCode: "no_available_slot",
+    responsibleParty: "unknown",
+  });
+  assert.equal((await request(body)).status, 200);
+  assert.equal(
+    calls.find((x) => x.name === "assign_trainer_slot_standard").params
+      .p_reason,
+    "no_available_slot\nResponsible party: unknown",
+  );
+  const empty = setup();
+  const blank = await structuredBody(empty.c, {
+    reasonCode: "no_available_slot",
+    responsibleParty: "learner",
+    note: "   ",
+  });
+  assert.equal((await request(blank)).status, 200);
+  assert.equal(
+    empty.calls.find((x) => x.name === "assign_trainer_slot_standard").params
+      .p_reason,
+    "no_available_slot\nResponsible party: learner",
+  );
+});
+for (const [label, changeReason] of [
+  ["missing reason code", { responsibleParty: "unknown" }],
+  [
+    "reason code outside the active reassignment catalog",
+    { reasonCode: "made_up", responsibleParty: "unknown" },
+  ],
+  [
+    "unknown responsible party",
+    { reasonCode: "trainer_unavailable", responsibleParty: "nobody" },
+  ],
+  ["missing responsible party", { reasonCode: "trainer_unavailable" }],
+  [
+    "oversized context",
+    {
+      reasonCode: "trainer_unavailable",
+      responsibleParty: "unknown",
+      note: "x".repeat(401),
+    },
+  ],
+  [
+    "non-text context",
+    {
+      reasonCode: "trainer_unavailable",
+      responsibleParty: "unknown",
+      note: { evil: true },
+    },
+  ],
+  ["non-object reason", "trainer_unavailable"],
+])
+  test(`a structured reason with ${label} is rejected before any class write`, async () => {
+    const { c, calls } = setup();
+    const r = await request(await structuredBody(c, changeReason));
+    assert.equal(r.status, 400);
+    assert.ok(!calls.some((x) => /^assign_trainer_slot/.test(x.name)));
+  });
+test("the legacy free-text reason still works for bulk reallocation", async () => {
+  const { c, calls } = setup();
+  const body = await rescheduleInput(c);
+  assert.equal(typeof body.reason, "string");
+  assert.equal((await request(body)).status, 200);
+  assert.match(
+    calls.find((x) => x.name === "assign_trainer_slot_standard").params
+      .p_reason,
+    /^trainer_unavailable\n/,
+  );
 });
 test("remaining eligible instructors after the top three can also be rescheduled", async () => {
   const { c, calls } = setup();
@@ -978,7 +1707,8 @@ test("remaining eligible instructors after the top three can also be rescheduled
   const body = await rescheduleInput(c, 4);
   assert.equal((await request(body)).status, 200);
   assert.equal(
-    calls.find((c) => c.name === "assign_trainer_slot").params.p_replacement_id,
+    calls.find((c) => c.name === "assign_trainer_slot_standard").params
+      .p_replacement_id,
     body.replacementId,
   );
 });
@@ -1013,7 +1743,7 @@ for (const [label, change] of [
       body = await rescheduleInput(c);
     change(body);
     assert.ok([400, 409].includes((await request(body)).status));
-    assert.ok(!calls.some((c) => c.name === "assign_trainer_slot"));
+    assert.ok(!calls.some((c) => /^assign_trainer_slot/.test(c.name)));
   });
 for (const [label, change] of [
   [
@@ -1054,7 +1784,7 @@ for (const [label, change] of [
       body = await rescheduleInput(c);
     change(c, body);
     assert.equal((await request(body)).status, 409);
-    assert.ok(!calls.some((c) => c.name === "assign_trainer_slot"));
+    assert.ok(!calls.some((c) => /^assign_trainer_slot/.test(c.name)));
   });
 test("a concurrent SQL rejection is an error, never a successful reschedule", async () => {
   const { c } = setup(),
@@ -1281,7 +2011,7 @@ test("override reuses the existing atomic RPC as the signed-in user, with a fres
     p_fingerprint: "fresh-snapshot",
     p_note: "Support approved a pickup outside the usual area",
   });
-  assert.ok(!calls.some((x) => x.name === "assign_trainer_slot"));
+  assert.ok(!calls.some((x) => /^assign_trainer_slot/.test(x.name)));
   assert.ok(!calls.some((x) => x.name === "mark_trainer_no_replacement"));
 });
 
@@ -1343,7 +2073,7 @@ test("override is limited to a booked class (a cancelled recovery class uses the
 });
 
 test("a database rejection (stale fingerprint, overlap, missing escalation) is surfaced, not swallowed", async () => {
-  for (const [error, status] of [
+  for (const [error, status, plain] of [
     [
       { code: "40001", message: "Availability changed. Refresh and retry." },
       409,
@@ -1351,6 +2081,7 @@ test("a database rejection (stale fingerprint, overlap, missing escalation) is s
     [
       { code: "23514", message: "Replacement unavailable: no_available_slot" },
       409,
+      "The instructor has no free time for the whole class: another class, the travel buffer or the working hours get in the way.",
     ],
     [
       {
@@ -1366,7 +2097,8 @@ test("a database rejection (stale fingerprint, overlap, missing escalation) is s
     c.assignmentError = error;
     const r = await request(overrideBody(c));
     assert.equal(r.status, status);
-    assert.equal(r.body.error, error.message);
+    assert.equal(r.body.error, plain ?? error.message);
+    if (plain) assert.equal(r.body.reason, "no_available_slot");
   }
 });
 
@@ -1572,7 +2304,7 @@ test("batched discovery authenticates once and returns the same sanitized projec
       ),
     ),
   );
-  assert.doesNotMatch(JSON.stringify(batch.body), /PRIVATE|sla_due/);
+  assert.doesNotMatch(JSON.stringify(batch.body), /PRIVATE/);
 });
 
 for (const instructorIds of [

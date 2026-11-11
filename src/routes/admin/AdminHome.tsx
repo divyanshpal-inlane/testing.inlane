@@ -17,6 +17,7 @@ import {
   Loader2,
   Lock,
   LogOut,
+  MailCheck,
   Map,
   MessageSquare,
   PhoneCall,
@@ -319,13 +320,6 @@ const featureConfig: Partial<
     link: "/admin/sales-dashboard",
     color: "text-cyan-500",
   },
-  trainer_coverage_view: {
-    title: "Instructor Zone Map",
-    description: "Open the existing map and Trainer Coverage learner views",
-    icon: Map,
-    link: "/admin/instructor-zone-map",
-    color: "text-indigo-500",
-  },
   instructor_zone_map: {
     title: "Instructor Zone Map",
     description: "View and edit instructor service-area polygons on a map",
@@ -510,12 +504,7 @@ export default function AdminHome() {
         perm !== "admin_management" &&
         perm !== "view_unmasked_phone_numbers" &&
         perm !== "view_unmasked_customer_phone_numbers" &&
-        perm !== "view_unmasked_car_numbers" &&
-        // Coverage is still embedded in this same map, not a second module.
-        !(
-          perm === "trainer_coverage_view" &&
-          userPermissions.includes("instructor_zone_map")
-        ),
+        perm !== "view_unmasked_car_numbers",
     ) // Filter out admin_management, view_unmasked_phone_numbers and view_unmasked_car_numbers
     .map((perm) => {
       const feature = featureConfig[perm];
@@ -701,6 +690,33 @@ export default function AdminHome() {
                 <CardContent>
                   <Button className="w-full" variant="ghost">
                     Access User Management
+                  </Button>
+                </CardContent>
+              </Link>
+            </Card>
+          )}
+
+          {(currentAdmin?.is_admin || currentAdmin?.is_super_admin) && (
+            <Card className="border-emerald-200 transition-all hover:shadow-lg">
+              <Link to="/admin/lesson-alerts">
+                <CardHeader>
+                  <div className="flex items-center gap-4">
+                    <div className="rounded-lg bg-emerald-100 p-2 text-emerald-700">
+                      <MailCheck size={24} />
+                    </div>
+                    <div>
+                      <CardTitle className="text-xl">
+                        Lesson Alert Tests
+                      </CardTitle>
+                      <CardDescription className="mt-1">
+                        Send test emails for all 16 lesson alert scenarios
+                      </CardDescription>
+                    </div>
+                  </div>
+                </CardHeader>
+                <CardContent>
+                  <Button className="w-full" variant="ghost">
+                    Open Alert Test Dashboard
                   </Button>
                 </CardContent>
               </Link>

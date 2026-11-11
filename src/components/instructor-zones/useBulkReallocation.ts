@@ -29,6 +29,12 @@ import {
   useTrainerCoverage,
 } from "./useTrainerCoverage";
 
+const isAccessDeniedMessage = (message?: string | null) =>
+  !!message &&
+  /permission|sign in|access.*(?:denied|required)|unauthorized|forbidden/i.test(
+    message,
+  );
+
 export function useBulkReallocation(sourceId: string) {
   const client = useQueryClient();
   const { user } = useAuth();
@@ -43,6 +49,7 @@ export function useBulkReallocation(sourceId: string) {
   const runningRef = useRef(false);
   const [refreshing, setRefreshing] = useState(false);
   const [message, setMessage] = useState("");
+  const [assignmentAccessDenied, setAssignmentAccessDenied] = useState(false);
   const stopRef = useRef(false);
   const observedEscalations = useRef(new Set<string>());
   const alive = useRef(true);
@@ -62,6 +69,8 @@ export function useBulkReallocation(sourceId: string) {
     });
   };
   const ready =
+    !assignmentAccessDenied &&
+    !coverage.accessDenied &&
     !coverage.isDiscoveryLoading &&
     !coverage.discoveryError &&
     coverage.contexts.some((c) => c.instructor.id_instructor === sourceId);
@@ -177,11 +186,7 @@ export function useBulkReallocation(sourceId: string) {
       edit(key, { reviewed: true, selected: true, notice: null });
   };
   const invalidate = () => {
-    for (const key of [
-      ...schedulingQueryKeys,
-      "trainer-escalation-queue",
-      "trainer-escalation-case",
-    ])
+    for (const key of schedulingQueryKeys)
       void client.invalidateQueries({ queryKey: [key] });
   };
   const refresh = async (onlyKey?: string) => {
@@ -202,6 +207,7 @@ export function useBulkReallocation(sourceId: string) {
       const activeKeys = new Set(
         bulkSources([ctx], sourceId).map((s) => s.key),
       );
+      let searchDenied = false;
       const results = await Promise.all(
         rowsRef.current
           .filter(
@@ -217,7 +223,10 @@ export function useBulkReallocation(sourceId: string) {
                 staleTime: 0,
               });
               return d.source.key;
-            } catch {
+            } catch (error) {
+              searchDenied ||= isAccessDeniedMessage(
+                error instanceof Error ? error.message : String(error),
+              );
               return null;
             }
           }),
@@ -232,7 +241,16 @@ export function useBulkReallocation(sourceId: string) {
             : d,
         ),
       );
+      // Only an explicit, freshly authorized refresh can reveal retained rows.
+      if (alive.current && !searchDenied) setAssignmentAccessDenied(false);
     } catch (error) {
+      if (
+        alive.current &&
+        isAccessDeniedMessage(
+          error instanceof Error ? error.message : String(error),
+        )
+      )
+        setAssignmentAccessDenied(true);
       setMessage(
         error instanceof Error ? error.message : "Refresh failed. Try again.",
       );
@@ -268,7 +286,14 @@ export function useBulkReallocation(sourceId: string) {
               learner_id: row.source.learnerId,
             },
           }),
-        result: (key, outcome, error, savedStatus) =>
+        result: (key, outcome, error, savedStatus) => {
+          if (!alive.current) return;
+          if (isAccessDeniedMessage(error)) {
+            // Do not wait for background discovery to hide cached class data
+            // after an assignment request is refused by existing Operations auth.
+            stopRef.current = true;
+            setAssignmentAccessDenied(true);
+          }
           change((old) =>
             old.map((row) =>
               row.source.key === key
@@ -286,7 +311,8 @@ export function useBulkReallocation(sourceId: string) {
                   }
                 : row,
             ),
-          ),
+          );
+        },
         // Each SERVER call already rereads authoritative availability. Do not
         // rescan every instructor/class after every row in a large pass; mark
         // cached options stale now and refresh active coverage once at the end.
@@ -316,16 +342,10 @@ export function useBulkReallocation(sourceId: string) {
   return {
     drafts,
     coverage,
-    accessDenied: [
-      coverage.discoveryError,
-      ...searches.map((s) => s.error),
-    ].some(
-      (error) =>
-        error &&
-        /permission|sign in|Admin\/Support access|unauthorized|forbidden/i.test(
-          error.message,
-        ),
-    ),
+    accessDenied:
+      assignmentAccessDenied ||
+      coverage.accessDenied ||
+      searches.some((search) => isAccessDeniedMessage(search.error?.message)),
     ready,
     running,
     refreshing,
@@ -369,7 +389,8 @@ export function useBulkReallocation(sourceId: string) {
         selected: false,
         needsRefresh: false,
         error: null,
-        notice: "Saved through the existing escalation resolution workflow.",
+        notice:
+          "Saved through the existing No Replacement resolution workflow.",
       });
       invalidate();
     },

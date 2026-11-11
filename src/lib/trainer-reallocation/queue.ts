@@ -4,7 +4,7 @@ import type {
   AffectedLearner,
   AffectedResponse,
   CoverageCase,
-  CoverageSlaCase,
+  ReassignedClass,
   ReplacementResponse,
 } from "./types";
 
@@ -22,58 +22,20 @@ export const matchesTrainerQuery = (
     .includes(q);
 };
 
-// Preserve the existing stuck definition. Queue and reports must
-// consume this single projection rather than inventing a second stuck rule.
-export const isStuckCase = (status: string | undefined) =>
+// Failed replacement cases can still recover their cancelled original class.
+export const isRecoveryCaseStatus = (status: string | undefined) =>
   status === "rejected" || status === "expired";
-// The escalation a Support resolution (manual override / reschedule) may close.
+// The existing No Replacement case a manual override / reschedule may close.
 // This mirrors the database guard in `ops_override_trainer_coverage` exactly:
 // an open no-replacement case, or a rejected/expired recovery case that still
-// carries its no-replacement reason. Anything else is not an open escalation.
+// carries its no-replacement reason. This is not a level-based escalation.
 export const isOpenNoReplacementCase = (
   c: Pick<CoverageCase, "status" | "escalation_reason"> | null | undefined,
 ) =>
   !!c &&
   (c.status === "no_replacement" ||
-    (isStuckCase(c.status) &&
+    (isRecoveryCaseStatus(c.status) &&
       c.escalation_reason?.startsWith("no_replacement:") === true));
-// Legacy fallback only: used when a context has no canonical `stuck`
-// projection (e.g. an older cached payload, or a fixture built without it).
-// The canonical six-condition projection in `trainer_coverage_stuck()` is the
-// real source of truth once present - see `canonicalStuckLearnerIds()` below.
-export const isStuckLearner = (
-  item: AffectedLearner,
-  cases: CoverageCase[] = [],
-) =>
-  item.reallocationStatus === "Stuck" ||
-  cases.some((c) => isStuckCase(c.status));
-// One shared membership set for a given context's canonical stuck projection.
-// Trainer Coverage dashboard, the Stuck Learners queue and any other Phase 1
-// Support view that needs "is this learner stuck" must all read this, not a
-// second slightly-different predicate.
-export function canonicalStuckLearnerIds(
-  context: Pick<AffectedResponse, "stuck">,
-): Set<string> | null {
-  return context.stuck
-    ? new Set(context.stuck.learners.map((l) => l.learner.id))
-    : null;
-}
-// Every open trainer-related reallocation case whose configured SLA has
-// already elapsed, across every loaded instructor context, most overdue
-// first. One case object even if it is visible from more than one context
-// (it cannot be: a case belongs to exactly one previous_instructor_id/context,
-// but a defensive de-dupe by id keeps this correct if that ever changes).
-export function breachedSlaCases(
-  contexts: readonly Pick<AffectedResponse, "stuck">[],
-): CoverageSlaCase[] {
-  const byId = new Map<string, CoverageSlaCase>();
-  for (const context of contexts)
-    for (const c of context.stuck?.cases ?? [])
-      if (c.sla_breached) byId.set(c.id, c);
-  return [...byId.values()].sort(
-    (a, b) => b.overdue_seconds - a.overdue_seconds,
-  );
-}
 type ReplacementSearchResult = Pick<
   ReplacementResponse,
   "candidates" | "marketSearchComplete" | "stage"
@@ -95,7 +57,12 @@ function classReplacementStatus(
   if (search === null) return "unknown";
   if (search) {
     if (search.marketSearchComplete === false) return "unknown";
-    if (search.candidates.length > 0) return "pending";
+    // Discovering an instructor is not assigning one: a broad search also lists
+    // instructors with NO assignable slot. Only a real slot makes a class
+    // Pending; none anywhere in the complete roster check is No Replacement.
+    // This is unchanged by "nearby" tracking below: an assignable instructor,
+    // near or far, still keeps the class (and its assignment UI) in Pending.
+    if (search.candidates.some((c) => c.slots.length > 0)) return "pending";
     return search.marketSearchComplete === true &&
       search.stage === "service-area"
       ? "no_replacement"
@@ -104,6 +71,40 @@ function classReplacementStatus(
   return cases.some((c) => isOpenNoReplacementCase(c))
     ? "no_replacement"
     : "unknown";
+}
+
+// "Nearby" mirrors the picker's own badges: inside a verified service-area
+// polygon, or within the configured 3 / 5 / 8 km search stage. A candidate is
+// FAR only when the server explicitly reports both (outside every polygon and
+// beyond the last stage). A response that carries neither field (older server,
+// no proximity evidence) is never taken as proof of "far": nothing is invented.
+const isNearbyCandidate = (c: {
+  slots: { length: number };
+  inServiceArea?: boolean;
+  radiusKm?: number | null;
+}) =>
+  c.slots.length > 0 &&
+  (c.inServiceArea === true ||
+    c.radiusKm != null ||
+    (c.inServiceArea === undefined && c.radiusKm === undefined));
+// No Replacement Found now tracks "no NEARBY assignable instructor", not "zero
+// assignable instructor anywhere": the broader fetch can find someone outside
+// the service area / matching radius, and that still keeps the class (and its
+// assignment UI) in Reallocation Pending — unchanged. This predicate is
+// deliberately independent of (and can overlap with) `classReplacementStatus`,
+// exactly like every other category here ("categories may overlap", below).
+function classHasNoNearbyReplacement(
+  search: ReplacementSearchResult | null | undefined,
+  cases: CoverageCase[],
+): boolean {
+  if (search === null) return false;
+  if (search) {
+    if (search.marketSearchComplete === false) return false;
+    if (search.marketSearchComplete !== true || search.stage !== "service-area")
+      return false;
+    return !search.candidates.some(isNearbyCandidate);
+  }
+  return cases.some((c) => isOpenNoReplacementCase(c));
 }
 
 export function coverageQueueRows(
@@ -121,7 +122,7 @@ export function coverageQueueRows(
             s,
             item.coverageStatus !== "reallocated" &&
               (context.cases ?? []).some(
-                (c) => c.schedule_id === s.id && isStuckCase(c.status),
+                (c) => c.schedule_id === s.id && isRecoveryCaseStatus(c.status),
               ),
           ),
         ),
@@ -133,28 +134,31 @@ export function coverageQueueRows(
           (c) => c.schedule_id != null && classes.has(c.schedule_id),
         );
         const pending = item.coverageStatus !== "reallocated";
-        const canonicalStuck = canonicalStuckLearnerIds(context);
-        const stuck =
-          pending &&
-          (canonicalStuck
-            ? canonicalStuck.has(item.learner.id)
-            : isStuckLearner(item, cases));
-        const classified = item.schedules.map((schedule) => ({
-          schedule,
-          status: !pending
-            ? "unknown"
-            : item.unconfirmedScheduleIds?.includes(schedule.id)
-              ? "pending" // An existing replacement is awaiting confirmation, not another search.
-              : classReplacementStatus(
-                  searches.get(schedule.id),
-                  cases.filter((c) => c.schedule_id === schedule.id),
-                ),
-        }));
+        const classified = item.schedules.map((schedule) => {
+          const schedCases = cases.filter((c) => c.schedule_id === schedule.id);
+          const confirming = item.unconfirmedScheduleIds?.includes(schedule.id);
+          return {
+            schedule,
+            status: !pending
+              ? "unknown"
+              : confirming
+                ? "pending" // An existing replacement is awaiting confirmation, not another search.
+                : classReplacementStatus(searches.get(schedule.id), schedCases),
+            // Independent of `status` above — see classHasNoNearbyReplacement.
+            noNearby:
+              pending &&
+              !confirming &&
+              classHasNoNearbyReplacement(
+                searches.get(schedule.id),
+                schedCases,
+              ),
+          };
+        });
         const pendingSchedules = classified
           .filter((c) => c.status === "pending")
           .map((c) => c.schedule);
         const noReplacementSchedules = classified
-          .filter((c) => c.status === "no_replacement")
+          .filter((c) => c.status === "no_replacement" || c.noNearby)
           .map((c) => c.schedule);
         return {
           context,
@@ -169,17 +173,54 @@ export function coverageQueueRows(
                 .filter((c) => c.status === "unknown")
                 .map((c) => c.schedule)
             : [],
-          stuck,
           noReplacement: noReplacementSchedules.length > 0,
         };
       }),
   );
 }
+// One reassigned CLASS. A learner whose five classes were reallocated one by
+// one has five of these, while their remaining classes stay in Pending.
+export interface ReallocatedRecord {
+  key: string;
+  learner: AffectedLearner["learner"];
+  originalInstructor: { id: string; name: string };
+  record: ReassignedClass;
+}
+export function reallocatedRecords(
+  rows: ReturnType<typeof coverageQueueRows>,
+): ReallocatedRecord[] {
+  const seen = new Set<number>();
+  const out: ReallocatedRecord[] = [];
+  for (const row of rows)
+    for (const record of row.item.reallocatedClasses ?? []) {
+      // A replacement still awaiting confirmation is not a completed record;
+      // a class that is no longer upcoming belongs to history.
+      if (record.awaiting_acceptance || seen.has(record.schedule_id)) continue;
+      if (!isActionableCoverageClass(record.schedule)) continue;
+      seen.add(record.schedule_id);
+      out.push({
+        key: `${record.audit_id}:${record.schedule_id}`,
+        learner: row.item.learner,
+        originalInstructor: {
+          id: row.context.instructor.id_instructor,
+          name: row.context.instructor.name,
+        },
+        record,
+      });
+    }
+  return out.sort(
+    (a, b) =>
+      Date.parse(b.record.reassigned_at) - Date.parse(a.record.reassigned_at) ||
+      a.record.schedule_id - b.record.schedule_id,
+  );
+}
+export const countReallocatedRecords = (
+  rows: ReturnType<typeof coverageQueueRows>,
+) => reallocatedRecords(rows).length;
 export type CoverageQueueView =
   | "affected"
   | "pending"
   | "reallocated"
-  | "stuck"
   | "no_replacement";
 // Count people, not classes or original-instructor rows. Keep membership tied
 // to the exact predicate used by the learner lists (categories may overlap).
@@ -198,7 +239,6 @@ export function inCoverageView(
   view: CoverageQueueView,
 ) {
   if (view === "affected") return true;
-  if (view === "stuck") return row.stuck;
   if (view === "no_replacement") return row.noReplacement;
   if (view === "pending") return row.pendingSchedules.length > 0;
   return row.item.coverageStatus === "reallocated";

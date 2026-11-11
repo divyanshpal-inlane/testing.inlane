@@ -80,13 +80,13 @@ async function api(body) {
 async function seed() {
   db(`TRUNCATE "Schedule",trainer_reallocation,trainer_reallocation_event,notification_log,schedule_change_event CASCADE;
  UPDATE "Admin" SET is_super_admin=false,is_admin=true WHERE id='${actor}'; DELETE FROM admin_permissions WHERE admin_id='${actor}';
- INSERT INTO admin_permissions(admin_id,permission) VALUES('${actor}','schedule_management'),('${actor}','trainer_coverage_view'),('${actor}','trainer_coverage_reassign');
+ INSERT INTO admin_permissions(admin_id,permission) VALUES('${actor}','schedule_management');
  UPDATE "Instructor" SET status=CASE WHEN id_instructor='${source}' THEN 'inactive' ELSE 'active' END,enabled=true WHERE id_instructor IN ('${source}','${x}','${y}');
  UPDATE "Instructor" SET latitude=12.9701,longitude=77.59 WHERE id_instructor='${x}';
  UPDATE "Learner" SET name='Learner A',enabled=true WHERE id='${learnerA}';
  DELETE FROM schedule_preferences;
  INSERT INTO schedule_preferences(learner_id,day_of_week,time_slot) SELECT id,extract(dow FROM ((now() AT TIME ZONE 'Asia/Kolkata')::date+4))::integer,slot::public.time_slot FROM "Learner" CROSS JOIN (VALUES('9-12'),('12-15')) windows(slot);
- INSERT INTO app_settings(key,value) VALUES('trainer_coverage','{"stuck_risk_window_hours":36,"stuck_no_class_threshold_days":5,"reallocation_sla_hours":24,"reschedule_search_window_days":7,"repeated_reschedule_trigger":3,"trainer_caused_miss_trigger":1}') ON CONFLICT(key) DO UPDATE SET value=excluded.value;
+ INSERT INTO app_settings(key,value) VALUES('trainer_coverage','{"stuck_risk_window_hours":36,"stuck_no_class_threshold_days":5,"reschedule_search_window_days":7,"repeated_reschedule_trigger":3,"trainer_caused_miss_trigger":1}') ON CONFLICT(key) DO UPDATE SET value=excluded.value;
  BEGIN; SET LOCAL session_replication_role=replica;
  INSERT INTO "Schedule"(id,learner_id,instructor_id,course_id,lesson_id,enrollment_id,date,start_time,end_time,status,"isTentative") VALUES
  (100,'${learnerA}','${source}','${course}','${lesson1}','00000000-0000-4000-8000-000000000030',(now() AT TIME ZONE 'Asia/Kolkata')::date+2,'09:00','10:00','booked',false),
@@ -202,7 +202,7 @@ async function screen() {
       sourceId: source,
       sourceName: "Phase0 source",
       user: { id: actor },
-      permissions: ["trainer_coverage_view", "trainer_coverage_reassign"],
+      permissions: ["schedule_management"],
       superAdmin: false,
     },
   );
@@ -312,8 +312,9 @@ test("REAL single-pass bulk: 3 learners / 4 classes, ranked suggestions, eligibl
     assert.equal(audit.actors, true);
     assert.equal(audit.reasons, true);
     assert.equal(
-      calls.filter((c) => c.kind === "rpc" && c.name === "assign_trainer_slot")
-        .length,
+      calls.filter(
+        (c) => c.kind === "rpc" && /^assign_trainer_slot/.test(c.name),
+      ).length,
       3,
     );
     await expect(
@@ -475,10 +476,10 @@ test("REAL concurrent-slot conflict is rejected by the existing server even thou
     await p.close();
   }
 });
-test("REAL stored permission denial: a View-only Operations user cannot orchestrate assignment writes", async () => {
+test("REAL stored module authorization denial prevents assignment writes", async () => {
   await seed();
   db(
-    `DELETE FROM admin_permissions WHERE admin_id='${actor}' AND permission='trainer_coverage_reassign';`,
+    `DELETE FROM admin_permissions WHERE admin_id='${actor}' AND permission='schedule_management';`,
   );
   const before = read(
     "SELECT jsonb_build_object('digest',md5(string_agg(to_jsonb(s)::text,'' ORDER BY id))) FROM \"Schedule\" s;",
@@ -492,7 +493,7 @@ test("REAL stored permission denial: a View-only Operations user cannot orchestr
     expected: {},
   });
   assert.equal(result.status, 403);
-  assert(!calls.some((c) => c.name === "assign_trainer_slot"));
+  assert(!calls.some((c) => /^assign_trainer_slot/.test(c.name)));
   assert.deepEqual(
     read(
       "SELECT jsonb_build_object('digest',md5(string_agg(to_jsonb(s)::text,'' ORDER BY id))) FROM \"Schedule\" s;",
@@ -543,7 +544,7 @@ test("REAL mandatory reason, stale class identity and unranked slot cannot bypas
     `BEGIN; SET LOCAL session_replication_role=replica; UPDATE "Schedule" SET start_time='08:00',end_time='09:00' WHERE id=100; COMMIT;`,
   );
   assert.equal((await api(body)).status, 409);
-  assert(!calls.some((c) => c.name === "assign_trainer_slot"));
+  assert(!calls.some((c) => /^assign_trainer_slot/.test(c.name)));
   assert.equal(
     read("SELECT jsonb_build_object('n',count(*)) FROM schedule_change_event;")
       .n,
@@ -589,7 +590,7 @@ test("REAL lost response after commit is reconciled from canonical audited evide
       1,
     );
     assert.equal(
-      calls.filter((c) => c.name === "assign_trainer_slot").length,
+      calls.filter((c) => /^assign_trainer_slot/.test(c.name)).length,
       1,
     );
     assert.equal(
@@ -604,14 +605,20 @@ test("REAL lost response after commit is reconciled from canonical audited evide
 });
 test("REAL no ordinary replacement uses the existing no-replacement case and never invents or submits a trainer", async () => {
   await seed();
+  // Broad discovery lists the whole active roster regardless of distance (only
+  // badges depend on it), so moving the learner far away no longer produces a
+  // real no-replacement case: x and y would still be listed, with real slots,
+  // as last-resort "everyone else" candidates. Make both of them genuinely
+  // unavailable at the affected class time instead — the only thing class-time
+  // eligibility is allowed to exclude on.
   db(
-    `UPDATE "Learner" SET address_lat=13.5,address_lng=78.1 WHERE id='${learnerB}';`,
+    `UPDATE "Instructor" SET status='on_break' WHERE id_instructor IN ('${x}','${y}');`,
   );
   const p = await screen();
   try {
     await expect(p.page.getByTestId("bulk-row")).toHaveCount(4);
     await expect(row(p.page, 102)).toContainText("No Replacement Found");
-    await expect(row(p.page, 102)).toContainText("existing escalation");
+    await expect(row(p.page, 102)).toContainText("existing case");
     assert.equal(
       read(
         `SELECT jsonb_build_object('n',count(*)) FROM trainer_reallocation WHERE schedule_id=102 AND status='no_replacement';`,
@@ -619,11 +626,11 @@ test("REAL no ordinary replacement uses the existing no-replacement case and nev
       1,
     );
     assert(!requests.some((r) => r.action === "reschedule"));
-    assert(!calls.some((c) => c.name === "assign_trainer_slot"));
+    assert(!calls.some((c) => /^assign_trainer_slot/.test(c.name)));
   } finally {
     await p.close();
     db(
-      `UPDATE "Learner" SET address_lat=12.97,address_lng=77.59 WHERE id='${learnerB}';`,
+      `UPDATE "Instructor" SET status='active' WHERE id_instructor IN ('${x}','${y}');`,
     );
   }
 });

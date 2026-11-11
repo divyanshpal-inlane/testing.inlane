@@ -100,20 +100,15 @@ function fixture() {
     holdCommit: false,
     release: null,
     failRefresh: false,
-    grants: ["trainer_coverage_view", "trainer_coverage_reassign"],
+    grants: ["schedule_management"],
     superAdmin: false,
   };
   const request = async (body) => {
     state.calls.push(structuredClone(body));
-    if (
-      !state.superAdmin &&
-      (!state.grants.includes("trainer_coverage_view") ||
-        (body.action === "reschedule" &&
-          !state.grants.includes("trainer_coverage_reassign")))
-    )
+    if (!state.superAdmin && !state.grants.includes("schedule_management"))
       return {
         status: 403,
-        body: { error: "Trainer Coverage permission required" },
+        body: { error: "Admin/Support access required" },
       };
     if (body.action === "affectedBatch")
       return state.failRefresh
@@ -509,18 +504,22 @@ test("search loading/error/no-replacement states are independent and do not bloc
     await p.close();
   }
 });
-for (const permissions of [
-  [],
-  ["trainer_coverage_view"],
-  ["trainer_coverage_reassign"],
-])
-  test(`component denies ${JSON.stringify(permissions)} before data hooks mount`, async () => {
-    const p = await screen({ permissions });
+for (const grants of [[], ["instructor_management"]])
+  test(`existing backend module denial hides classes for ${JSON.stringify(grants)}`, async () => {
+    const p = await screen({
+      configure: (s) => {
+        s.grants = grants;
+      },
+    });
     try {
-      await expect(
-        p.page.getByText("Access Denied", { exact: true }),
-      ).toBeVisible();
-      assert.equal(p.state.calls.length, 0);
+      await expect(p.page.getByRole("alert")).toContainText(
+        "access was denied",
+      );
+      await expect(p.page.getByTestId("bulk-row")).toHaveCount(0);
+      assert.equal(
+        p.state.calls.filter((c) => c.action === "reschedule").length,
+        0,
+      );
     } finally {
       await p.close();
     }
@@ -576,7 +575,7 @@ test("backend View denial hides retained rows until successful access revalidati
     await expect(p.page.getByRole("alert")).toContainText("access was denied");
     await expect(p.page.getByTestId("bulk-row")).toHaveCount(0);
     await expect(p.page.getByText("Learner A", { exact: true })).toHaveCount(0);
-    p.state.grants = ["trainer_coverage_view", "trainer_coverage_reassign"];
+    p.state.grants = ["schedule_management"];
     await p.page
       .getByRole("button", { name: "Retry access", exact: true })
       .click();
@@ -647,22 +646,39 @@ test("backend permission revocation during commit rejects writes and stops later
       })
       .click();
     await review(p.page);
-    p.state.grants = ["trainer_coverage_view"];
+    p.state.grants = [];
     await p.page
       .getByRole("button", {
         name: "Commit 4 valid reviewed assignments",
         exact: true,
       })
       .click();
-    await expect(rawRow(p.page, 100)).toContainText(
-      "Trainer Coverage permission required",
-    );
+    await expect(p.page.getByRole("alert")).toContainText("access was denied");
+    await expect(p.page.getByTestId("bulk-row")).toHaveCount(0);
     assert.equal(
       p.state.calls.filter((c) => c.action === "reschedule").length,
       1,
     );
-    await expect(p.page.getByTestId("bulk-summary")).toContainText(
-      "0 completed · 1 need attention",
+    assert.equal(
+      p.state.context.learners.reduce(
+        (n, l) => n + l.reallocatedClasses.length,
+        0,
+      ),
+      0,
+    );
+    // Restoring the existing module grant is not an automatic retry. A fresh
+    // authorized read can reveal the retained drafts, but cannot write them.
+    p.state.grants = ["schedule_management"];
+    await p.page
+      .getByRole("button", { name: "Retry access", exact: true })
+      .click();
+    await p.page
+      .getByRole("button", { name: "Back to all rows", exact: true })
+      .click();
+    await loaded(p.page);
+    assert.equal(
+      p.state.calls.filter((c) => c.action === "reschedule").length,
+      1,
     );
   } finally {
     await p.close();
@@ -754,7 +770,7 @@ test("filtering the row list retains simultaneous selections; review still inclu
     await p.close();
   }
 });
-test("existing no-replacement cases cannot use ordinary bulk override or bypass escalation permissions", async () => {
+test("existing no-replacement cases retain manual resolution without a feature permission gate", async () => {
   const p = await screen({
     configure: (s) => {
       s.context.cases.push({
@@ -772,11 +788,13 @@ test("existing no-replacement cases cannot use ordinary bulk override or bypass 
   });
   try {
     await expect(rawRow(p.page, 102)).toContainText(
-      "No Replacement Found · existing escalation",
+      "No Replacement Found · existing case",
     );
-    await expect(rawRow(p.page, 102)).toContainText(
-      "Escalations permission is required",
-    );
+    await expect(
+      rawRow(p.page, 102).getByRole("button", {
+        name: "Resolve No Replacement case",
+      }),
+    ).toBeVisible();
     await expect(
       rawRow(p.page, 102).getByLabel("Replacement trainer for class 102"),
     ).toHaveCount(0);

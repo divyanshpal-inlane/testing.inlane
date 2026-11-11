@@ -7,14 +7,14 @@ Instructor Management → the existing Instructor Polygon Map (`/admin/instructo
 - **Affected Learners** is the overview: current affected learners plus learners with verified completed reassignments from that source.
 - **Reallocation Pending** shows learners with remaining affected classes, including partial reassignments and existing assignments not yet confirmed. No learner response is required.
 - **Reallocated** shows learners with no remaining affected class and a committed reassignment backed by a real scheduled class with the audited new instructor. Merely choosing a candidate, viewing slots, an audit label or a failed booking does not complete reallocation.
-- Instructor-specific **Affected Learners** remains scoped to that instructor. Queue and stuck/no-replacement views reuse the same context/cache and map highlighting.
+- Instructor-specific **Affected Learners** remains scoped to that instructor. Queue and no-replacement views reuse the same context/cache and map highlighting.
 - Flow: **affected learner selected → eligible nearby instructors (top 3, plus remaining below) → instructor's available slots → mandatory Reason → Reschedule Class**, with back navigation at every step. Selecting a candidate or a slot only updates local UI state; nothing is written until **Reschedule Class** is clicked, and it stays disabled until an instructor, a slot and a reason are all set.
 - Clicking Reschedule Class reuses the existing eligibility/ranking/availability engine and the existing atomic, audited `assign_trainer_slot` commit path (the same one every other reallocation route uses) - no duplicate API, table or booking logic. A successful commit refreshes the existing coverage/scheduling caches so the learner reflects **Reallocated** only once a real `Schedule` row and audit event exist; a rejected commit (stale class, slot taken, concurrent booking) leaves the learner Pending with the server's validation message. No automatic assignment, worker, cron, learner approval or messaging flow is introduced.
 - Polygon editing, rough/verified modes, status/search/location filters and dirty-state protection are preserved.
 
-### Learner search in all five sections
+### Learner search in all four sections
 
-**Affected Learners**, **Reallocation Pending**, **Reallocated**, **Stuck Learners**
+**Affected Learners**, **Reallocation Pending**, **Reallocated**
 and **No Replacement Found** share a learner-name search input that filters
 **immediately as Support types**, like the polygon map's instructor filter.
 The input fills the row: there is no separate Search button, and the clear
@@ -47,6 +47,71 @@ node tests/trainer-reallocation/detection-db.mjs       # installed-schema clone,
 ```
 
 Migration `20261018100000_phase1_trainer_coverage_detection.sql` expands the existing status CHECK, adds private read helpers/source index and narrowly patches the existing coverage/context/completion RPC bodies while preserving security/ACLs and other logic. It never replays Phase 0 or updates instructor, learner, class, incident or payment records. Production deployment/application is not part of this local work.
+
+## Instructor discovery: the whole roster
+
+The Affected Learners instructor picker lists **every active, non-backup instructor**, like the Reschedule Requests picker, instead of only the first successful radius stage. It is an opt-in mode of the shared engine (`findTrainerReplacements(..., { broad: true })`, exposed as `findAllInstructorReplacements()`), so the instructor-leave flow and Manual Recovery keep their existing strict behaviour.
+
+**What the search does**
+
+- Searches the 3, 5 and 8 km stages together and never stops at the first match. `searchedRadii` is always `[3, 5, 8]` (or the configured stages) and `stage` is `"service-area"`.
+- Lists each instructor once. The learner-window search and the unchanged-class-time search are merged per instructor (`withSameTimeOptions`), so nobody is duplicated and the slots are the union.
+- Adds no new request: the existing `search` action and the existing `Instructor` read now also return `areas` for the picker label (one read, in batches of at most 60 ids).
+
+**Filters removed from discovery and eligibility** (and not re-added in another layer of the search): verified service-area polygon, vehicle details, transmission and language preference, and the two-wheeler "cannot be verified" stop. A missing pickup location no longer hides everyone; it only leaves distance and badges blank.
+
+**Checks that remain (unchanged):** company-backup exclusion, a mandatory gender requirement, payment / enrollment / class eligibility, full-duration availability inside the learner's selected windows, bookings and the travel buffer, unavailability and imported calendar events, daily capacity, learner unavailability and the consecutive / two-hour rules, and the fresh re-match plus the assignment RPC on every save. Active/enabled status and approved leave are judged **at the affected class time** rather than "currently active" — see the next section.
+
+**Listed is not assignable.** An instructor who cannot take the class right now (a scheduling conflict, daily capacity reached, or a Phase 0 calendar/unavailability restriction) is still listed, but with **no slots** and `unassignableReasons`. An instructor who is not eligible **at the affected class time** (inactive, on break, or on approved leave covering it) is not listed at all — see below. The picker shows the reason when a listed-but-blocked instructor is selected, nothing can be selected or sent for them, and the server refuses a forged slot. Only an instructor with a real slot counts as a replacement option: the queue, the No Replacement case, the map highlight, the legacy list and the bulk suggestion all use `slots.length > 0`.
+
+**Ordering** (distance, then workload and name, inside each group): 1) within 3 km, 2) within 5 km, 3) within 8 km, 4) other instructors inside a verified service area, 5) everyone else. Unknown locations sort last in their group and are never given a fabricated distance.
+
+**Badges** (`instructor-label.ts`): **Matching Area** when the pickup is inside the instructor's verified, non-rough polygon; **Matching Radius** when the instructor's base is within the 3 / 5 / 8 km search (the stage is kept in `radiusKm`, not repeated). Each badge appears at most once, in the order Area then Radius (both when both apply, as in Reschedule Requests); neither means just the name and the distance. The label is "Name (areas)", falling back to a shortened registered address.
+
+**No Replacement Found.** A learner is No Replacement only when the roster check completed and _nobody_ has an assignable slot (everyone is busy, on leave, at capacity or inactive). It is never decided by polygon, vehicle, transmission or language. Pending means at least one instructor has a real slot. The original case, Manual Recovery (Manual Override / Reschedule) and audit history are unchanged.
+
+## Database assignment validation matches broad discovery
+
+The standard Trainer Reallocation assignment (the `reschedule` action on an Affected Learner) now accepts an instructor discovered by the broad search — outside the polygon, or with a vehicle / transmission / language mismatch — **provided every mandatory check still passes**. The mandatory checks (company-backup exclusion, mandatory gender, payment, full-duration availability, bookings/buffer, leave/calendar, daily capacity, learner constraints) are unchanged and independently re-checked by the database on every save.
+
+**How:** `phase0_assignment_rejection(p_schedule, p_instructor, p_automatic, p_affected)` (`20261013121000_phase0_scheduling_rpcs.sql`) gained a 4th, optional argument. `p_affected` is NULL for every existing caller (instructor leave replacement, Manual Recovery, Reschedule Requests) and they are validated exactly as before: current status only, and the service-area / vehicle / transmission / language checks all still apply. Only the standard reallocation assignment supplies it, which (a) judges the instructor **at the affected class time** instead of by current status (next section), and (b) skips the service-area / vehicle / transmission / language checks — the two-wheeler "cannot be verified" stop is part of the same skipped group. `assign_trainer_slot` itself **keeps its original 9-argument signature** (other migrations and local scripts patch/hash it by that exact signature); the standard flow is flagged through a new, separate, service-only entry point, `assign_trainer_slot_standard`, which sets a transaction-local flag and calls `assign_trainer_slot` — same locks, same fresh-fingerprint re-check, same audit trail, same everything else. The Edge function calls `assign_trainer_slot_standard` only for the standard `reschedule` action; every other action (Manual Recovery's `escalationReschedule`, `overrideAssign`) is unchanged and still calls `assign_trainer_slot` directly. If the database does not yet have `assign_trainer_slot_standard` (not deployed), the Edge function falls back to the original `assign_trainer_slot` — the pre-existing strict validation, never anything weaker.
+
+A refusal the backend still enforces (for example a company-backup instructor, a mandatory gender mismatch, or an instructor made unavailable between discovery and save) is never swallowed: the Edge function turns the refusal code into a plain-language reason (and returns the `reason` code itself).
+
+## Instructor eligibility at the affected class time
+
+Eligibility for the standard reallocation flow (discovery _and_ assignment) is judged at the **affected class's own date/time**, not by the instructor's current status. This matters because an instructor's status changes over time and the affected class may be days or weeks away.
+
+**What the existing data can say about the future.** `Instructor.status`/`enabled` describe the instructor **now**; `instructor_status_log` (written by an existing trigger on every status change) is a history of **past** changes. Neither records a **future** status, and a return date is never assumed from the mere passage of time — an instructor who is currently On Break or Inactive, with nothing recorded, stays **excluded** no matter how far away the class is.
+
+**The new source of truth**, added by this task: `instructor_status_schedule` (a new table — instructor, `effective_at` timestamptz, `new_status`, who recorded it, when). A row is honoured only if no _real_ status change (in `instructor_status_log`) has happened since it was recorded — so a later manual change always overrides a stale recorded return. Reading it is internal only (no grants to `anon`/`authenticated`); Operations has no UI for it yet, so in practice every instructor is still judged by current status until rows start being recorded through some other process (a script, or a future UI). This is a conservative, additive change: with zero rows in the table, behaviour is identical to "current status, except an instructor made active by database update takes effect immediately" — nothing is assumed that was not true before.
+
+**The rule**, implemented by three new, access-restricted SQL functions:
+
+- `trainer_status_at(instructor, instant)`: the latest applicable recorded change at or before that instant, otherwise the current status (`enabled=false` counts as inactive, as elsewhere).
+- `trainer_available_at_class_time(instructor, date, start, end)`: **true** only if the instructor is confirmed `active` at the start of the class **and** no recorded change away from `active` lands strictly inside it (a change landing exactly at the end does not count — the class has already finished), **and** no **approved** leave overlaps any part of the class (pending/rejected/cancelled leave never count; leave without usable hours is treated as overlapping; there is no travel buffer here — the buffer is the existing, separate per-slot scheduling check).
+- `trainer_recorded_status_changes(instructor)`: the helper the other two share, filtering out superseded rows.
+
+An instructor who fails this check is **excluded from the picker entirely** (not listed with no slots) — this is Scenarios A and C of the requirement: a currently-active instructor who will be inactive/on-break/on-leave at the class is never shown, and a currently-inactive/on-break instructor confirmed active throughout the class **is** shown (Scenario B), with real slots.
+
+**Where it is wired in:** `get_trainer_reallocation_context()` now also returns `available_at_class_time` and `status_at_class` per instructor (part of the payload, so a change to either changes the context fingerprint the assignment re-checks). The TypeScript engine's broad-discovery mode (`findAllInstructorReplacements`) reads that flag when present and falls back to "currently active, no approved leave overlapping the class" when it is absent (an older payload). `phase0_assignment_rejection`'s reallocation mode (`p_affected` set) uses `trainer_available_at_class_time` directly for both the affected class and the slot actually being assigned, so a status/leave change after discovery is independently caught at save time — a stale cached search can never assign someone who has since become unavailable. The strict matcher (instructor leave, Manual Recovery) is unaffected: it still judges by current status only, exactly as before.
+
+## No Replacement Found is a tracking view
+
+Because discovery now lists instructors outside the service area and matching radius, "no instructor at all" is rare. **No Replacement Found** therefore tracks learners with **no NEARBY assignable instructor**: nobody with a real slot who is inside a verified service area (Matching Area) or within the 3 / 5 / 8 km search (Matching Radius).
+
+- Membership (`queue.ts`, `classHasNoNearbyReplacement`) is evaluated per class from the same complete roster search. A class with only far-away assignable instructors is listed here **and stays in Reallocation Pending**, where those instructors can still be assigned; the categories overlap, as before. A class with nobody assignable is listed here only.
+- Incomplete or failed searches are never counted (they stay unverified), exactly as before.
+- Opening a learner shows the existing read-only learner, affected class and original instructor details. The instructor dropdown, slot picker, assignment controls and Manual Recovery are not shown (`viewOnly` in `TrainerReallocationPanel`). Reallocation Pending and the instructor search are unchanged.
+- No database change: the classification is derived on the client; the existing no-replacement case rows and migrations are untouched.
+
+## No travel gap in Trainer Reallocation
+
+A free time is never refused for the class-to-class **travel gap** (`instructor_gap_minutes`, 15 minutes in the local data). The affected class's own time and the learner's preferred windows are offered whenever the instructor has no overlapping class, leave, unavailability or calendar event, even when another learner's class ends exactly when this one starts. The engine's broad mode (`findTrainerReplacements(..., { broad: true })`) validates with the gap set to 0, and `phase0_assignment_rejection` does the same when `p_affected` is supplied (the standard reallocation path). Real overlaps still block. Every other flow (instructor-leave replacement, Reschedule Requests, Manual Recovery, the Sales Dashboard) keeps the gap.
+
+## Reallocation Pending has one section: Reallocate
+
+The "Standard replacement" / "Manual recovery" switch and the Manual Override / Reschedule resolution forms are gone from Reallocation Pending. Broad discovery already lists every active instructor, including those outside the service area or matching radius, so there is no separate manual path: pick an instructor and a slot, give the reason and use **Reallocate Class**. The backend still validates every save. No Replacement Found is view-only (above). The standalone resolution form remains only for non-request-style layouts.
 
 ## Phase 1 - coverage queue and eligible instructor discovery
 
@@ -90,9 +155,9 @@ On a successful reschedule the panel resets the `trainer-replacements` query cac
 
 - Checking an affected class evaluates the full database roster, independent of map name/status/location filters. Search expands **3 → 5 → 8 km → the whole eligible market**; every replacement must still cover the pickup and satisfy the real class time/preferences and other constraints. A farther qualifying trainer prevents a No Replacement classification. Missing data, disabled configuration, an unsupported search horizon or a failed request are not completed empty market searches: they require Operations review instead.
 - Only a **completed** whole-market check with zero eligible replacements records the learner in **No Replacement Found**, using the existing case and shared queue. The learner remains Affected/Pending until a real reassignment succeeds. Classification happens when the affected class is checked, not via a startup scan, new worker or automatic assignment.
-- A valid affected class with no replacement is recorded once in existing `trainer_reallocation`/`trainer_reallocation_event` via service-only `mark_trainer_no_replacement`. Polling does not duplicate cases/events or reset age. Existing rejected/expired stuck status is preserved. No new case table/counter is introduced. A genuinely later incident after completed assignment opens a new episode while retaining its resolved case/history.
+- A valid affected class with no replacement is recorded once in existing `trainer_reallocation`/`trainer_reallocation_event` via service-only `mark_trainer_no_replacement`. Polling does not duplicate cases/events or reset age. Existing rejected/expired case status is preserved for recovery. No new case table/counter is introduced. A genuinely later incident after completed assignment opens a new episode while retaining its resolved case/history.
 
-`coverageQueueRows` powers the queue filters. The **stuck definition is unchanged** (the existing rejected/expired-case rule, with the legacy `Stuck` label retained). It is shared by detection, recovery and queue; a different class's No Replacement display label cannot hide a still-failed case. There is no second stuck detector. Startup retains zero global Schedule reads; closing a view cancels pending query waits and queued requests.
+`coverageQueueRows` powers the four queue filters. Rejected/expired cases remain recoverable through the existing reallocation and No Replacement paths; there is no separate learner-risk list, SQL projection or risk/inactivity configuration. The original unapplied policy migration now seeds and validates only the reschedule-search and incident-detection settings. No rollback migration or cleanup job is required. Startup retains zero global Schedule reads; closing a view cancels pending query waits and queued requests.
 
 **Reallocated opens the completed learner list directly; there is no History button or audit-log view in any learner section.** The former history displayed technical events, including failed `no_replacement` searches (`old trainer → Unknown` and internal rejection details). Those events are not completed assignments and must never populate Reallocated. Database audit/case records remain intact for diagnostics and accountability; only their Support-facing history UI was removed. The existing `buildCoverageProgress()` projection still requires a committed new-instructor assignment backed by the actual saved Schedule record, no remaining affected classes and no unfinished instructor confirmation. Partial, failed and merely selected replacements cannot count as completed. Learner cards/details show the saved new instructor and scheduled classes, retaining live learner search, loading, empty, error and Retry states.
 
@@ -217,7 +282,7 @@ The Edge function uses the pinned bundled native-Deno Supabase JS build (`2.47.1
 
 Per-instructor `trainer-coverage` and per-class `trainer-replacements` Query identities are unchanged, so every section, selected instructor and detail panel shares existing results and invalidation. Class searches have their own four-request queue rather than waiting behind unrelated instructors. Selecting a class moves its existing queued search to the front without making a duplicate request. Query combinations, queue projections, section filters and counts are memoized/structurally shared so unchanged polling responses and map edits do not rebuild learner lists. Existing 20-second discovery and 30-second search polling, focus refresh and mutation invalidations remain enabled.
 
-Affected, Reallocated and Stuck lists/counts become ready after discovery; they no longer wait for unrelated class searches. Pending and No Replacement still wait for the actual search evidence, and incomplete/failed checks never count as proof of eligibility or no replacement. Counts use the same unique-learner predicates as their lists; no partial-roster totals are presented as complete. Failed members remain individually retryable without discarding successful members. Search failures remain visible/retryable even when an independent discovery-backed list is ready.
+Affected and Reallocated lists/counts become ready after discovery; they no longer wait for unrelated class searches. Pending and No Replacement still wait for the actual search evidence, and incomplete/failed checks never count as proof of eligibility or no replacement. Counts use the same unique-learner predicates as their lists; no partial-roster totals are presented as complete. Failed members remain individually retryable without discarding successful members. Search failures remain visible/retryable even when an independent discovery-backed list is ready.
 
 Requests time out after 20 seconds. Closing the last owner cancels query waits and removes queued work, but cancelling one instructor never aborts other instructors sharing its HTTP batch. Closing a panel does not cancel the map's shared background loader. Older SDKs may ignore the network abort signal, so the cancellation race also releases stalled queue entries. Failed loads show Retry rather than a misleading empty list, while healthy instructor results stay visible.
 
@@ -257,3 +322,34 @@ TRAINER_PLAYWRIGHT_CHANNEL=chrome node scripts/test-trainer-decisions-ui.mjs
 The historical browser-runner filename is retained for command compatibility; it no longer tests or enables learner decision collection. It builds with dummy localhost credentials, blocks unmocked remote requests, and restores the real development bundle afterward. Sender tests use mocks only. Production services, real notifications and customer-data fixtures are never used.
 
 Scoped lint → type check → development build is the validation order. Keep unrelated staged/unstaged work and existing diagnostic/test baselines intact.
+
+## Manual reassignment notifications
+
+Reallocating a class (ordinary reschedule, manual override, No Replacement reschedule) commits the assignment through the unchanged audited `assign_trainer_slot` / override RPCs and **sends no WhatsApp message**. The former post-commit hook is removed; no trigger, cron job or background worker notifies on assignment.
+
+Operations sends the two approved messages (`reassignment_customer` to the learner, `reassignment_trainer` to the replacement instructor; existing templates and Heltar service) from the **Reallocated** list with the per-record **Send Notification** button, which is shown on every record:
+
+| Stored state                                                    | Button                                                                         |
+| --------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| both Pending                                                    | Send Notification (enabled)                                                    |
+| both Failed                                                     | Retry failed notifications (enabled)                                           |
+| one Sent, other Pending/Failed                                  | Retry pending/failed notification (enabled)                                    |
+| a recipient still Sending within 10 minutes / request in flight | Sending… (disabled, loading)                                                   |
+| a recipient Sending for **more than 10 minutes** (stalled)      | Retry stalled notification (enabled; chip "Sending stalled — retry available") |
+| both Sent                                                       | Sent (visible, disabled)                                                       |
+
+Overall status: **Sent** (both sent), **Partially Sent** (exactly one sent), **Failed** (both failed), otherwise **Pending**.
+
+Duplicate protection is in the database (existing `20261002_100000_trainer_reallocation.sql`): `trainer_reallocation_notification` holds one row per (event, recipient) with `UNIQUE(event_id, recipient)`. `claim_reassignment_notifications()` locks the event row, then claims only recipients that are pending, failed, or whose `sending` claim is older than a 10-minute lease; a **sent recipient is never claimed**. `finish_reassignment_notification()` records the outcome and only the holder of the current claim token can finish it. A recipient is marked Sent only after the Heltar service confirms delivery. The event's `notifications` / `notification_errors` summary is rewritten from these rows in the same transaction, so statuses survive refresh and sign-in. The service role has read-only access to the table; every write goes through the two functions.
+
+### Stalled Sending and uncertain delivery
+
+Every claim records when it started (`claimed_at`). `reassignment_notification_lease()` (10 minutes) is the only definition of how long a claim is trusted. `reassignment_notification_states()` reports each recipient's state and whether a `sending` claim is **stalled** (older than the lease, i.e. a worker that crashed or hung), using the database clock; the Reallocated list shows it as "Sending stalled — retry available" and keeps the button enabled so Operations can retry from the tab. Retrying claims only unsent recipients; a Sent recipient is never claimed and a fresh Sending claim is never taken over.
+
+Before a stalled claim is retried, `claim_reassignment_notifications()` looks in `notification_log` (written by the existing sender only after the provider accepted the message) for proof the abandoned attempt delivered. If found, the recipient is closed as **Sent** (`confirmed_sent`) and nothing is resent. `reconcile_reassignment_notification()` applies the same evidence to a claim whose outcome is uncertain; it never marks an attempt Failed without evidence.
+
+The Edge function prepares the sender (provider key check and module import) **before** claiming anything, so a preparation failure leaves every recipient untouched. A provider call that throws is a definite failure (Failed, retryable). A provider call that has not answered within 25 seconds is _uncertain_: it is settled from log evidence, otherwise left Sending and settled when it finally answers; it is never recorded as Failed.
+
+Residual duplicate risk (cannot be removed without provider-side idempotency): if the provider accepted a message but its answer was lost _and_ the sender's own log row could not be written, or the log row is still `pending` when a stalled claim is retried (a provider call that is still hanging after 10 minutes), the retry sends the message again. The Heltar `refId` is deterministic per event and recipient; whether Heltar deduplicates on it has not been confirmed.
+
+`TRAINER_REALLOCATION_DISABLE_NOTIFICATIONS=true` (used by the local runtime) makes the send action refuse with a clear message and change nothing.

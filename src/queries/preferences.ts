@@ -27,6 +27,7 @@ export function invalidateSchedulingRequestQueries(
         ? ["learnerRescheduleRequests", learnerId]
         : ["learnerRescheduleRequests"],
     }),
+    queryClient.invalidateQueries({ queryKey: ["scheduling-request-stats"] }),
   ]);
 }
 
@@ -309,6 +310,79 @@ export type SchedulingRequests = Exclude<
   Awaited<ReturnType<typeof useSchedulingRequests>>["data"],
   null | undefined
 >;
+
+export type SchedulingRequestStats = {
+  new_today: number;
+  new_pending: number;
+  new_resolved_today: number;
+};
+
+// Live counters for the Schedule Management header: new student requests
+// that came in today, how many of those are still pending, and how many
+// were resolved (scheduled) today. Computed in Postgres (same de-dup rule
+// as the "New Schedules" queue) so it can't drift from what admins see
+// in the list.
+export function useSchedulingRequestStats() {
+  return useQuery({
+    queryKey: ["scheduling-request-stats"],
+    queryFn: async () => {
+      // Cast: `supabase.rpc` typings come from generated database.types.ts,
+      // which is regenerated after a migration is applied to the DB. This
+      // RPC ships in the same PR as its migration, so the generated types
+      // won't know about it until the next type-gen pass post-deploy.
+      const { data, error } = await (
+        supabase.rpc as unknown as (
+          fn: "scheduling_request_stats",
+        ) => Promise<{ data: unknown; error: { message: string } | null }>
+      )("scheduling_request_stats");
+      if (error) throw error;
+      return data as unknown as SchedulingRequestStats;
+    },
+    staleTime: 30 * 1000,
+    refetchInterval: 30 * 1000,
+  });
+}
+
+// Asia/Kolkata has no DST, so a fixed +5:30 offset is enough to find "today"
+// without pulling in a timezone library — matches the p_tz default used by
+// scheduling_request_stats() in Postgres.
+function startOfTodayIST(): string {
+  const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+  const istNow = new Date(Date.now() + IST_OFFSET_MS);
+  const y = istNow.getUTCFullYear();
+  const m = istNow.getUTCMonth();
+  const d = istNow.getUTCDate();
+  return new Date(Date.UTC(y, m, d) - IST_OFFSET_MS).toISOString();
+}
+
+export type ResolvedTodayRequest = {
+  id: string;
+  learner_id: string;
+  updated_at: string;
+  Learner: { name: string | null; phone: string | null } | null;
+};
+
+// Drill-down list behind the "Resolved today" stat card: the actual new
+// requests that were completed (scheduled) today, newest first.
+export function useResolvedTodayRequests(enabled: boolean) {
+  return useQuery({
+    queryKey: ["scheduling-requests-resolved-today"],
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from("reschedule_requests")
+        .select("id, learner_id, updated_at, Learner(name, phone)")
+        .eq("type", "new")
+        .eq("status", "completed")
+        .gte("updated_at", startOfTodayIST())
+        .order("updated_at", { ascending: false });
+
+      if (error) throw error;
+      return (data ?? []) as unknown as ResolvedTodayRequest[];
+    },
+    enabled,
+    staleTime: 30 * 1000,
+  });
+}
 
 type Preference = Database["public"]["Tables"]["schedule_preferences"]["Row"];
 

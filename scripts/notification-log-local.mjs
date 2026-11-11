@@ -50,9 +50,6 @@ export function notificationCatalog(container = LOCAL_DB) {
 
 export function verifyNotificationCatalog(catalog) {
   assert.equal(catalog.exists, true, "notification_log must exist");
-  const staffRecipients = catalog.columns.some(
-    (column) => column.name === "user_id",
-  );
   assert.deepEqual(
     catalog.columns.map((column) => [
       column.name,
@@ -72,13 +69,6 @@ export function verifyNotificationCatalog(catalog) {
       ["error_message", "text", false],
       ["sent_at", "timestamp with time zone", false],
       ["created_at", "timestamp with time zone", true],
-      ...(staffRecipients
-        ? [
-            ["user_id", "uuid", false],
-            ["admin_id", "uuid", false],
-            ["reallocation_event_id", "uuid", false],
-          ]
-        : []),
     ],
   );
   const defaults = Object.fromEntries(
@@ -92,7 +82,7 @@ export function verifyNotificationCatalog(catalog) {
     if (!["id", "channel", "status", "created_at"].includes(name))
       assert.equal(defaults[name], null, `${name} must not have a default`);
 
-  assert.equal(catalog.constraints.length, staffRecipients ? 11 : 7);
+  assert.equal(catalog.constraints.length, 7);
   assert(catalog.constraints.every((constraint) => constraint.validated));
   assert.deepEqual(
     catalog.constraints.find((constraint) => constraint.type === "p").columns,
@@ -103,13 +93,6 @@ export function verifyNotificationCatalog(catalog) {
     ["learner_id", "Learner", "id"],
     ["instructor_id", "Instructor", "id_instructor"],
     ["related_schedule_id", "Schedule", "id"],
-    ...(staffRecipients
-      ? [
-          ["user_id", "User", "id"],
-          ["admin_id", "Admin", "id"],
-          ["reallocation_event_id", "trainer_reallocation_event", "id"],
-        ]
-      : []),
   ]) {
     const fk = foreignKeys.find((c) => c.columns[0] === column);
     assert(fk, `Missing ${column} FK`);
@@ -131,9 +114,7 @@ export function verifyNotificationCatalog(catalog) {
     ],
     [
       "notification_log_one_recipient",
-      staffRecipients
-        ? "CHECK ((num_nonnulls(learner_id, instructor_id, user_id, admin_id) = 1))"
-        : "CHECK ((((learner_id IS NOT NULL) AND (instructor_id IS NULL)) OR ((learner_id IS NULL) AND (instructor_id IS NOT NULL))))",
+      "CHECK ((((learner_id IS NOT NULL) AND (instructor_id IS NULL)) OR ((learner_id IS NULL) AND (instructor_id IS NOT NULL))))",
     ],
   ])
     assert.equal(
@@ -142,32 +123,7 @@ export function verifyNotificationCatalog(catalog) {
       definition,
     );
 
-  if (staffRecipients) {
-    assert.match(
-      catalog.constraints.find(
-        (c) => c.name === "notification_log_escalation_recipient",
-      )?.definition ?? "",
-      /TRAINER_COVERAGE_ESCALATION/,
-    );
-    assert.match(
-      catalog.indexes.find(
-        (i) => i.name === "notification_log_escalation_channel_idx",
-      )?.definition ?? "",
-      /UNIQUE.*reallocation_event_id, channel/,
-    );
-    for (const [name, column] of [
-      ["notification_log_user_idx", "user_id"],
-      ["notification_log_admin_idx", "admin_id"],
-    ])
-      assert.deepEqual(catalog.indexes.find((i) => i.name === name)?.columns, [
-        column,
-      ]);
-  }
-  assert.equal(
-    catalog.indexes.length,
-    staffRecipients ? 8 : 5,
-    "No duplicate indexes",
-  );
+  assert.equal(catalog.indexes.length, 5, "No duplicate indexes");
   for (const [name, column] of [
     ["notification_log_learner_idx", "learner_id"],
     ["notification_log_instructor_idx", "instructor_id"],

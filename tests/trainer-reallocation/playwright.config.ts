@@ -5,7 +5,14 @@ import { defineConfig, devices } from "@playwright/test";
 // Fully mocked API/auth/Maps. No production login, writes, or fixture records.
 export default defineConfig({
   testDir: ".",
-  testMatch: ["map.spec.ts", "decisions.spec.ts"],
+  testMatch: [
+    "map.spec.ts",
+    "reallocation-tab.spec.ts",
+    "reallocation-overview.spec.ts",
+    "affected-detail.spec.ts",
+    "manual-notification.spec.ts",
+    "decisions.spec.ts",
+  ],
   fullyParallel: false,
   use: {
     ...devices["Desktop Chrome"],

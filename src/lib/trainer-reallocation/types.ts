@@ -9,6 +9,13 @@ export interface CoverageInstructor {
   is_company_instructor: boolean;
   car_make: string | null;
   car_mode: string | null;
+  // Judged by the DATABASE at the AFFECTED class (trainer_available_at_class_time):
+  // confirmed ACTIVE for the whole class and no approved leave overlapping any
+  // part of it. Absent on older payloads, where only a currently active
+  // instructor with no overlapping approved leave qualifies.
+  available_at_class_time?: boolean | null;
+  // Effective status at the class start (recorded changes, else current status).
+  status_at_class?: string | null;
   gender?: string | null;
   languages?: string[] | null;
   max_daily_classes?: number | null;
@@ -95,48 +102,7 @@ export interface CoverageDetectionSignal {
   trainer_missed_count: number;
   is_affected: boolean;
 }
-export interface StuckReason {
-  condition: "A" | "B" | "C" | "D" | "E" | "F";
-  case_id: string | null;
-  class_role: "affected_class" | "last_assignment";
-  last_completed_at: string | null;
-  schedule: {
-    id: number;
-    date: string;
-    start_time: string | null;
-    end_time: string | null;
-    status: string;
-    instructor_id: string;
-    instructor_name: string;
-  };
-}
-export interface CoverageSlaCase {
-  id: string;
-  learner_id: string;
-  learner_name: string;
-  schedule_id: number | null;
-  previous_instructor_id: string;
-  original_instructor_name: string;
-  current_instructor_id: string;
-  current_instructor_name: string;
-  date: string | null;
-  start_time: string | null;
-  end_time: string | null;
-  status: string;
-  opened_at: string;
-  sla_deadline: string;
-  open_seconds: number;
-  overdue_seconds: number;
-  sla_breached: boolean;
-}
-export interface StuckProjection {
-  evaluated_at: string;
-  policy: Record<string, number>;
-  learners: { learner: CoverageLearner; reasons: StuckReason[] }[];
-  cases: CoverageSlaCase[];
-}
 export interface AffectedContext {
-  stuck?: StuckProjection;
   detection_signals?: CoverageDetectionSignal[];
   instructor: CoverageInstructor;
   learners: CoverageLearner[];
@@ -144,6 +110,33 @@ export interface AffectedContext {
   leaves: CoverageLeave[];
   history: ReallocationHistory[];
   cases?: CoverageCase[];
+}
+// Per-class reassignment record (read-only audit projection).
+export interface ReassignmentDetails {
+  reason_code: string | null;
+  reason_label: string | null;
+  // instructor | learner | operations | system | unknown
+  responsible_party: string;
+  // Optional additional context entered by Operations.
+  context: string | null;
+  actor_id: string | null;
+  occurred_at: string | null;
+  // The class's slot before this reassignment.
+  previous_schedule: {
+    date: string;
+    start_time: string;
+    end_time: string;
+  } | null;
+  // The reallocation event whose manual notification state is shown/sent.
+  notification_event_id?: string | null;
+  // Per-recipient WhatsApp state for THIS class: { learner, instructor }, each
+  // pending | sending | stalled | sent | failed. "stalled" is a claim still
+  // sending after the 10-minute lease (a crashed/hung worker): it can be
+  // retried. Nothing is sent when a class is reassigned.
+  notifications: Record<string, string> | null;
+  // When each open (sending / stalled) claim started, by recipient.
+  notification_claimed_at?: Record<string, string> | null;
+  notification_errors: Record<string, string> | null;
 }
 export interface ReassignedClass {
   audit_id: string;
@@ -155,6 +148,8 @@ export interface ReassignedClass {
   reassigned_at: string;
   awaiting_acceptance: boolean;
   schedule: CoverageSchedule;
+  // Missing when the audit rows could not be read; never fabricated.
+  details?: ReassignmentDetails | null;
 }
 export interface ReallocationProgress {
   learners: CoverageLearner[];
@@ -171,7 +166,6 @@ export interface AffectedLearner {
   reallocationStatus: string;
 }
 export interface AffectedResponse {
-  stuck?: StuckProjection;
   cases?: CoverageCase[];
   instructor: CoverageInstructor;
   learners: AffectedLearner[];
@@ -227,13 +221,24 @@ export interface ReplacementCandidate {
   // Registered `Instructor.address`, attached after ranking for display only.
   // Null/absent when none is recorded; never used to filter or rank.
   address?: string | null;
+  // Registered `Instructor.areas`, attached with the address for the picker label.
+  areas?: string[] | null;
+  // Assignable intervals. EMPTY for an instructor a broad search lists but who
+  // cannot take the class right now (see `unassignableReasons`).
   slots: ReplacementSlot[];
   compatibility: string;
   dailyCapacity: number | null;
   workload?: number;
-  // Manual override searches only: whether the learner pickup is inside this
-  // instructor's verified service area (the override relaxes that filter).
+  // Broad and manual-override searches: whether the learner pickup is inside
+  // this instructor's verified, non-rough service-area polygon.
   inServiceArea?: boolean;
+  // Broad and manual-override searches: the smallest configured proximity stage
+  // (3, 5 or 8 km) containing the instructor's registered base location. Null:
+  // beyond the last stage, or a location is unknown. Display/ordering only.
+  radiusKm?: number | null;
+  // Broad search: why this instructor has no assignable slot right now. Absent
+  // when `slots` is non-empty.
+  unassignableReasons?: string[];
 }
 export interface ReplacementResponse {
   // False means evidence/configuration prevented a complete eligibility check.

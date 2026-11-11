@@ -1,8 +1,6 @@
 // Read-only Ops projection. Never imports the sender or changes notification_log ACLs.
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.47.10?target=denonext&bundle";
 
-import { trainerCoveragePermissions } from "../_shared/trainer-coverage-permissions.ts";
-
 const PAGE_SIZE = 25;
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -97,20 +95,13 @@ Deno.serve(async (req) => {
       env("SUPABASE_SERVICE_ROLE_KEY"),
       { auth: { persistSession: false, autoRefreshToken: false } },
     );
-    const permissions = await trainerCoveragePermissions(service, auth.user);
-    if (!permissions.has("trainer_coverage_view"))
-      return response(
-        { error: "Trainer Coverage view permission required" },
-        403,
-      );
     // Explicit projection excludes payload, phone, email and unrelated profiles.
     // Recipient/status predicates reuse notification_log's existing indexes.
     let query = service.from("notification_log").select(`
-      id,learner_id,instructor_id,user_id,admin_id,message_type,channel,related_schedule_id,
+      id,learner_id,instructor_id,message_type,channel,related_schedule_id,
       status,created_at,sent_at,error_message,provider_ref,
       learner:Learner${input.recipient === "learner" ? "!inner" : ""}(id,name),
       instructor:Instructor${input.recipient === "instructor" ? "!inner" : ""}(id_instructor,name),
-      user:User(id,name),admin:Admin(id,name),
       schedule:Schedule(id,date,start_time,end_time)
     `);
     if (input.status !== "all") query = query.eq("status", input.status);
@@ -119,7 +110,7 @@ Deno.serve(async (req) => {
         query =
           input.recipient === "all"
             ? query.or(
-                `learner_id.eq.${input.search},instructor_id.eq.${input.search},user_id.eq.${input.search},admin_id.eq.${input.search}`,
+                `learner_id.eq.${input.search},instructor_id.eq.${input.search}`,
               )
             : query.eq(`${input.recipient}_id`, input.search);
       } else {
@@ -137,11 +128,7 @@ Deno.serve(async (req) => {
         if (input.recipient !== "learner")
           query = query.filter(`instructor.${column}`, "imatch", pattern);
         if (input.recipient === "all") {
-          query = query.filter(`user.${column}`, "imatch", pattern);
-          query = query.filter(`admin.${column}`, "imatch", pattern);
-          query = query.or(
-            "learner.not.is.null,instructor.not.is.null,user.not.is.null,admin.not.is.null",
-          );
+          query = query.or("learner.not.is.null,instructor.not.is.null");
         }
       }
     }

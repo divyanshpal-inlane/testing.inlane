@@ -1555,6 +1555,14 @@ export type Database = {
         };
         Returns: Json;
       };
+      get_learning_analytics_overview: {
+        Args: {
+          p_days: number;
+          p_course_id: string | null;
+          p_lesson_number: number | null;
+        };
+        Returns: Json;
+      };
       get_learning_attempts: {
         Args: {
           p_learner_id: string;
@@ -1585,6 +1593,10 @@ export type Database = {
           p_activity: string;
           p_page: number;
         };
+        Returns: Json;
+      };
+      get_game_analytics_overview: {
+        Args: { p_days: number; p_game_id: string };
         Returns: Json;
       };
       calculate_reschedule_fee: {

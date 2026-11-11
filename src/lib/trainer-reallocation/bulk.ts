@@ -203,7 +203,9 @@ export function bestBulkSuggestion(
   data: ReplacementResponse | undefined,
 ): BulkChoice | null {
   if (!data || data.marketSearchComplete === false) return null;
-  const candidate = data.candidates[0];
+  // The first instructor, in ranked order, who can actually take the class. A
+  // broad search also lists instructors with no slot; they are never suggested.
+  const candidate = data.candidates.find((c) => c.slots.length > 0);
   const slot = candidate?.slots
     .slice()
     .sort((a, b) =>

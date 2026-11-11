@@ -122,7 +122,7 @@ try {
   // it even though this test reverts other coverage-operations metadata below.
   sql(
     sandbox.db,
-    `INSERT INTO app_settings(key,value) VALUES('trainer_coverage','{"stuck_risk_window_hours":36,"stuck_no_class_threshold_days":5,"reallocation_sla_hours":24,"reschedule_search_window_days":7,"repeated_reschedule_trigger":3,"trainer_caused_miss_trigger":1}') ON CONFLICT(key) DO UPDATE SET value=excluded.value;`,
+    `INSERT INTO app_settings(key,value) VALUES('trainer_coverage','{"stuck_risk_window_hours":36,"stuck_no_class_threshold_days":5,"reschedule_search_window_days":7,"repeated_reschedule_trigger":3,"trainer_caused_miss_trigger":1}') ON CONFLICT(key) DO UPDATE SET value=excluded.value;`,
   );
   // Reconstruct only the coverage operations metadata in this isolated clone so the
   // migration test remains repeatable after installation in the application.
@@ -130,8 +130,8 @@ try {
     sandbox.db,
     `DO $r$ DECLARE d text; BEGIN
  d:=pg_get_functiondef('public.get_trainer_coverage(uuid)'::regprocedure);
- -- Strip a possible later stuck/SLA addition first (20261021140000), THEN the
- -- coverage_config/bare boundaries below - same already-installed tolerance.
+ -- An installed schema may still embed the retired 'stuck' projection (the
+ -- revised migration has none): strip it if present, no-op otherwise.
  d:=replace(d,$stuck$'cases',public.trainer_coverage_case_status(payload->'cases'),'stuck',public.trainer_coverage_stuck(p_instructor_id))$stuck$,$bare$'cases',public.trainer_coverage_case_status(payload->'cases'))$bare$);
  d:=replace(d,$new$'detection_signals',public.trainer_coverage_signals(p_instructor_id),'cases',public.trainer_coverage_case_status(payload->'cases'),'coverage_config',(SELECT value FROM public.app_settings WHERE key='trainer_coverage'))$new$,$old$'detection_signals',public.trainer_coverage_signals(p_instructor_id))$old$);
  d:=replace(d,$new$'detection_signals',public.trainer_coverage_signals(p_instructor_id),'cases',public.trainer_coverage_case_status(payload->'cases'))$new$,$old$'detection_signals',public.trainer_coverage_signals(p_instructor_id))$old$); EXECUTE d;
@@ -268,10 +268,10 @@ try {
     sandbox.db,
     // This sandbox's dumped trainer_coverage_signals()/get_trainer_reallocation_context()
     // still require the full policy row (20261021140000, not reverted above);
-    // keep the other five required keys so they keep working while this test
+    // keep the five required keys so they keep working while this test
     // still proves the OLD reverted get_trainer_coverage/case_status functions
-    // ignore reallocation_sla_hours entirely.
-    `INSERT INTO app_settings(key,value) VALUES('trainer_coverage','{"reallocation_sla_hours":1,"stuck_risk_window_hours":36,"stuck_no_class_threshold_days":5,"reschedule_search_window_days":7,"repeated_reschedule_trigger":3,"trainer_caused_miss_trigger":1}') ON CONFLICT(key) DO UPDATE SET value=excluded.value; UPDATE trainer_reallocation SET created_at=now()-interval '2 hours';`,
+    // carry no deadline metadata.
+    `INSERT INTO app_settings(key,value) VALUES('trainer_coverage','{"stuck_risk_window_hours":36,"stuck_no_class_threshold_days":5,"reschedule_search_window_days":7,"repeated_reschedule_trigger":3,"trainer_caused_miss_trigger":1}') ON CONFLICT(key) DO UPDATE SET value=excluded.value; UPDATE trainer_reallocation SET created_at=now()-interval '2 hours';`,
   );
   check(
     "removed deadline policy is ignored without hiding existing escalations",
@@ -280,8 +280,6 @@ try {
         req("get_trainer_reallocation_progress", { p_instructor_id: source }),
       );
       assert.equal("coverage_config" in p.coverage, false);
-      assert.equal("sla_due_at" in p.coverage.cases[0], false);
-      assert.equal("sla_breached" in p.coverage.cases[0], false);
       assert.equal(p.coverage.cases[0].no_replacement, true);
       assert.equal(progress().learners[0].reallocationStatus, "No Replacement");
     },

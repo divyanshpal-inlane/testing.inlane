@@ -542,7 +542,7 @@ test("imported calendar conflicts include travel buffers and all-day events", ()
   ];
   assert.equal(findReplacements(c, now).candidates.length, 0);
 });
-test("expired/rejected cases remain stuck and may recover a cancelled original class", () => {
+test("expired/rejected cases may recover a cancelled original class", () => {
   const c = context();
   c.schedule.status = "cancelled";
   const risk = affectedContext(c);
@@ -556,7 +556,7 @@ test("expired/rejected cases remain stuck and may recover a cancelled original c
   ];
   assert.equal(
     affectedLearners(risk, now).learners[0].reallocationStatus,
-    "Stuck",
+    "Reallocation Required",
   );
   c.active_case = risk.cases[0];
   assert.equal(findReplacements(c, now).candidates.length, 1);

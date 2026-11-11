@@ -4,12 +4,13 @@ import {
   emptySnapshot,
   type LearningContext,
 } from "@/lib/learning-analytics/model";
+import { uuid } from "@/lib/uuid";
 import { saveLearningSession } from "@/queries/learningAnalytics";
 
 /** One mount is one attempt. Cumulative snapshots make retries idempotent. */
 export function useLearningSession(context: LearningContext) {
   const tracker = useRef({
-    id: crypto.randomUUID(),
+    id: uuid(),
     sequence: 0,
     started: false,
     dirty: false,
@@ -62,7 +63,7 @@ export function useLearningSession(context: LearningContext) {
     restart: () => {
       flushRef.current();
       Object.assign(tracker.current, {
-        id: crypto.randomUUID(),
+        id: uuid(),
         sequence: 0,
         started: false,
         dirty: false,

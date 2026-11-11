@@ -375,25 +375,25 @@ test("ordinary admin must have existing schedule_management permission", async (
     assert.equal(denied.status, 403);
     assert(!calls.some((c) => c.service));
     db(
-      `INSERT INTO admin_permissions(admin_id,permission) VALUES('${admin}','schedule_management'),('${admin}','trainer_coverage_view');`,
+      `INSERT INTO admin_permissions(admin_id,permission) VALUES('${admin}','schedule_management');`,
     );
     const allowed = await request();
     assert.equal(allowed.status, 200, JSON.stringify(allowed.data));
   } finally {
     db(
-      `DELETE FROM admin_permissions WHERE admin_id='${admin}' AND permission IN ('schedule_management','trainer_coverage_view'); UPDATE "Admin" SET is_super_admin=true WHERE id='${admin}';`,
+      `DELETE FROM admin_permissions WHERE admin_id='${admin}' AND permission='schedule_management'; UPDATE "Admin" SET is_super_admin=true WHERE id='${admin}';`,
     );
   }
 });
-test("legacy Schedule Management alone cannot read history without Trainer Coverage View", async () => {
+test("existing Schedule Management access is sufficient without feature-specific grant rows", async () => {
   db(
     `UPDATE "Admin" SET is_super_admin=false WHERE id='${admin}'; INSERT INTO admin_permissions(admin_id,permission) VALUES('${admin}','schedule_management');`,
   );
   try {
     const r = await request();
-    assert.equal(r.status, 403);
-    assert(!calls.some((call) => call.path.endsWith("/notification_log")));
-    assert(!r.data.rows);
+    assert.equal(r.status, 200);
+    assert(calls.some((call) => call.path.endsWith("/notification_log")));
+    assert(Array.isArray(r.data.rows));
   } finally {
     db(
       `DELETE FROM admin_permissions WHERE admin_id='${admin}' AND permission='schedule_management'; UPDATE "Admin" SET is_super_admin=true WHERE id='${admin}';`,

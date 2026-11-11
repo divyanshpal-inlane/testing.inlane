@@ -45,22 +45,121 @@ EXCEPTION WHEN invalid_text_representation OR datetime_field_overflow THEN
  start_min:=0; end_min:=1440; RETURN NEXT;
 END $$;
 
-CREATE FUNCTION public.phase0_assignment_rejection(p_schedule public."Schedule",p_instructor uuid,p_automatic boolean DEFAULT true)
+-- BEGIN class-time instructor eligibility
+-- Instructor.status / enabled describe the instructor NOW. The standard Trainer
+-- Reallocation flow must judge an instructor at the time of the AFFECTED CLASS.
+-- What the existing data can and cannot say about the future:
+--  * status / enabled: current only. instructor_status_log is a history of PAST
+--    changes (the audit_instructor_coverage_status trigger writes it on every
+--    change); it never holds a future status.
+--  * instructor_leave_request (approved) and "Instructor Unavailability" are the
+--    only dated records of unavailability.
+-- Nothing recorded says when a break ends or when an inactive instructor will be
+-- activated, and none is ever assumed. A future status is taken ONLY from an
+-- explicit recorded change in instructor_status_schedule below. With no record,
+-- the answer for any time is the current status: a non-active instructor is
+-- excluded, never assumed to return.
+CREATE TABLE IF NOT EXISTS public.instructor_status_schedule (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  instructor_id uuid NOT NULL REFERENCES public."Instructor"(id_instructor) ON DELETE CASCADE,
+  -- The instant the new status begins (an absolute time, not a date).
+  effective_at timestamptz NOT NULL,
+  new_status text NOT NULL CHECK (new_status IN ('active','on_break','inactive','suspended','offboarded')),
+  recorded_by text,
+  recorded_at timestamptz NOT NULL DEFAULT now(),
+  note text
+);
+CREATE INDEX IF NOT EXISTS idx_instructor_status_schedule_instructor
+  ON public.instructor_status_schedule (instructor_id, effective_at);
+ALTER TABLE public.instructor_status_schedule ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.instructor_status_schedule FROM PUBLIC,anon;
+DROP POLICY IF EXISTS "Admins manage instructor_status_schedule" ON public.instructor_status_schedule;
+CREATE POLICY "Admins manage instructor_status_schedule" ON public.instructor_status_schedule FOR ALL USING (EXISTS (
+  SELECT 1 FROM public."Admin" WHERE "Admin".phone = auth.jwt()->>'phone' AND ("Admin".is_admin = true OR "Admin".is_super_admin = true)));
+GRANT SELECT,INSERT,UPDATE,DELETE ON public.instructor_status_schedule TO authenticated;
+GRANT ALL ON public.instructor_status_schedule TO service_role;
+
+-- A recorded change still describes the instructor only if the status has not
+-- actually been changed since it was recorded: any later real change (the log is
+-- written by a trigger on every status change, from the UI or SQL) supersedes it.
+CREATE OR REPLACE FUNCTION public.trainer_recorded_status_changes(p_instructor uuid)
+RETURNS TABLE(effective_at timestamptz,new_status text)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path=public,pg_temp AS $$
+ SELECT s.effective_at,s.new_status FROM public.instructor_status_schedule s
+ WHERE s.instructor_id=p_instructor
+  AND NOT EXISTS(SELECT 1 FROM public.instructor_status_log l WHERE l.instructor_id=p_instructor AND l.changed_at>s.recorded_at)
+$$;
+
+-- The instructor's status at an instant: the latest applicable recorded change
+-- that has taken effect by then, otherwise the current status. enabled=false is
+-- inactive, as in the existing assignment check.
+CREATE OR REPLACE FUNCTION public.trainer_status_at(p_instructor uuid,p_at timestamptz)
+RETURNS text LANGUAGE sql STABLE SECURITY DEFINER SET search_path=public,pg_temp AS $$
+ SELECT coalesce(
+  (SELECT c.new_status FROM public.trainer_recorded_status_changes(p_instructor) c WHERE c.effective_at<=p_at ORDER BY c.effective_at DESC LIMIT 1),
+  (SELECT CASE WHEN i.enabled=false THEN 'inactive'
+     WHEN lower(btrim(coalesce(i.status,'active'))) IN ('active','on_break','inactive','suspended','offboarded') THEN lower(btrim(coalesce(i.status,'active')))
+     ELSE 'inactive' END
+   FROM public."Instructor" i WHERE i.id_instructor=p_instructor))
+$$;
+
+-- TRUE only when the instructor is confirmed ACTIVE for the WHOLE class and has no
+-- approved leave overlapping ANY part of it:
+--  * active at the class start, and no recorded change away from active before it ends;
+--  * no approved leave on that date whose hours overlap the class (leave without
+--    usable hours is treated as overlapping). Pending / rejected / cancelled leave
+--    never counts. No travel buffer here: the buffer is a scheduling check made
+--    separately on the assigned slot.
+-- Unknown or incomplete input is FALSE.
+CREATE OR REPLACE FUNCTION public.trainer_available_at_class_time(p_instructor uuid,p_date date,p_start time,p_end time)
+RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER SET search_path=public,pg_temp AS $$
+ SELECT coalesce(
+  p_date IS NOT NULL AND p_start IS NOT NULL AND p_end IS NOT NULL AND p_start<p_end
+  AND EXISTS(SELECT 1 FROM public."Instructor" WHERE id_instructor=p_instructor)
+  AND public.trainer_status_at(p_instructor,(p_date+p_start) AT TIME ZONE 'Asia/Kolkata')='active'
+  AND NOT EXISTS(SELECT 1 FROM public.trainer_recorded_status_changes(p_instructor) c
+    WHERE c.effective_at>(p_date+p_start) AT TIME ZONE 'Asia/Kolkata' AND c.effective_at<(p_date+p_end) AT TIME ZONE 'Asia/Kolkata' AND c.new_status<>'active')
+  AND NOT EXISTS(SELECT 1 FROM public.instructor_leave_request r WHERE r.instructor_id=p_instructor AND r.status='approved'
+    AND p_date BETWEEN r.from_date AND r.to_date
+    AND (r.all_day OR r.start_time IS NULL OR r.end_time IS NULL OR (r.start_time<p_end AND p_start<r.end_time))),
+  false)
+$$;
+REVOKE ALL ON FUNCTION public.trainer_recorded_status_changes(uuid),public.trainer_status_at(uuid,timestamptz),
+ public.trainer_available_at_class_time(uuid,date,time,time) FROM PUBLIC,anon,authenticated,service_role;
+-- END class-time instructor eligibility
+
+-- p_affected: the class being reallocated. Non-NULL ONLY for the standard Trainer
+-- Reallocation assignment (via assign_trainer_slot_standard below), which (1) judges
+-- the instructor at the affected class time instead of by current status, and (2) no
+-- longer treats service area, vehicle, transmission or language as blockers. Every
+-- other caller passes NULL and is validated exactly as before (leave replacement,
+-- Manual Recovery, requests).
+CREATE FUNCTION public.phase0_assignment_rejection(p_schedule public."Schedule",p_instructor uuid,p_automatic boolean DEFAULT true,p_affected public."Schedule" DEFAULT NULL)
 RETURNS text LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path=public AS $$
 DECLARE i "Instructor"; l "Learner"; cfg jsonb; pref jsonb; smin numeric; emin numeric; gap numeric; transmission text; e enrollment;
 BEGIN
  SELECT * INTO i FROM "Instructor" WHERE id_instructor=p_instructor;
- IF NOT FOUND OR i.enabled=false OR lower(btrim(coalesce(i.status,'active')))<>'active' THEN RETURN 'trainer_unavailable'; END IF;
+ IF NOT FOUND THEN RETURN 'trainer_unavailable'; END IF;
+ IF p_affected.id IS NULL THEN
+  IF i.enabled=false OR lower(btrim(coalesce(i.status,'active')))<>'active' THEN RETURN 'trainer_unavailable'; END IF;
+ ELSIF NOT public.trainer_available_at_class_time(p_instructor,p_affected.date,p_affected.start_time,p_affected.end_time)
+  OR NOT public.trainer_available_at_class_time(p_instructor,p_schedule.date,p_schedule.start_time,p_schedule.end_time) THEN
+  -- Not confirmed ACTIVE for the whole affected class and the whole assigned slot, or
+  -- approved leave overlaps either. Judged by effective status, never current alone.
+  RETURN 'trainer_unavailable';
+ END IF;
  SELECT * INTO l FROM "Learner" WHERE id=p_schedule.learner_id;
  IF NOT FOUND OR l.enabled=false THEN RETURN 'payment_operational_hold'; END IF;
  SELECT value INTO cfg FROM app_settings WHERE key='booking_flow';
  IF cfg IS NULL OR cfg->>'enabled'<>'true' THEN RETURN 'payment_operational_hold'; END IF;
  smin:=extract(epoch FROM p_schedule.start_time)/60; emin:=extract(epoch FROM p_schedule.end_time)/60;
- gap:=coalesce((cfg->>'instructor_gap_minutes')::numeric,0);
+ -- Standard Trainer Reallocation (p_affected set) never blocks a free time on the travel gap.
+ gap:=CASE WHEN p_affected.id IS NOT NULL THEN 0 ELSE coalesce((cfg->>'instructor_gap_minutes')::numeric,0) END;
  IF smin IS NULL OR emin IS NULL OR smin>=emin OR cfg->>'slot_start' IS NULL OR cfg->>'slot_end' IS NULL
   OR smin<extract(epoch FROM (cfg->>'slot_start')::time)/60 OR emin>extract(epoch FROM (cfg->>'slot_end')::time)/60 THEN RETURN 'no_available_slot'; END IF;
  IF p_automatic THEN
   IF coalesce((to_jsonb(i)->>'is_company_instructor')::boolean,false) OR lower(btrim(i.name)) IN ('amanulla khan','krupakar daniel dennish') THEN RETURN 'customer_preference_mismatch'; END IF;
+  IF p_affected.id IS NULL THEN -- service area / vehicle / transmission / language: not part of the standard reallocation
   IF NOT EXISTS(SELECT 1 FROM instructor_service_zones z WHERE z.instructor_id=i.id_instructor AND z.kind='polygon' AND NOT z.is_rough
     AND public.phase0_in_polygon(l.address_lat,l.address_lng,z.coordinates)) THEN RETURN 'location_outside_service_area'; END IF;
   SELECT * INTO e FROM enrollment WHERE id=public.phase0_schedule_enrollment(p_schedule);
@@ -71,6 +170,7 @@ BEGIN
   IF jsonb_array_length(coalesce(pref->'languages','[]'))>0 AND NOT EXISTS(
     SELECT 1 FROM jsonb_array_elements_text(pref->'languages') requested
     JOIN jsonb_array_elements_text(coalesce(nullif(to_jsonb(i)->'languages','null'),'[]')) spoken ON lower(requested)=lower(spoken)) THEN RETURN 'language_mismatch'; END IF;
+  END IF; -- company-backup and the mandatory gender requirement still apply to everyone
   IF cfg->>'female_instructor_mode'='mandatory' AND EXISTS(SELECT 1 FROM booking b WHERE b.id=p_schedule.booking_id AND b.female_instructor_preference)
     AND lower(coalesce(to_jsonb(i)->>'gender','')) NOT IN ('female','f') THEN RETURN 'customer_preference_mismatch'; END IF;
  END IF;
@@ -109,7 +209,12 @@ BEGIN
  SELECT * INTO STRICT s FROM "Schedule" WHERE id=p_schedule_id;
  payload:=public.phase0_original_reallocation_context(p_schedule_id,p_today)->'context';
  SELECT * INTO e FROM enrollment WHERE id=public.phase0_schedule_enrollment(s);
- SELECT jsonb_agg(item||jsonb_build_object('gender',to_jsonb(i)->'gender')) INTO instructors
+ -- available_at_class_time / status_at_class: judged at the AFFECTED class (see
+ -- trainer_available_at_class_time). Part of the payload, so a change to status or
+ -- leave also changes the fingerprint the assignment re-checks.
+ SELECT jsonb_agg(item||jsonb_build_object('gender',to_jsonb(i)->'gender',
+  'available_at_class_time',public.trainer_available_at_class_time(i.id_instructor,s.date,s.start_time,s.end_time),
+  'status_at_class',public.trainer_status_at(i.id_instructor,(s.date+s.start_time) AT TIME ZONE 'Asia/Kolkata'))) INTO instructors
  FROM jsonb_array_elements(payload->'instructors') item JOIN "Instructor" i ON i.id_instructor=(item->>'id_instructor')::uuid;
  payload:=payload||jsonb_build_object('instructors',coalesce(instructors,'[]'),
   'enrollment',CASE WHEN e.id IS NULL THEN NULL ELSE jsonb_build_object('id',e.id,'status',e.status,'vehicle_type',e.vehicle_type,'payment_status',e.payment_status) END,
@@ -318,6 +423,10 @@ END $$;
 
 -- Retain installed assignment/case behavior, adding mandatory metadata/context.
 ALTER FUNCTION public.assign_trainer_slot(bigint,uuid,date,time,time,text,uuid,date,text) RENAME TO phase0_original_assign_trainer_slot;
+-- Keep the exact 9-argument signature: other migrations/scripts patch and hash this
+-- function by it. The standard Trainer Reallocation flow is flagged for the duration
+-- of its own transaction by assign_trainer_slot_standard below, which this function
+-- reads via phase0.standard_reallocation instead of taking a new parameter.
 CREATE FUNCTION public.assign_trainer_slot(p_schedule_id bigint,p_replacement_id uuid,p_date date,p_start time,p_end time,p_reason text,p_actor uuid,p_today date,p_fingerprint text)
 RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=public AS $$
 DECLARE original "Schedule"; target "Schedule"; ctx text; reason text; result jsonb; why text;
@@ -325,17 +434,41 @@ BEGIN
  IF p_actor IS NULL OR NOT EXISTS(SELECT 1 FROM auth.users WHERE id=p_actor) THEN RAISE EXCEPTION 'Known actor required'; END IF;
  IF auth.role() IS DISTINCT FROM 'service_role' AND auth.uid() IS DISTINCT FROM p_actor THEN RAISE EXCEPTION 'Untrusted assignment actor' USING ERRCODE='42501'; END IF;
  PERFORM pg_advisory_xact_lock(730093001);
- LOCK TABLE "Instructor","Learner",instructor_service_zones,instructor_leave_request,"Instructor Unavailability",enrollment,"Courses","Lesson",payment,schedule_preferences,app_settings,trainer_reallocation,trainer_reallocation_event IN SHARE ROW EXCLUSIVE MODE;
+ LOCK TABLE "Instructor","Learner",instructor_service_zones,instructor_leave_request,instructor_status_schedule,instructor_status_log,"Instructor Unavailability",enrollment,"Courses","Lesson",payment,schedule_preferences,app_settings,trainer_reallocation,trainer_reallocation_event IN SHARE ROW EXCLUSIVE MODE;
  SELECT * INTO STRICT original FROM "Schedule" WHERE id=p_schedule_id FOR UPDATE;
  target:=original; target.date:=p_date; target.start_time:=p_start; target.end_time:=p_end;
  PERFORM public.phase0_require_payment(target);
- why:=public.phase0_assignment_rejection(target,p_replacement_id,true);
+ -- Standard Trainer Reallocation only (flagged by assign_trainer_slot_standard): judged
+ -- at the affected class time, without a service-area / vehicle / transmission /
+ -- language blocker. Every other caller keeps the strict automatic validation.
+ why:=public.phase0_assignment_rejection(target,p_replacement_id,true,
+  CASE WHEN coalesce(current_setting('phase0.standard_reallocation',true),'')='on' THEN original ELSE NULL END);
  IF why IS NOT NULL THEN RAISE EXCEPTION 'Replacement unavailable: %',why; END IF;
  SELECT code INTO reason FROM cancel_reasons WHERE active AND category='reassignment' AND (code=p_reason OR display_name=p_reason) LIMIT 1;
  ctx:=current_setting('phase0.change_context',true);
  PERFORM set_config('phase0.change_context',jsonb_build_object('actor_id',p_actor,'initiator','operations','responsible_party','unknown','reason_code',coalesce(reason,'legacy_reallocation'),'note',p_reason,'source','existing_reallocation')::text,true);
  result:=public.phase0_original_assign_trainer_slot(p_schedule_id,p_replacement_id,p_date,p_start,p_end,p_reason,p_actor,p_today,p_fingerprint);
  PERFORM set_config('phase0.change_context',coalesce(ctx,''),true); RETURN result;
+END $$;
+-- Standard Trainer Reallocation (Affected Learners) assignment. Same arguments, same
+-- locks, same fresh-fingerprint check and same audit as assign_trainer_slot above: it
+-- only flags the transaction so that function validates at the AFFECTED class time
+-- without a service-area / vehicle / transmission / language blocker. The flag is
+-- local to this transaction and always cleared before returning (even on error, via
+-- the exception handler), so it can never leak into another call on the same
+-- connection. Manual Recovery and every other flow keep calling assign_trainer_slot
+-- directly and are validated exactly as before.
+CREATE FUNCTION public.assign_trainer_slot_standard(p_schedule_id bigint,p_replacement_id uuid,p_date date,p_start time,p_end time,p_reason text,p_actor uuid,p_today date,p_fingerprint text)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=public AS $$
+DECLARE result jsonb;
+BEGIN
+ PERFORM set_config('phase0.standard_reallocation','on',true);
+ result:=public.assign_trainer_slot(p_schedule_id,p_replacement_id,p_date,p_start,p_end,p_reason,p_actor,p_today,p_fingerprint);
+ PERFORM set_config('phase0.standard_reallocation','',true);
+ RETURN result;
+EXCEPTION WHEN OTHERS THEN
+ PERFORM set_config('phase0.standard_reallocation','',true);
+ RAISE;
 END $$;
 -- Existing learner booking moves retain unpaid HOLD movement, not reassignment.
 ALTER FUNCTION public.change_booking_slot(uuid,bigint,date,time) RENAME TO phase0_original_change_booking_slot;
@@ -350,11 +483,13 @@ BEGIN
 END $$;
 REVOKE ALL ON FUNCTION public.phase0_original_reallocation_context(bigint,date),public.phase0_original_trainer_coverage(uuid),
  public.phase0_original_assign_trainer_slot(bigint,uuid,date,time,time,text,uuid,date,text),public.phase0_original_change_booking_slot(uuid,bigint,date,time),
- public.phase0_assignment_rejection(public."Schedule",uuid,boolean) FROM PUBLIC,anon,authenticated,service_role;
+ public.phase0_assignment_rejection(public."Schedule",uuid,boolean,public."Schedule") FROM PUBLIC,anon,authenticated,service_role;
 REVOKE ALL ON FUNCTION public.ops_apply_schedule_changes(jsonb,text,text,text,boolean),public.ops_fulfill_schedule_request(uuid,uuid,jsonb,text,text,text),
  public.get_ops_replacement_context(bigint),public.get_leave_affected_classes(uuid),public.get_trainer_reallocation_context(bigint,date),public.get_trainer_coverage(uuid),
- public.assign_trainer_slot(bigint,uuid,date,time,time,text,uuid,date,text),public.change_booking_slot(uuid,bigint,date,time) FROM PUBLIC,anon,authenticated;
+ public.assign_trainer_slot(bigint,uuid,date,time,time,text,uuid,date,text),public.assign_trainer_slot_standard(bigint,uuid,date,time,time,text,uuid,date,text),
+ public.change_booking_slot(uuid,bigint,date,time) FROM PUBLIC,anon,authenticated;
 GRANT EXECUTE ON FUNCTION public.ops_apply_schedule_changes(jsonb,text,text,text,boolean),public.ops_fulfill_schedule_request(uuid,uuid,jsonb,text,text,text),
  public.get_ops_replacement_context(bigint),public.get_leave_affected_classes(uuid) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.get_trainer_reallocation_context(bigint,date),public.get_trainer_coverage(uuid),
- public.assign_trainer_slot(bigint,uuid,date,time,time,text,uuid,date,text),public.change_booking_slot(uuid,bigint,date,time) TO service_role;
+ public.assign_trainer_slot(bigint,uuid,date,time,time,text,uuid,date,text),public.assign_trainer_slot_standard(bigint,uuid,date,time,time,text,uuid,date,text),
+ public.change_booking_slot(uuid,bigint,date,time) TO service_role;

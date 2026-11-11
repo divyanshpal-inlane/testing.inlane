@@ -1,12 +1,7 @@
--- Final Phase 2/3 app_settings configuration. Run AFTER the existing feature
--- migrations, including 20261025180000_trainer_escalation_queue.sql.
--- Policy/default settings already come from:
---   20261013122000_phase0_daily_closeout.sql (closeout disabled)
---   20261021140000_phase1_stuck_and_sla.sql (six coverage policy keys)
---   20261024150000_trainer_coverage_automatic_escalation.sql (24/36/48 total
---     hours and escalation_job_enabled=false).
--- Do not duplicate/overwrite those settings or the existing booking_flow.
--- This migration ONLY inserts the five missing exact approved templates.
+-- Normal committed reassignment notification settings only. Run after the
+-- existing assignment RPC and service-only notification-log migrations.
+-- Do not duplicate/overwrite policy settings or the existing booking_flow.
+-- This migration ONLY inserts the two missing exact approved templates.
 -- Existing matching template rows (including timestamps/extra keys) are left
 -- untouched; conflicting content stops the entire transaction for review.
 -- No owner/grant/account changes, Vault credentials, providers or job activation.
@@ -18,7 +13,6 @@ LOCK TABLE public.app_settings IN SHARE ROW EXCLUSIVE MODE;
 
 DO $configuration$
 DECLARE
-  policy jsonb;
   conflict_key text;
   -- JSON escapes make stored line breaks LF even from a Windows/CRLF checkout.
   templates constant jsonb := $templates$
@@ -26,49 +20,33 @@ DECLARE
     "whatsapp_reassignment_customer_template": {
       "name": "reassignment_customer",
       "language": "en",
-      "content": "Hi {{1}}, your upcoming driving class on {{2}} at {{3}} has been reassigned to a new Lane trainer, {{4}}, to ensure your training continues without delay. Full details are available in your Lane account. Thank you for your understanding."
+      "content": "Hi {{1}}, your upcoming driving class on {{2}} at {{3}} has been reassigned to a new Lane trainer, {{4}}, to ensure your training continues without delay. Full details are available in your Lane account. Thank you for your understanding.\nSupport Number: 08040266972\nSupport Email ID: support@inlane.in"
     },
     "whatsapp_reassignment_trainer_template": {
       "name": "reassignment_trainer",
       "language": "en",
-      "content": "Hi {{1}}, we’re pleased to let you know that a new driving class has been assigned to you with {{2}} on {{3}} at {{4}}. The pickup location is {{5}}. You can find the complete class details in your Lane app. Thank you."
-    },
-    "whatsapp_trainer_coverage_escalation_l1_template": {
-      "name": "trainer_coverage_escalation_l1",
-      "language": "en",
-      "content": "Hi {{1}}, a trainer coverage case has been escalated to L1 and requires your attention.\nLearner: {{2}}\nClass: {{3}} at {{4}}\nPrevious trainer: {{5}}\nReason: {{6}}\nPlease review and take the required action in the Lane admin system. Thank you."
-    },
-    "whatsapp_trainer_coverage_escalation_l2_template": {
-      "name": "trainer_coverage_escalation_l2",
-      "language": "en",
-      "content": "Hi {{1}}, a trainer coverage case has been escalated to L2 and requires your attention.\nLearner: {{2}}\nClass: {{3}} at {{4}}\nPrevious trainer: {{5}}\nReason: {{6}}\nThe case has remained unresolved within the L1 escalation window. Please review and take the required action in the Lane admin system. Thank you."
-    },
-    "whatsapp_trainer_coverage_escalation_l3_template": {
-      "name": "trainer_coverage_escalation_l3",
-      "language": "en",
-      "content": "Hi {{1}}, a trainer coverage case has been escalated to L3 and requires your attention.\nLearner: {{2}}\nClass: {{3}} at {{4}}\nPrevious trainer: {{5}}\nReason: {{6}}\nThe case has remained unresolved through the previous escalation levels. Please review and take the required action in the Lane admin system. Thank you."
+      "content": "Hi {{1}}, we’re pleased to let you know that a new driving class has been assigned to you with {{2}} on {{3}} at {{4}}. The pickup location is {{5}}. You can find the complete class details in your Lane app. Thank you.\nSupport Number: 08040266972\nSupport Email ID: support@inlane.in"
+
     }
   }
   $templates$::jsonb;
 BEGIN
-  IF to_regprocedure('public.trainer_escalation_policy()') IS NULL
-    OR to_regprocedure('public.trainer_coverage_escalation_queue(text,integer,uuid)') IS NULL
+  IF to_regclass('public.notification_log') IS NULL
+    OR to_regprocedure('public.assign_trainer_slot(bigint,uuid,date,time without time zone,time without time zone,text,uuid,date,text)') IS NULL
     OR to_regclass('cron.job') IS NULL THEN
-    RAISE EXCEPTION 'Install/reconcile the Phase 0/1/2/3 migrations before seeding Trainer Coverage settings';
+    RAISE EXCEPTION 'Install/reconcile assignment and notification logging before seeding reassignment settings';
   END IF;
 
-  -- Reuse the canonical policy validation. Never reset tuned production values,
-  -- timestamps, existing flags, or legacy reschedule-window configuration.
-  policy := public.trainer_escalation_policy();
-  IF policy->'escalation_job_enabled' IS DISTINCT FROM 'false'::jsonb
-    OR (SELECT value->'enabled' FROM public.app_settings WHERE key='phase0_closeout')
+  -- Preserve the existing closeout safety gate. This seed does not enable any
+  -- job or alter tuned policy, timestamps or reschedule-window configuration.
+  IF (SELECT value->'enabled' FROM public.app_settings WHERE key='phase0_closeout')
       IS DISTINCT FROM 'false'::jsonb
     OR EXISTS (
       SELECT 1 FROM cron.job
-      WHERE jobname IN ('phase0-stale-class-closeout','trainer-coverage-escalation')
+      WHERE jobname='phase0-stale-class-closeout'
         AND active
     ) THEN
-    RAISE EXCEPTION 'Keep Trainer Coverage escalation and Phase 0 closeout paused during configuration; review activation separately';
+    RAISE EXCEPTION 'Keep Phase 0 closeout paused during configuration; review activation separately';
   END IF;
 
   SELECT s.key INTO conflict_key

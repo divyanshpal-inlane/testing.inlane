@@ -178,20 +178,13 @@ test(
     assert(result.error);
   },
 );
-test("SQL activation references the separate script rather than pretending SQL changes Edge secrets", () => {
-  const sql = readFileSync(
-    "sql/enable_trainer_coverage_escalation.sql",
+test("normal notification activation remains manual and cannot start level processing", () => {
+  const script = readFileSync(
+    "scripts/enable-trainer-coverage-notifications.ps1",
     "utf8",
   );
-  assert(
-    sql.includes(
-      "enable-trainer-coverage-notifications.ps1 -ConfirmProduction -WhatIf",
-    ),
-  );
-  assert(sql.includes("SQL cannot change a deployed Edge secret"));
-  assert(
-    sql.includes("SET LOCAL trainer_coverage.activation_approved = 'false';"),
-  );
+  assert(script.includes("reassignment WhatsApp attempts only"));
+  assert(!script.includes("escalation WhatsApp"));
   assert(
     !readFileSync("package.json", "utf8").includes(
       "enable-trainer-coverage-notifications",
