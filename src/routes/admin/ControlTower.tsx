@@ -13,13 +13,11 @@ import {
 import type { ReactNode } from "react";
 import { Link } from "react-router-dom";
 
-import { LeadStageBadge } from "@/components/admin/CratioLeadStageTag";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { llStageLabel } from "@/constants/llPipeline";
-import { useCratioLeadStages } from "@/hooks/useCratioLeadStages";
 import {
   useDailyOps,
   useOpsExceptions,
@@ -232,14 +230,6 @@ function OverviewTab() {
 
 function TodayTab() {
   const { data: rows, isLoading } = useDailyOps();
-  // Cratio "Lead Stage" tag per row -- a day's class list is naturally
-  // bounded, so one paced batch call per page is safe here.
-  const leadStages = useCratioLeadStages(
-    (rows ?? []).map((r) => ({
-      key: String(r.scheduleId),
-      phone: r.learnerPhone,
-    })),
-  );
   if (isLoading)
     return (
       <div className="flex justify-center py-16">
@@ -281,12 +271,7 @@ function TodayTab() {
                   {hhmm(r.startTime)}–{hhmm(r.endTime)}
                 </td>
                 <td className="p-3">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-medium">{r.learnerName ?? "—"}</span>
-                    <LeadStageBadge
-                      stage={leadStages[String(r.scheduleId)]?.stage}
-                    />
-                  </div>
+                  <div className="font-medium">{r.learnerName ?? "—"}</div>
                   <div className="text-xs text-muted-foreground">
                     {r.learnerPhone}
                     {r.learnerArea ? ` · ${r.learnerArea}` : ""}

@@ -187,7 +187,11 @@ function leadDateMs(lead: Record<string, unknown>): number {
 function stageRank(lead: Record<string, unknown>): number {
   const stage = (str(lead[LEAD_STAGE_FIELD]) ?? "").toLowerCase();
   if (!stage) return 0;
-  if (/\b(closed\s*lost|lost|junk|not\s*interested|invalid|duplicate|dnp|dead)\b/.test(stage))
+  if (
+    /\b(closed\s*lost|lost|junk|not\s*interested|invalid|duplicate|dnp|dead)\b/.test(
+      stage,
+    )
+  )
     return 0;
   return 1;
 }
@@ -545,93 +549,6 @@ async function lookupLearnerLead(leadId: string, by: LookupBy) {
       phone: digits.length >= 10 ? digits.slice(-10) : undefined,
     },
   };
-}
-
-// Resolve a Cratio lead's "Lead Stage" for display as a small tag next to a
-// learner's payment status (Learner Management / Customer Details) and next to
-// each row of the "New requests pending" queue. Tries phone first (the id
-// those screens actually have); falls back to e-mail only when no phone
-// matched anything, per the product ask ("track user in cratio CRM from
-// phone, if no phone number found find by [email]"). Never throws — a CRM
-// hiccup must not block either screen, so callers get `found:false` instead.
-async function resolveLeadStage(
-  phone: string | undefined,
-  email: string | undefined,
-): Promise<{ found: boolean; stage?: string }> {
-  const p = (phone ?? "").trim();
-  const e = (email ?? "").trim();
-  try {
-    if (p) {
-      const byPhone = await fetchLead(p, "phone");
-      if (byPhone.configured && byPhone.found && byPhone.lead) {
-        return { found: true, stage: byPhone.lead.stage };
-      }
-    }
-    if (e) {
-      const byEmail = await fetchLead(e, "email");
-      if (byEmail.configured && byEmail.found && byEmail.lead) {
-        return { found: true, stage: byEmail.lead.stage };
-      }
-    }
-  } catch (err) {
-    console.error("[instructor-slot-booking] lead stage lookup failed:", err);
-  }
-  return { found: false };
-}
-
-// Single lookup, for the Customer Details / Learner Management payment tag.
-async function lookupLeadStage(phone?: string, email?: string) {
-  if (!CRATIO_LOOKUP_URL || !CRATIO_TOKEN) {
-    return { configured: false, found: false, stage: null };
-  }
-  const result = await resolveLeadStage(phone, email);
-  return { configured: true, found: result.found, stage: result.stage ?? null };
-}
-
-// Batch lookup for a page of rows (e.g. "New requests pending"), so the list
-// does not issue one request per row sequentially from the browser. Capped to
-// keep one call from hammering Cratio's 2 req/s limit; extra entries are
-// simply skipped (not an error) and the caller can page further if needed.
-// Lowered from an earlier 40 -- a full page of "New requests pending" (often
-// 30+) issuing that many sequential Cratio calls, each eligible for
-// searchCratio's own rate-limit retry/backoff, risked running past the edge
-// function's own timeout and coming back with NO tags for the whole list
-// (unlike the single-row lookup on Customer Details, which always finishes).
-const LEAD_STAGE_BATCH_LIMIT = 25;
-// Cratio allows only 2 requests/sec per key. Pace requests proactively at
-// ~1.9 req/s (520ms between calls, still under the cap) instead of firing as
-// fast as possible and reacting only after a 429-like "API Request Limit
-// Reached" response -- that reactive path costs a full round trip plus a
-// 700ms+ backoff per throttled item, which is what was pushing a 30+ row
-// batch toward the timeout.
-const CRATIO_BATCH_PACING_MS = 520;
-type StageQuery = { key: string; phone?: string; email?: string };
-async function lookupLeadStagesBatch(raw: unknown) {
-  if (!CRATIO_LOOKUP_URL || !CRATIO_TOKEN) {
-    return { configured: false, stages: {} };
-  }
-  const items: StageQuery[] = (Array.isArray(raw) ? raw : [])
-    .map((v): StageQuery | null => {
-      const o = (v ?? {}) as Record<string, unknown>;
-      const key = str(o.key);
-      if (!key) return null;
-      return { key, phone: str(o.phone), email: str(o.email) };
-    })
-    .filter((v): v is StageQuery => v !== null)
-    .slice(0, LEAD_STAGE_BATCH_LIMIT);
-
-  const stages: Record<string, { found: boolean; stage: string | null }> = {};
-  // Sequential, not parallel, and explicitly paced (see CRATIO_BATCH_PACING_MS
-  // above). searchCratio's own rate-limit retry/backoff stays as a fallback.
-  for (let i = 0; i < items.length; i++) {
-    const item = items[i];
-    const result = await resolveLeadStage(item.phone, item.email);
-    stages[item.key] = { found: result.found, stage: result.stage ?? null };
-    if (i < items.length - 1) {
-      await new Promise((r) => setTimeout(r, CRATIO_BATCH_PACING_MS));
-    }
-  }
-  return { configured: true, stages };
 }
 
 // --- slot validation --------------------------------------------------------
@@ -1209,9 +1126,6 @@ serve(async (req) => {
       id?: string;
       slot?: Record<string, unknown>;
       details?: Record<string, unknown>;
-      phone?: string;
-      email?: string;
-      items?: unknown;
     };
     try {
       body = await req.json();
@@ -1235,27 +1149,6 @@ serve(async (req) => {
         return json(400, { success: false, error: "Lead ID is required" });
       }
       const result = await lookupLearnerLead(leadId, parseBy(body.by));
-      return json(200, { success: true, ...result });
-    }
-
-    if (action === "lookupStage") {
-      const phone = String(body.phone ?? "").trim();
-      const email = String(body.email ?? "").trim();
-      if (!phone && !email) {
-        return json(400, {
-          success: false,
-          error: "phone or email is required",
-        });
-      }
-      const result = await lookupLeadStage(
-        phone || undefined,
-        email || undefined,
-      );
-      return json(200, { success: true, ...result });
-    }
-
-    if (action === "lookupStagesBatch") {
-      const result = await lookupLeadStagesBatch(body.items);
       return json(200, { success: true, ...result });
     }
 

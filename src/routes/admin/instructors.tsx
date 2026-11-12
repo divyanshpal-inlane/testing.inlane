@@ -116,6 +116,7 @@ import {
 import { usePhoneVisibility } from "@/context/phone-visibility-context";
 import { useAdminImportedCalendar } from "@/hooks/useAdminImportedCalendar";
 import { fetchInstructorModuleSchedules } from "@/lib/admin-schedules";
+import { describeCratioLookupFailure } from "@/lib/cratioLookupError";
 import { istTodayISO, normalizePhone } from "@/lib/sales-dashboard/validation";
 import {
   deleteZoneById,
@@ -1469,12 +1470,7 @@ export default function InstructorsManagement() {
       latitude: instructor.latitude || null,
       longitude: instructor.longitude || null,
       car_fuel_type: instructor.car_fuel_type as
-        | "petrol"
-        | "diesel"
-        | "ev"
-        | "cng"
-        | "lpg"
-        | null,
+        "petrol" | "diesel" | "ev" | "cng" | "lpg" | null,
       unavailability: instructor.unavailability || [],
       serviceZone: null,
       serviceZoneId: null,
@@ -2328,12 +2324,7 @@ export default function InstructorsManagement() {
                   onValueChange={(value) =>
                     handleCarFuelChange(
                       value as
-                        | "petrol"
-                        | "diesel"
-                        | "ev"
-                        | "cng"
-                        | "lpg"
-                        | null,
+                        "petrol" | "diesel" | "ev" | "cng" | "lpg" | null,
                     )
                   }
                 >
@@ -4937,40 +4928,15 @@ export const AddTentativeSchedule = ({
         });
         return;
       }
-      if (result.error) {
-        toast({
-          title: "CRM lookup failed",
-          description:
-            "Could not fetch the lead from the CRM. Enter the details manually.",
-          variant: "destructive",
-        });
-        return;
-      }
-      if (result.code === "CRM_LOOKUP_LEAD_ID_UNAVAILABLE") {
-        toast({
-          title: "Lead ID search not available yet",
-          description:
-            "The CRM does not expose Lead ID yet. Switch to the E-mail tab and enter the customer's e-mail.",
-          variant: "destructive",
-        });
-        return;
-      }
-      if (result.code === "CRM_LOOKUP_USE_EMAIL") {
-        toast({
-          title: "Enter a valid e-mail",
-          description: "That doesn't look like an e-mail address.",
-          variant: "destructive",
-        });
-        return;
-      }
+      // A `code` means the lookup FAILED (rate limited, daily quota,
+      // timeout, CRM error, ...) -- not that the lead is missing. Show which
+      // one it was instead of always claiming "not found".
       const customer = result.customer;
-      if (!result.found || !customer) {
+      if (result.code || !result.found || !customer) {
+        const failure = describeCratioLookupFailure(result.code, id, lookupBy);
         toast({
-          title: "Lead not found",
-          description:
-            lookupBy === "email"
-              ? `No Cratio lead has the e-mail ${id}. If the lead has no e-mail in Cratio, add one to the lead there first.`
-              : `No CRM lead matched ${id}.`,
+          title: failure.title,
+          description: failure.message,
           variant: "destructive",
         });
         return;
@@ -5684,40 +5650,15 @@ export const EditTentativeSchedule = ({
         });
         return;
       }
-      if (result.error) {
-        toast({
-          title: "CRM lookup failed",
-          description:
-            "Could not fetch the lead from the CRM. Enter the details manually.",
-          variant: "destructive",
-        });
-        return;
-      }
-      if (result.code === "CRM_LOOKUP_LEAD_ID_UNAVAILABLE") {
-        toast({
-          title: "Lead ID search not available yet",
-          description:
-            "The CRM does not expose Lead ID yet. Switch to the E-mail tab and enter the customer's e-mail.",
-          variant: "destructive",
-        });
-        return;
-      }
-      if (result.code === "CRM_LOOKUP_USE_EMAIL") {
-        toast({
-          title: "Enter a valid e-mail",
-          description: "That doesn't look like an e-mail address.",
-          variant: "destructive",
-        });
-        return;
-      }
+      // A `code` means the lookup FAILED (rate limited, daily quota,
+      // timeout, CRM error, ...) -- not that the lead is missing. Show which
+      // one it was instead of always claiming "not found".
       const customer = result.customer;
-      if (!result.found || !customer) {
+      if (result.code || !result.found || !customer) {
+        const failure = describeCratioLookupFailure(result.code, id, lookupBy);
         toast({
-          title: "Lead not found",
-          description:
-            lookupBy === "email"
-              ? `No Cratio lead has the e-mail ${id}. If the lead has no e-mail in Cratio, add one to the lead there first.`
-              : `No CRM lead matched ${id}.`,
+          title: failure.title,
+          description: failure.message,
           variant: "destructive",
         });
         return;
