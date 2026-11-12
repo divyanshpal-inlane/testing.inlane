@@ -2,12 +2,14 @@ import { formatDistanceToNow } from "date-fns";
 import { RefreshCcw } from "lucide-react";
 import React, { useEffect, useState } from "react";
 
+import { LeadStageBadge } from "@/components/admin/CratioLeadStageTag";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { useToast } from "@/components/ui/use-toast";
 import { useCanSeeCustomerPhone } from "@/hooks/useCanSeeCustomerPhone";
+import { useCratioLeadStages } from "@/hooks/useCratioLeadStages";
 import { supabase } from "@/lib/supabaseClient";
 import { maskPhoneNumber } from "@/utils/phoneMasking";
 
@@ -90,7 +92,7 @@ export function HalfPaidTracker() {
             name,
             duration
           ),
-          payment (
+          payment!enrollment_payment_id_fkey (
             id,
             amount,
             status,
@@ -170,6 +172,15 @@ export function HalfPaidTracker() {
   const totalOutstanding = enrollments.reduce(
     (sum, e) => sum + getBalanceDue(e),
     0,
+  );
+
+  // Cratio "Lead Stage" tag per row, one paced batch call per page.
+  const leadStages = useCratioLeadStages(
+    enrollments.map((e) => ({
+      key: e.id,
+      phone: e.Learner?.phone,
+      email: e.Learner?.email,
+    })),
   );
 
   return (
@@ -264,8 +275,13 @@ export function HalfPaidTracker() {
                         className="border-b hover:bg-muted/50"
                       >
                         <td className="px-2 py-2">
-                          <div className="font-medium">
-                            {enrollment.Learner?.name || "Unknown"}
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-medium">
+                              {enrollment.Learner?.name || "Unknown"}
+                            </span>
+                            <LeadStageBadge
+                              stage={leadStages[enrollment.id]?.stage}
+                            />
                           </div>
                           <div className="text-xs text-gray-500">
                             {enrollment.Learner?.phone

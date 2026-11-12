@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useToast } from "@/components/ui/use-toast";
 import { useCanSeeCustomerPhone } from "@/hooks/useCanSeeCustomerPhone";
+import { describeCratioLookupFailure } from "@/lib/cratioLookupError";
 import type { OrderSlot } from "@/lib/sales-dashboard/orderSlots";
 import type { BookingIntent } from "@/lib/sales-dashboard/serviceBooking";
 import { tenDigitPhone } from "@/lib/sales-dashboard/serviceBooking";
@@ -101,7 +102,10 @@ export function FindLearnerSearch({
         return;
       }
       if (res.code || !res.found || !res.learner) {
-        setMessage(`No CRM lead matched ${id}.`);
+        // A `code` means the lookup failed, which is not the same as the lead
+        // not existing (Cratio rate limits and daily quota are common).
+        const failure = describeCratioLookupFailure(res.code, id, "leadId");
+        setMessage(`${failure.title} — ${failure.message}`);
         return;
       }
       const phone = tenDigitPhone(res.learner.phone);

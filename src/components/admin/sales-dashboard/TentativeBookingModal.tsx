@@ -97,9 +97,13 @@ interface TentativeBookingModalProps {
   // the parent owns exactly when that can happen.
   slots: SlotPick[];
   onRemoveSlot: (index: number) => void;
-  // Hides the modal (without losing formData/slots — both live in the
-  // parent) and arms "pick another slot" mode on the grid.
+  // Toggles "keep adding" mode: arms the grid so every free cell click appends
+  // another class, without closing the form. Called again to stop. The parent
+  // owns the mode; `adding` reflects whether it is currently on so the button
+  // can render as a toggle.
   onAddAnotherSlot: () => void;
+  // True while the parent is in continuous "add classes" mode (grid armed).
+  adding?: boolean;
   // "Change slot" on a conflicting class: hides the modal and sends Sales to
   // the calendar; the next free slot they double-click REPLACES this row
   // (index into `slots`) and the modal reopens.
@@ -222,6 +226,7 @@ export const TentativeBookingModal: React.FC<TentativeBookingModalProps> = ({
   slots,
   onRemoveSlot,
   onAddAnotherSlot,
+  adding = false,
   onChangeSlot,
   onAddBulkSlots,
   validateSlot,
@@ -1007,18 +1012,40 @@ export const TentativeBookingModal: React.FC<TentativeBookingModalProps> = ({
               <div className="mb-2 grid grid-cols-2 gap-2">
                 <button
                   type="button"
-                  disabled={moreAllowed(classBudget, slots.length) === 0}
-                  title={
-                    moreAllowed(classBudget, slots.length) === 0
-                      ? "This order has no classes left to add"
-                      : undefined
+                  role="switch"
+                  aria-checked={adding}
+                  disabled={
+                    !adding && moreAllowed(classBudget, slots.length) === 0
                   }
-                  className="whitespace-nowrap rounded-full bg-blue-100 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-200 disabled:cursor-not-allowed disabled:opacity-50"
+                  title={
+                    adding
+                      ? "Keep-adding is on — click free cells on the grid to add classes. Click here to stop."
+                      : moreAllowed(classBudget, slots.length) === 0
+                        ? "This order has no classes left to add"
+                        : "Turn on to add several classes in a row by clicking the grid"
+                  }
+                  className={`flex items-center justify-center gap-2 whitespace-nowrap rounded-full px-3 py-1.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                    adding
+                      ? "bg-emerald-600 text-white hover:bg-emerald-700"
+                      : "bg-blue-100 text-blue-700 hover:bg-blue-200"
+                  }`}
                   onClick={() => {
                     onAddAnotherSlot();
                   }}
                 >
-                  + Add another class
+                  <span
+                    aria-hidden="true"
+                    className={`relative inline-block h-4 w-7 shrink-0 rounded-full transition-colors ${
+                      adding ? "bg-white/40" : "bg-blue-300"
+                    }`}
+                  >
+                    <span
+                      className={`absolute top-0.5 h-3 w-3 rounded-full bg-white shadow transition-all ${
+                        adding ? "left-3.5" : "left-0.5"
+                      }`}
+                    />
+                  </span>
+                  {adding ? "Adding…" : "Add another class"}
                 </button>
                 <button
                   type="button"

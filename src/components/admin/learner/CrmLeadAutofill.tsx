@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useToast } from "@/components/ui/use-toast";
+import { describeCratioLookupFailure } from "@/lib/cratioLookupError";
 import { supabase } from "@/lib/supabaseClient";
 import { cn } from "@/lib/utils";
 
@@ -88,21 +89,13 @@ export function CrmLeadAutofill({
         });
         return;
       }
-      if (result.code === "CRM_LOOKUP_USE_EMAIL") {
-        toast({
-          title: "Enter a valid e-mail",
-          description: "That doesn't look like an e-mail address.",
-          variant: "destructive",
-        });
-        return;
-      }
       if (result.code || !result.found || !result.learner) {
+        // A `code` means the lookup FAILED (rate limited, quota exhausted, CRM
+        // error) — not that the lead is missing. Say which one it was.
+        const failure = describeCratioLookupFailure(result.code, id, by);
         toast({
-          title: "Lead not found",
-          description:
-            by === "email"
-              ? `No Cratio lead has the e-mail ${id}.`
-              : `No CRM lead matched ${id}.`,
+          title: failure.title,
+          description: failure.message,
           variant: "destructive",
         });
         return;

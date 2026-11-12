@@ -348,12 +348,23 @@ function startOfTodayIST(): string {
   return new Date(Date.UTC(y, m, d) - IST_OFFSET_MS).toISOString();
 }
 
-export type ResolvedTodayRequest = {
+// One row shape for every stat-card drill-down, so the list UI and the Excel
+// export can serve all three cards from the same code.
+export type SchedulingRequestDrilldownRow = {
   id: string;
   learner_id: string;
-  updated_at: string;
-  Learner: { name: string | null; phone: string | null } | null;
+  status: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  Learner: {
+    name: string | null;
+    phone: string | null;
+    email: string | null;
+  } | null;
 };
+
+const DRILLDOWN_COLUMNS =
+  "id, learner_id, status, created_at, updated_at, Learner(name, phone, email)";
 
 // Drill-down list behind the "Resolved today" stat card: the actual new
 // requests that were completed (scheduled) today, newest first.
@@ -363,14 +374,99 @@ export function useResolvedTodayRequests(enabled: boolean) {
     queryFn: async () => {
       const { data, error } = await supabase
         .from("reschedule_requests")
-        .select("id, learner_id, updated_at, Learner(name, phone)")
+        .select(DRILLDOWN_COLUMNS)
         .eq("type", "new")
         .eq("status", "completed")
         .gte("updated_at", startOfTodayIST())
         .order("updated_at", { ascending: false });
 
       if (error) throw error;
-      return (data ?? []) as unknown as ResolvedTodayRequest[];
+      return (data ?? []) as unknown as SchedulingRequestDrilldownRow[];
+    },
+    enabled,
+    staleTime: 30 * 1000,
+  });
+}
+
+// Drill-down list behind the "New requests today" card: every new-student
+// request that came in today, whatever its status, newest first. Matches the
+// `new_today` counter in scheduling_request_stats().
+export function useNewRequestsToday(enabled: boolean) {
+  return useQuery({
+    queryKey: ["scheduling-requests-new-today"],
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from("reschedule_requests")
+        .select(DRILLDOWN_COLUMNS)
+        .eq("type", "new")
+        .gte("created_at", startOfTodayIST())
+        .order("created_at", { ascending: false })
+        .order("id", { ascending: false });
+
+      if (error) throw error;
+      return (data ?? []) as unknown as SchedulingRequestDrilldownRow[];
+    },
+    enabled,
+    staleTime: 30 * 1000,
+  });
+}
+
+// Drill-down list behind the "New requests pending" card. Applies the same
+// de-dup rule as the queue (and the Postgres counter): a learner who already
+// has an active schedule is not "new" any more, even if a stale row still
+// says pending. Oldest first, so the longest-waiting request is on top.
+export function usePendingNewRequests(enabled: boolean) {
+  return useQuery({
+    queryKey: ["scheduling-requests-new-pending"],
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from("reschedule_requests")
+        .select(DRILLDOWN_COLUMNS)
+        .eq("type", "new")
+        .eq("status", "pending")
+        .order("created_at", { ascending: true })
+        .order("id", { ascending: true });
+
+      if (error) throw error;
+      const requests = (data ??
+        []) as unknown as SchedulingRequestDrilldownRow[];
+      if (requests.length === 0) return requests;
+
+      // Look the schedules up in small batches, exactly like the paginated
+      // queue does. One `.in()` with every pending learner id made this
+      // drill-down disagree with the header counter (it listed 77 learners
+      // while `new_pending` said 32): the lookup came back empty/errored in
+      // the browser while the same query in small batches works.
+      const learnerIds = [
+        ...new Set(requests.map((r) => r.learner_id).filter(Boolean)),
+      ];
+      const SCHEDULE_BATCH_SIZE = 25;
+      const schedules: {
+        learner_id: string | null;
+        lesson_id: string | null;
+        created_at: string | null;
+        status: string | null;
+      }[] = [];
+      for (let i = 0; i < learnerIds.length; i += SCHEDULE_BATCH_SIZE) {
+        const { data, error: scheduleError } = await supabase
+          .from("Schedule")
+          .select("learner_id, lesson_id, created_at, status")
+          .in("learner_id", learnerIds.slice(i, i + SCHEDULE_BATCH_SIZE));
+        // A partial check must not be presented as a filtered list — that is
+        // what produced the inflated count. Fail loudly so the dialog can
+        // ask the admin to retry instead of exporting rows we never verified.
+        if (scheduleError) throw scheduleError;
+        schedules.push(...(data ?? []));
+      }
+
+      // The shared helper keys off `type`/`lesson_ids`; every row here is a
+      // "new" request by construction, and for `new` it only looks at whether
+      // the learner has any active schedule.
+      const unfulfilled = filterUnfulfilledSchedulingRequests(
+        requests.map((r) => ({ ...r, type: "new" as const, lesson_ids: [] })),
+        schedules,
+      );
+      return unfulfilled;
     },
     enabled,
     staleTime: 30 * 1000,

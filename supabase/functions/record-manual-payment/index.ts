@@ -79,10 +79,19 @@ serve(async (req) => {
       ...new Set([user.phone, digits, last10, `91${last10}`, `+91${last10}`]),
     ];
     const [{ data: admins }, { data: staff }] = await Promise.all([
-      supabase.from("Admin").select("id").in("phone", variants).limit(1),
-      supabase.from("User").select("id").in("phone", variants).limit(1),
+      supabase
+        .from("Admin")
+        .select("id, name, phone")
+        .in("phone", variants)
+        .limit(1),
+      supabase
+        .from("User")
+        .select("id, name, phone")
+        .in("phone", variants)
+        .limit(1),
     ]);
-    if (!admins?.length && !staff?.length) {
+    const callerAccount = admins?.[0] ?? staff?.[0] ?? null;
+    if (!callerAccount) {
       return json(
         { success: false, error: "Only staff can record a payment." },
         403,
@@ -91,6 +100,18 @@ serve(async (req) => {
 
     // ---- input ------------------------------------------------------------
     const body = (await req.json()) as RequestBody;
+
+    // Who actually recorded this, straight from the matched Admin/User row --
+    // not whatever name the browser happened to send. This is what makes
+    // "recorded_by" / "recorded_by_phone" a reliable account trace instead of
+    // free text that can be blank if the browser's "current user" lookup
+    // hadn't resolved yet. `recordedByName` is only a fallback for the rare
+    // case the account row has no name.
+    const recordedByName =
+      (callerAccount.name ?? "").trim() ||
+      (body.recordedByName ?? "").trim() ||
+      null;
+    const recordedByPhone = (callerAccount.phone ?? "").trim() || null;
     const amount = Number(body.amount);
     if (!body.enrollmentId) throw new Error("enrollmentId is required.");
     const { data: enrollment, error: enrollmentError } = await supabase
@@ -182,8 +203,9 @@ serve(async (req) => {
         utr: (body.utr ?? "").trim() || null,
         paid_on: body.paidOn,
         proof_path: body.proofPath,
-        recorded_by: (body.recordedByName ?? "").trim() || null,
+        recorded_by: recordedByName,
         recorded_by_id: user.id,
+        recorded_by_phone: recordedByPhone,
         manual_note: (body.note ?? "").trim() || null,
       })
       .select("id")

@@ -3,12 +3,12 @@ import {
   ArrowBigLeft,
   Delete,
   Pencil,
-  PlusCircle,
   RefreshCcw,
   UserPlus,
 } from "lucide-react";
 import { useState } from "react";
 
+import { CratioLeadStageTag } from "@/components/admin/CratioLeadStageTag";
 import { AdditionalServiceDialog } from "@/components/admin/learner/AdditionalServiceDialog";
 import {
   listLearnerServices,
@@ -115,7 +115,10 @@ export function SlotLearnerActions({
   const [created, setCreated] = useState<CreatedLearnerInfo | null>(null);
   const [editOpen, setEditOpen] = useState(false);
   const [serviceOpen, setServiceOpen] = useState(false);
-  const [serviceTab, setServiceTab] = useState<"sell" | "services">("sell");
+  // Nothing opens the dialog on the "services" tab anymore (the "Additional
+  // service" button that did was removed) -- fixed to "sell" rather than
+  // kept as unused state.
+  const serviceTab: "sell" | "services" = "sell";
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
 
@@ -214,7 +217,7 @@ export function SlotLearnerActions({
             size="sm"
             disabled={isDeleting}
             onClick={() => void handleDelete()}
-            className="whitespace-nowrap"
+            className="whitespace-nowrap border-red-200 text-red-600 hover:border-red-300 hover:bg-red-50 hover:text-red-700"
           >
             {isDeleting ? (
               <RefreshCcw size={14} className="mr-1 animate-spin" />
@@ -239,7 +242,7 @@ export function SlotLearnerActions({
           variant="outline"
           size="sm"
           onClick={() => setConfirmingDelete(true)}
-          className="whitespace-nowrap"
+          className="whitespace-nowrap border-red-200 text-red-600 hover:border-red-300 hover:bg-red-50 hover:text-red-700"
         >
           <Delete size={14} className="mr-1" />
           Delete
@@ -325,6 +328,9 @@ export function SlotLearnerActions({
             {created ? "✓ Learner created" : "✓ Learner already created"}
             {learner.name ? ` (${learner.name})` : ""}
           </p>
+          <p className="slot-panel-learner-note">
+            <CratioLeadStageTag phone={customer.phone} email={customer.email} />
+          </p>
 
           {!enrollment && (
             <p className="slot-panel-learner-note">
@@ -357,18 +363,6 @@ export function SlotLearnerActions({
                 Edit
               </Button>
             )}
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                setServiceTab("sell");
-                setServiceOpen(true);
-              }}
-              className="whitespace-nowrap"
-            >
-              <PlusCircle size={14} className="mr-1" />
-              Additional service
-            </Button>
             {!customer.confirmedClass && deleteControls}
           </div>
           {!customer.confirmedClass && confirmingDelete && (
@@ -379,8 +373,10 @@ export function SlotLearnerActions({
           )}
         </>
 
-        {/* History & orders: always visible below, no click needed. */}
-        <section className="mt-4 border-t pt-3">
+        {/* History & orders: always visible below, no click needed. The
+            heading itself now carries its own divider line + top spacing, so
+            this section doesn't add its own border-top/padding above it. */}
+        <section className="mt-4">
           <h3 className="slot-panel-learner-title">History &amp; orders</h3>
           <LearnerHistory
             learner={{
