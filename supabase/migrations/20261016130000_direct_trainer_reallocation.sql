@@ -31,10 +31,27 @@ BEGIN
     END IF;
   END LOOP;
 
-  -- Older clients cannot continue collecting choices through direct RPC calls.
-  -- Keep existing rows and functions for migration/history compatibility.
+  -- Learner decisions are RETIRED, not merely hidden: nothing may call any part of
+  -- the feature. Rows and function bodies are kept (history/migration compatibility,
+  -- and the guard-removal tests), but every decision entry point is closed for every
+  -- role. trainer_decision_affected_schedules stays service-only: it is an internal
+  -- read helper that no user-facing path calls.
   FOR signature IN SELECT p.oid::regprocedure FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
-    WHERE n.nspname='public' AND p.proname IN ('prepare_trainer_decision','respond_trainer_decision','get_my_trainer_decisions') LOOP
+    WHERE n.nspname='public' AND p.proname IN (
+      'prepare_trainer_decision','respond_trainer_decision','get_my_trainer_decisions',
+      'set_trainer_decision_leave_dates','claim_trainer_decision_notification',
+      'get_trainer_decision_notification_claim','finish_trainer_decision_notification',
+      'get_trainer_decision_search_permission','close_trainer_decision_episode') LOOP
     EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC,anon,authenticated,service_role',signature);
   END LOOP;
+
+  -- The decision episode trigger would otherwise keep firing on every Instructor
+  -- status / enabled change for a feature that no longer exists.
+  DROP TRIGGER IF EXISTS trainer_decision_episode_closed ON public."Instructor";
+
+  -- Learners can no longer read decision rows (service role / owner keep access).
+  IF to_regclass('public.trainer_reallocation_decision') IS NOT NULL THEN
+    DROP POLICY IF EXISTS trainer_decision_read ON public.trainer_reallocation_decision;
+    REVOKE ALL ON TABLE public.trainer_reallocation_decision FROM PUBLIC,anon,authenticated;
+  END IF;
 END $direct$;

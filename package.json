@@ -16,7 +16,6 @@
     "verify:phase0:installed": "node scripts/verify-phase0-installed.mjs",
     "test:trainer-reallocation": "node --test tests/trainer-reallocation/*.test.mjs",
     "test:trainer-reallocation:db": "node scripts/test-trainer-reallocation-db.mjs",
-    "test:trainer-decisions:db": "node scripts/test-trainer-decisions-db.mjs",
     "test:trainer-reallocation:ui": "node scripts/test-trainer-decisions-ui.mjs",
     "serve": "vite preview",
     "lint:fix": "eslint ./src --ext .jsx,.js,.ts,.tsx --quiet --fix --ignore-path ./.gitignore",

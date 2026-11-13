@@ -6,7 +6,6 @@ const run = (args, env = process.env) => {
   const r = spawnSync(process.execPath, args, { env, stdio: "inherit" });
   if (r.status !== 0) throw new Error(`Command failed: ${args.join(" ")}`);
 };
-run(["scripts/apply-local-trainer-decisions.mjs"]); // Verification only, no DB writes.
 const mockEnv = {
   ...process.env,
   VITE_SUPABASE_URL: "http://127.0.0.1:54321",
