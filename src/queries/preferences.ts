@@ -91,6 +91,9 @@ export function useUpdatePreference() {
       queryClient.invalidateQueries({
         queryKey: ["schedulePreferences", variables.learnerId],
       });
+      // Drop old recommendations before rechecking the newly saved choices.
+      // Reset refetches active searches only; it never starts a roster scan.
+      void queryClient.resetQueries({ queryKey: ["trainer-replacements"] });
     },
   });
 }
@@ -99,11 +102,11 @@ export function useSchedulingRequests() {
   return useQuery({
     queryKey: ["scheduling-requests"],
     queryFn: async () => {
-      // Get learners who need scheduling - only fetch needed columns
+      // Keep the actual request enrollment and original class identity.
       const { data: learners, error: learnersError } = await supabase
         .from("reschedule_requests")
         .select(
-          `id, learner_id, type, status, lesson_ids, amount, created_at,
+          `id, learner_id, enrollment_id, original_schedule_ids, initiated_by, initiator, type, status, lesson_ids, amount, created_at,
           Learner(id, name, phone, email, area, pick_up_location, address_lat, address_lng,
             preferred_start_date, preferred_completion_days, prefers_two_hour_classes,
             two_hour_days, DL_test_date, pincode, signed_up, created_at)`,
@@ -130,7 +133,9 @@ export function useSchedulingRequests() {
       // cannot incorrectly hide a learner who still needs scheduling.
       const { data: existingSchedules, error: scheduleError } = await supabase
         .from("Schedule")
-        .select("learner_id, lesson_id, created_at, status")
+        .select(
+          "learner_id, enrollment_id, lesson_id, created_at, status, isTentative",
+        )
         .in("learner_id", learnerIds);
 
       if (scheduleError) {
@@ -159,11 +164,11 @@ export function useInfiniteSchedulingRequests() {
       const from = pageParam;
       const to = from + BATCH_SIZE - 1;
 
-      // Get learners who need scheduling - fetch in batches
+      // Keep the same identity fields in the paginated request adapter.
       const { data: learners, error: learnersError } = await supabase
         .from("reschedule_requests")
         .select(
-          `id, learner_id, type, status, lesson_ids, amount, created_at,
+          `id, learner_id, enrollment_id, original_schedule_ids, initiated_by, initiator, type, status, lesson_ids, amount, created_at,
           Learner(id, name, phone, email, area, pick_up_location, address_lat, address_lng,
             preferred_start_date, preferred_completion_days, prefers_two_hour_classes,
             two_hour_days, DL_test_date, pincode, signed_up, created_at)`,
@@ -194,7 +199,9 @@ export function useInfiniteSchedulingRequests() {
       // Same fulfillment rules as the regular queue.
       const { data: existingSchedules, error: scheduleError } = await supabase
         .from("Schedule")
-        .select("learner_id, lesson_id, created_at, status")
+        .select(
+          "learner_id, enrollment_id, lesson_id, created_at, status, isTentative",
+        )
         .in("learner_id", learnerIds);
 
       if (scheduleError) {
@@ -366,6 +373,13 @@ export type SchedulingRequestDrilldownRow = {
 const DRILLDOWN_COLUMNS =
   "id, learner_id, status, created_at, updated_at, Learner(name, phone, email)";
 
+// The pending list is filtered with the SAME fulfilment rule as the queue
+// (per enrollment and requested lessons), so it also needs those two fields.
+type PendingDrilldownRow = SchedulingRequestDrilldownRow & {
+  enrollment_id: string | null;
+  lesson_ids: string[] | null;
+};
+
 // Drill-down list behind the "Resolved today" stat card: the actual new
 // requests that were completed (scheduled) today, newest first.
 export function useResolvedTodayRequests(enabled: boolean) {
@@ -421,15 +435,14 @@ export function usePendingNewRequests(enabled: boolean) {
     queryFn: async () => {
       const { data, error } = await supabase
         .from("reschedule_requests")
-        .select(DRILLDOWN_COLUMNS)
+        .select(`${DRILLDOWN_COLUMNS}, enrollment_id, lesson_ids`)
         .eq("type", "new")
         .eq("status", "pending")
         .order("created_at", { ascending: true })
         .order("id", { ascending: true });
 
       if (error) throw error;
-      const requests = (data ??
-        []) as unknown as SchedulingRequestDrilldownRow[];
+      const requests = (data ?? []) as unknown as PendingDrilldownRow[];
       if (requests.length === 0) return requests;
 
       // Look the schedules up in small batches, exactly like the paginated
@@ -443,14 +456,18 @@ export function usePendingNewRequests(enabled: boolean) {
       const SCHEDULE_BATCH_SIZE = 25;
       const schedules: {
         learner_id: string | null;
+        enrollment_id: string | null;
         lesson_id: string | null;
         created_at: string | null;
         status: string | null;
+        isTentative: boolean | null;
       }[] = [];
       for (let i = 0; i < learnerIds.length; i += SCHEDULE_BATCH_SIZE) {
         const { data, error: scheduleError } = await supabase
           .from("Schedule")
-          .select("learner_id, lesson_id, created_at, status")
+          .select(
+            "learner_id, enrollment_id, lesson_id, created_at, status, isTentative",
+          )
           .in("learner_id", learnerIds.slice(i, i + SCHEDULE_BATCH_SIZE));
         // A partial check must not be presented as a filtered list — that is
         // what produced the inflated count. Fail loudly so the dialog can
@@ -459,11 +476,12 @@ export function usePendingNewRequests(enabled: boolean) {
         schedules.push(...(data ?? []));
       }
 
-      // The shared helper keys off `type`/`lesson_ids`; every row here is a
-      // "new" request by construction, and for `new` it only looks at whether
-      // the learner has any active schedule.
+      // The shared helper keys off `type`/`enrollment_id`/`lesson_ids`; every
+      // row here is a "new" request by construction. Passing the real
+      // enrollment and lessons keeps this list on the same rule as the queue
+      // (a request without them stays visible for review, as in the queue).
       const unfulfilled = filterUnfulfilledSchedulingRequests(
-        requests.map((r) => ({ ...r, type: "new" as const, lesson_ids: [] })),
+        requests.map((r) => ({ ...r, type: "new" as const })),
         schedules,
       );
       return unfulfilled;

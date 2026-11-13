@@ -70,7 +70,13 @@ export function planManualPayment(
     };
   }
 
-  const paymentType = licence ? "course" : topup ? "topup" : demo ? "demo" : "course";
+  const paymentType = licence
+    ? "course"
+    : topup
+      ? "topup"
+      : demo
+        ? "demo"
+        : "course";
 
   let installmentType: "full" | "first_half" | "second_half" = "full";
   if (paymentType === "course" && !licence) {
@@ -90,6 +96,7 @@ export function planManualPayment(
     due,
     paymentType,
     installmentType,
-    resultingStatus: installmentType === "first_half" ? "half_paid" : "full_paid",
+    resultingStatus:
+      installmentType === "first_half" ? "half_paid" : "full_paid",
   };
 }

@@ -198,7 +198,10 @@ test("request failure stays on screen with a visible error and permits retry", a
 test("RLS rejection explains authorization failure without navigating or notifying", async () => {
   const ui = selector({
     saveRequest: async () => {
-      throw { code: "42501", message: "new row violates row-level security policy" };
+      throw {
+        code: "42501",
+        message: "new row violates row-level security policy",
+      };
     },
   });
   await ui.save();
@@ -298,6 +301,7 @@ function queries(supabase = {}) {
 const queueRequest = (changes = {}) => ({
   id: "request-1",
   learner_id: "learner-1",
+  enrollment_id: "enrollment-1",
   type: "new",
   lesson_ids: ["lesson-1"],
   created_at: "2026-10-06T09:00:00Z",
@@ -305,6 +309,8 @@ const queueRequest = (changes = {}) => ({
 });
 const scheduled = (changes = {}) => ({
   learner_id: "learner-1",
+  enrollment_id: "enrollment-1",
+  isTentative: false,
   lesson_id: "lesson-1",
   created_at: "2026-10-06T09:00:00Z",
   status: "booked",
@@ -380,11 +386,45 @@ test("reschedule, lesson10 and incomplete metadata are never silently filtered o
     { type: "reschedule" },
     { type: "lesson10" },
     { lesson_ids: [] },
+    { enrollment_id: null },
     { created_at: null },
+    { created_at: "invalid" },
   ]) {
     const request = queueRequest(changes);
     assert.deepEqual(
       filterUnfulfilledSchedulingRequests([request], [scheduled()]),
+      [request],
+    );
+  }
+});
+
+test("Phase 0 enrollment isolation applies to real and virtual requests", () => {
+  for (const lesson_ids of [["lesson-1"], ["virtual-lesson-1"]]) {
+    const request = queueRequest({ lesson_ids });
+    const lesson_id = lesson_ids[0].startsWith("virtual-") ? null : "lesson-1";
+    for (const enrollment_id of [null, "other-enrollment"]) {
+      assert.deepEqual(
+        filterUnfulfilledSchedulingRequests(
+          [request],
+          [scheduled({ lesson_id, enrollment_id })],
+        ),
+        [request],
+      );
+    }
+  }
+});
+
+test("missed, tentative and unknown-status schedules cannot hide ready learners", () => {
+  const request = queueRequest();
+  for (const changes of [
+    { status: "missed" },
+    { status: "rejected" },
+    { status: null },
+    { status: "unknown" },
+    { isTentative: true },
+  ]) {
+    assert.deepEqual(
+      filterUnfulfilledSchedulingRequests([request], [scheduled(changes)]),
       [request],
     );
   }
@@ -477,7 +517,10 @@ test("regular and infinite admin queries both show unscheduled/cancelled learner
       .filter(([table]) => table === "Schedule")
       .every(
         ([, fields]) =>
-          fields.includes("lesson_id") && fields.includes("status"),
+          fields.includes("lesson_id") &&
+          fields.includes("status") &&
+          fields.includes("enrollment_id") &&
+          fields.includes("isTentative"),
       ),
   );
 });

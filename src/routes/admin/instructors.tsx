@@ -327,7 +327,10 @@ const INSTRUCTOR_STATUS_FILTERS = [
     badgeClass: "bg-primary/10 text-primary",
     dotClass: "bg-primary",
   },
-  ...INSTRUCTOR_STATUSES,
+  // These internal coverage statuses are not list filters on this page.
+  ...INSTRUCTOR_STATUSES.filter(
+    (s) => s.value !== "suspended" && s.value !== "offboarded",
+  ),
 ];
 
 // Supabase's `.or()` accepts raw PostgREST filter syntax, so strip the
@@ -368,8 +371,8 @@ function InstructorStatusControl({
 }) {
   const queryClient = useQueryClient();
   const { toast } = useToast();
-  const { data: currentAdmin } = useCurrentAdmin();
-  const [pendingInactive, setPendingInactive] = useState(false);
+  const [pendingUnavailable, setPendingUnavailable] =
+    useState<InstructorStatus | null>(null);
 
   const statusMutation = useMutation({
     mutationFn: async (newStatus: InstructorStatus) => {
@@ -382,21 +385,8 @@ function InstructorStatusControl({
         .eq("id_instructor", instructorId);
       if (error) throw new Error(error.message);
 
-      const changedBy = currentAdmin
-        ? `${currentAdmin.name} (${currentAdmin.phone})`
-        : "unknown";
-      const { error: logError } = await supabase
-        .from("instructor_status_log")
-        .insert({
-          instructor_id: instructorId,
-          old_status: status,
-          new_status: newStatus,
-          changed_by: changedBy,
-        } as any);
-      // The status change itself succeeded — don't roll the UI back over a
-      // failed audit write.
-      if (logError) console.error("Failed to log status change:", logError);
-
+      // The database audits this transition in the same transaction. A second
+      // browser insert could move the reactivation boundary past a new incident.
       return newStatus;
     },
     onSuccess: (newStatus) => {
@@ -406,14 +396,21 @@ function InstructorStatusControl({
         queryKey: ["instructors-for-migration"],
       });
       queryClient.invalidateQueries({ queryKey: ["instructor-full"] });
+      queryClient.invalidateQueries({ queryKey: ["instructor-zone-roster"] });
+      queryClient.invalidateQueries({
+        queryKey: ["trainer-coverage", instructorId],
+      });
+      // Eligibility for every affected class can change when a trainer returns.
+      // Clear old candidates rather than displaying them during the refresh.
+      void queryClient.resetQueries({ queryKey: ["trainer-replacements"] });
+      void queryClient.resetQueries({ queryKey: ["replacement_candidates"] });
       toast({
         title: `Marked ${instructorStatusMeta(newStatus).label}`,
-        description:
-          newStatus === "inactive"
-            ? "Instructor is hidden from scheduling lists. Existing schedules are unaffected."
-            : newStatus === "on_break"
-              ? "Instructor is tagged as temporarily away but remains bookable."
-              : "Instructor is available and appears in scheduling lists.",
+        description: !instructorStatusToEnabled(newStatus)
+          ? "Instructor is hidden from scheduling lists. Qualifying assigned learners appear in Affected Learners; existing classes are retained."
+          : newStatus === "on_break"
+            ? "Instructor is temporarily away. Qualifying assigned learners appear in Affected Learners. Existing On Break booking behavior is unchanged."
+            : "Instructor is available and appears in scheduling lists.",
       });
     },
     onError: (error: Error) => {
@@ -428,8 +425,8 @@ function InstructorStatusControl({
   const handleSelect = (value: string) => {
     const next = value as InstructorStatus;
     if (next === status) return;
-    if (next === "inactive") {
-      setPendingInactive(true);
+    if (!instructorStatusToEnabled(next)) {
+      setPendingUnavailable(next);
       return;
     }
     statusMutation.mutate(next);
@@ -467,33 +464,37 @@ function InstructorStatusControl({
         </SelectContent>
       </Select>
 
-      {pendingInactive && (
-        <Dialog open={true} onOpenChange={() => setPendingInactive(false)}>
+      {pendingUnavailable && (
+        <Dialog open={true} onOpenChange={() => setPendingUnavailable(null)}>
           <DialogContent>
             <DialogHeader>
-              <DialogTitle>Mark Instructor Inactive?</DialogTitle>
+              <DialogTitle>
+                Mark Instructor {instructorStatusMeta(pendingUnavailable).label}
+                ?
+              </DialogTitle>
               <DialogDescription>
-                Inactive instructors are removed from the booking pool and
-                hidden from scheduling lists. Existing schedules are not
-                affected. If the instructor is only temporarily away, use "On
-                Break" instead.
+                This instructor will be removed from new booking lists.
+                Qualifying assigned learners will appear in Affected Learners.
+                Existing classes are retained, not automatically reassigned or
+                cancelled.
               </DialogDescription>
             </DialogHeader>
             <DialogFooter>
               <Button
                 variant="outline"
-                onClick={() => setPendingInactive(false)}
+                onClick={() => setPendingUnavailable(null)}
               >
                 Cancel
               </Button>
               <Button
                 variant="destructive"
                 onClick={() => {
-                  setPendingInactive(false);
-                  statusMutation.mutate("inactive");
+                  const next = pendingUnavailable;
+                  setPendingUnavailable(null);
+                  if (next) statusMutation.mutate(next);
                 }}
               >
-                Mark Inactive
+                Mark {instructorStatusMeta(pendingUnavailable).label}
               </Button>
             </DialogFooter>
           </DialogContent>
@@ -892,6 +893,20 @@ export default function InstructorsManagement() {
       ({ value }) => value === searchParams.get("status"),
     )?.value ?? "all";
 
+  // Old links to the removed chips should open All, not an invisible filter.
+  useEffect(() => {
+    const status = searchParams.get("status");
+    if (status !== "suspended" && status !== "offboarded") return;
+    setSearchParams(
+      (previous) => {
+        const next = new URLSearchParams(previous);
+        next.delete("status");
+        return next;
+      },
+      { replace: true },
+    );
+  }, [searchParams, setSearchParams]);
+
   const updateListFilter = (key: "search" | "status", value: string) => {
     setSearchParams(
       (previous) => {
@@ -1113,7 +1128,14 @@ export default function InstructorsManagement() {
   // Counts are independent HEAD requests: Postgres returns only each exact
   // count, never the instructor rows used by the card list.
   const {
-    data: statusCounts = { all: 0, active: 0, on_break: 0, inactive: 0 },
+    data: statusCounts = {
+      all: 0,
+      active: 0,
+      on_break: 0,
+      inactive: 0,
+      suspended: 0,
+      offboarded: 0,
+    },
     isLoading: areStatusCountsLoading,
     isError: areStatusCountsError,
   } = useQuery({

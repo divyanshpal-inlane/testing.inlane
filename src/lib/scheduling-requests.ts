@@ -1,15 +1,18 @@
 type QueueRequest = {
   learner_id: string;
+  enrollment_id: string | null;
   type: string;
-  lesson_ids: string[];
+  lesson_ids: string[] | null;
   created_at: string | null;
 };
 
 type ExistingSchedule = {
   learner_id: string | null;
+  enrollment_id: string | null;
   lesson_id: string | null;
   created_at: string | null;
   status: string | null;
+  isTentative: boolean | null;
 };
 
 // The admin queue is newest-first. Collapse only identical pending reschedule
@@ -19,17 +22,19 @@ export function uniqueRescheduleQueueRequests<
 >(requests: T[]): T[] {
   const seen = new Set<string>();
   return requests.filter((request) => {
+    // QueueRequest.lesson_ids is nullable in this codebase.
+    const lessonIds = request.lesson_ids ?? [];
     if (
       request.type !== "reschedule" ||
       request.status !== "pending" ||
       !request.learner_id ||
-      request.lesson_ids.length === 0
+      lessonIds.length === 0
     ) {
       return true;
     }
     const key = JSON.stringify([
       request.learner_id,
-      [...new Set(request.lesson_ids)].sort(),
+      [...new Set(lessonIds)].sort(),
     ]);
     if (seen.has(key)) return false;
     seen.add(key);
@@ -37,44 +42,62 @@ export function uniqueRescheduleQueueRequests<
   });
 }
 
-// Keep the original one-day payment-webhook race allowance, but a schedule
-// only fulfills a request for THAT lesson/course, never an unrelated demo.
+// Allow the original payment-webhook race, but never fulfill another enrollment
+// or an unrelated lesson. Keep ambiguous/partial requests visible for review.
 const FULFILL_BACKDATE_MS = 24 * 60 * 60 * 1000;
-const NON_FULFILLING_STATUSES = new Set(["paused", "cancelled", "canceled"]);
+const FULFILLING_STATUSES = new Set([
+  "booked",
+  "ongoing",
+  "completed",
+  "reschedule_requested",
+]);
 
 export function filterUnfulfilledSchedulingRequests<T extends QueueRequest>(
   requests: T[],
   schedules: ExistingSchedule[],
 ): T[] {
-  const byLearner = new Map<string, ExistingSchedule[]>();
+  const byEnrollment = new Map<string, ExistingSchedule[]>();
   for (const schedule of schedules) {
     if (
       !schedule.learner_id ||
+      !schedule.enrollment_id ||
       !schedule.created_at ||
-      NON_FULFILLING_STATUSES.has((schedule.status ?? "").toLowerCase())
+      schedule.isTentative === true ||
+      !FULFILLING_STATUSES.has((schedule.status ?? "").toLowerCase())
     ) {
       continue;
     }
-    const rows = byLearner.get(schedule.learner_id) ?? [];
+    const key = `${schedule.learner_id}/${schedule.enrollment_id}`;
+    const rows = byEnrollment.get(key) ?? [];
     rows.push(schedule);
-    byLearner.set(schedule.learner_id, rows);
+    byEnrollment.set(key, rows);
   }
 
   return requests.filter((request) => {
     // Reschedules and lesson10 deliberately refer to already scheduled lessons.
     if (request.type !== "new") return true;
+    if (!request.enrollment_id || !request.created_at) return true;
+    const lessons = Array.isArray(request.lesson_ids)
+      ? [...new Set(request.lesson_ids)]
+      : [];
+    const requestedAt = Date.parse(request.created_at);
+    if (!lessons.length || !Number.isFinite(requestedAt)) return true;
 
-    // Get all active schedules for this learner (statuses other than paused/cancelled)
-    const learnerSchedules = byLearner.get(request.learner_id) ?? [];
+    const recent = (
+      byEnrollment.get(`${request.learner_id}/${request.enrollment_id}`) ?? []
+    ).filter(
+      (row) => Date.parse(row.created_at!) >= requestedAt - FULFILL_BACKDATE_MS,
+    );
 
-    // For "new" type requests: If the learner has ANY active schedules, filter them out
-    // "New Schedules" tab should only show learners who need schedules created for the FIRST time
-    // If they already have schedules (booked/ongoing/completed), they're not "new" anymore
-    if (learnerSchedules.length > 0) {
-      return false; // Filter out - they already have schedules
-    }
-
-    // If no active schedules, keep them in "New Schedules" queue
-    return true;
+    // Virtual lessons have no Lesson FK yet; only null-lesson classes in the
+    // actual enrollment can fulfill them. Real lesson IDs are matched distinctly
+    // so duplicate schedules for one lesson cannot hide a missing lesson.
+    const virtual = lessons.filter((id) => id.startsWith("virtual-lesson-"));
+    const real = lessons.filter((id) => !id.startsWith("virtual-lesson-"));
+    const scheduledLessons = new Set(recent.map((row) => row.lesson_id));
+    const realFulfilled = real.every((id) => scheduledLessons.has(id));
+    const virtualFulfilled =
+      recent.filter((row) => row.lesson_id == null).length >= virtual.length;
+    return !(realFulfilled && virtualFulfilled);
   });
 }

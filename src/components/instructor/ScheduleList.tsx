@@ -191,18 +191,17 @@ const ScheduleList = ({
                       Finish Lesson
                     </Button>
                   )}
-                  {schedule.status !== "ongoing" &&
-                    schedule.status !== "completed" && (
-                      <Button
-                        onClick={() => {
-                          navigate(`/otp/start/${learner.id}/${schedule.id}`);
-                        }}
-                        size="sm"
-                        className="text-xs"
-                      >
-                        Start
-                      </Button>
-                    )}
+                  {schedule.status === "booked" && (
+                    <Button
+                      onClick={() => {
+                        navigate(`/otp/start/${learner.id}/${schedule.id}`);
+                      }}
+                      size="sm"
+                      className="text-xs"
+                    >
+                      Start
+                    </Button>
+                  )}
                 </div>
               </Card>
             </CardContent>

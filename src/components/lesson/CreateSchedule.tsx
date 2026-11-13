@@ -1,5 +1,3 @@
-import { describe } from "node:test";
-
 import { useQuery } from "@tanstack/react-query";
 import { ControlPosition } from "@vis.gl/react-google-maps";
 import {
@@ -28,6 +26,14 @@ import {
 } from "@/components/admin/LearnerInfoCard";
 import MapWithRoute from "@/components/mapWithRoute";
 import InstructorSelectionDialog from "@/components/scheduling/InstructorSelectionDialog";
+import { ScheduleChangeReason } from "@/components/scheduling/ScheduleChangeReason";
+import {
+  InstructorResultCard,
+  ScheduleDayColumn,
+  ScheduleWeekNavigation,
+  WeeklyScheduleTable,
+} from "@/components/scheduling/ScheduleDetailPresentation";
+import ScheduleInstructorWorkspace from "@/components/scheduling/ScheduleInstructorWorkspace";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -47,9 +53,18 @@ import {
 } from "@/components/ui/select";
 import { useToast } from "@/components/ui/use-toast";
 import { demoLessonOffsetFor } from "@/constants/courses";
+import { NON_OCCUPYING_SCHEDULE_STATUSES } from "@/constants/scheduleStatus";
 import { fetchInstructorDynamicLocation } from "@/hooks/useInstructorLocations";
-import { useTentativeScheduleData } from "@/hooks/useScheduleData";
 import { sendMultiEventCalendarInvite } from "@/lib/calendarUtils";
+import type {
+  ChangeReason,
+  CommittedSchedule,
+  PreviousSchedule,
+} from "@/lib/scheduling/operations";
+import {
+  calculateWorkingHours,
+  formatWorkingHours,
+} from "@/lib/scheduling/working-hours";
 import { supabase } from "@/lib/supabaseClient";
 import { generateRandomOTP } from "@/lib/utils";
 import { useCompletedDemoCount } from "@/queries/payment";
@@ -84,14 +99,20 @@ interface HourlySlot {
   state: TimeSlotState;
 }
 
+const nonOccupyingStatusFilter = `(${NON_OCCUPYING_SCHEDULE_STATUSES.join(",")})`;
 type DaySchedule = HourlySlot[];
+type SelectedSlot = Pick<Schedule, "date" | "hour" | "instructorId"> & {
+  minutes: number;
+  slotGroupId: string;
+};
 
 interface TimeSlotSelectionDialogProps {
   open: boolean;
   onClose: () => void;
   slot: HourlySlot | null;
   date: Date | null;
-  instructors: any[] | null;
+  instructorsWithDistance: InstructorWithDistance[];
+  otherSchedules: unknown[];
   onConfirm: (instructorId: string, duration: number) => void;
 }
 // Add interface for instructor with distance information
@@ -176,7 +197,8 @@ interface CreateScheduleProps {
   onScheduleCreate: (
     schedules: Schedule[],
     courseId: string | null,
-  ) => void | Promise<void>;
+    reason?: ChangeReason,
+  ) => void | Promise<CommittedSchedule[] | undefined>;
   learnerDetails?: {
     address_lat: number;
     address_lng: number;
@@ -343,7 +365,7 @@ export default function CreateScheduleWithInstructor({
         .single();
 
       if (error) {
-        console.error("Error fetching learner details", err);
+        console.error("Error fetching learner details", error);
         throw error;
       }
       return data;
@@ -554,7 +576,8 @@ export default function CreateScheduleWithInstructor({
         .eq("instructor_id", selectedInstructorId)
         .gte("date", start)
         .lte("date", end)
-        .neq("status", "paused");
+        .neq("status", "paused")
+        .not("status", "in", nonOccupyingStatusFilter);
 
       if (error) throw error;
       return data;
@@ -562,266 +585,6 @@ export default function CreateScheduleWithInstructor({
     enabled: !!selectedInstructorId,
   });
   // Add these helper functions before your component
-
-  // Function to get day name from index
-  const getDayName = (dayIndex: number): string => {
-    const days = [
-      "Sunday",
-      "Monday",
-      "Tuesday",
-      "Wednesday",
-      "Thursday",
-      "Friday",
-      "Saturday",
-    ];
-    return days[dayIndex];
-  };
-
-  // Function to get day index from name
-  const getDayIndex = (dayName: string): number => {
-    const days = [
-      "sunday",
-      "monday",
-      "tuesday",
-      "wednesday",
-      "thursday",
-      "friday",
-      "saturday",
-    ];
-    return days.indexOf(dayName.toLowerCase());
-  };
-
-  // Function to format time in 12-hour format
-  const formatTime = (timeString: string): string => {
-    const [hourStr, minuteStr] = timeString.split(":");
-    const hour = parseInt(hourStr);
-    const minute = parseInt(minuteStr);
-
-    const period = hour >= 12 ? "PM" : "AM";
-    const displayHour = hour % 12 === 0 ? 12 : hour % 12;
-    return `${displayHour}:${minute.toString().padStart(2, "0")} ${period}`;
-  };
-
-  // Function to parse time string to minutes since midnight
-  const timeToMinutes = (timeString: string): number => {
-    const [hours, minutes] = timeString.split(":").map(Number);
-    return hours * 60 + minutes;
-  };
-
-  // Function to convert minutes since midnight to time string
-  const minutesToTime = (minutes: number): string => {
-    const hours = Math.floor(minutes / 60);
-    const mins = minutes % 60;
-    return `${hours.toString().padStart(2, "0")}:${mins.toString().padStart(2, "0")}`;
-  };
-
-  // Function to calculate working hours for an instructor
-  // Function to calculate working hours for an instructor
-  const calculateWorkingHours = (
-    unavailability: Unavailability[] | null | undefined,
-  ) => {
-    // Default working hours: 6 AM to 9 PM for all days
-    const defaultWorkingHours = Array(7)
-      .fill(null)
-      .map(() => {
-        return {
-          // Each day has one continuous working period by default
-          periods: [{ start: "06:00", end: "21:00" }],
-        };
-      });
-
-    if (
-      !unavailability ||
-      !Array.isArray(unavailability) ||
-      unavailability.length === 0
-    ) {
-      return defaultWorkingHours;
-    }
-
-    // Deep copy the default working hours
-    const workingHours = JSON.parse(JSON.stringify(defaultWorkingHours));
-
-    // Process each unavailability entry
-    unavailability.forEach((entry) => {
-      // Handle recurring weekly unavailability (all day)
-      if (entry.day_of_week && entry.all_day) {
-        const dayIndex = getDayIndex(entry.day_of_week);
-
-        if (dayIndex !== -1) {
-          // If all day, remove all periods for that day
-          workingHours[dayIndex].periods = [];
-        }
-      }
-      // Handle recurring weekly unavailability (specific time)
-      else if (entry.day_of_week && !entry.all_day) {
-        const dayIndex = getDayIndex(entry.day_of_week);
-
-        if (
-          dayIndex !== -1 &&
-          entry.booked_start_time &&
-          entry.booked_end_time
-        ) {
-          // Remove the unavailable time from the working hours
-          workingHours[dayIndex].periods = subtractTimeRange(
-            workingHours[dayIndex].periods,
-            entry.booked_start_time,
-            entry.booked_end_time,
-          );
-        }
-      }
-
-      // Handle specific date unavailability
-      else if (entry.booked_date) {
-        // For full day unavailability
-        if (entry.all_day) {
-          // We'll mark this in a separate structure for specific dates
-          const date = new Date(entry.booked_date);
-          const dayIndex = date.getDay();
-
-          // For the UI, we'll just note that there are exceptions to the regular schedule
-          workingHours[dayIndex].hasExceptions = true;
-        }
-        // For specific time range on a specific date
-        else if (entry.booked_start_time && entry.booked_end_time) {
-          const date = new Date(entry.booked_date);
-          const dayIndex = date.getDay();
-
-          // For the UI, we'll just note that there are exceptions to the regular schedule
-          workingHours[dayIndex].hasExceptions = true;
-        }
-      }
-
-      // Handle date range unavailability (all day)
-      else if (entry.start_date && entry.end_date && entry.range_all_day) {
-        // For the UI, we'll just note that there are exceptions to the regular schedule
-        for (let i = 0; i < 7; i++) {
-          workingHours[i].hasExceptions = true;
-        }
-      }
-
-      // Handle date range unavailability (specific time)
-      else if (
-        entry.start_date &&
-        entry.end_date &&
-        !entry.range_all_day &&
-        entry.range_start_time &&
-        entry.range_end_time
-      ) {
-        // For the UI, we'll just note that there are exceptions to the regular schedule
-        for (let i = 0; i < 7; i++) {
-          workingHours[i].hasExceptions = true;
-        }
-      }
-
-      // Handle old format date range unavailability
-      else if (entry.start_date && entry.end_date) {
-        // For the UI, we'll just note that there are exceptions to the regular schedule
-        for (let i = 0; i < 7; i++) {
-          workingHours[i].hasExceptions = true;
-        }
-      }
-    });
-
-    return workingHours;
-  };
-
-  // Function to subtract a time range from a list of time periods
-  const subtractTimeRange = (
-    periods: { start: string; end: string }[],
-    startTime: string,
-    endTime: string,
-  ) => {
-    const unavailableStart = timeToMinutes(startTime);
-    const unavailableEnd = timeToMinutes(endTime);
-
-    // If invalid time range, return original periods
-    if (unavailableStart >= unavailableEnd) {
-      return periods;
-    }
-
-    const result: { start: string; end: string }[] = [];
-
-    periods.forEach((period) => {
-      const periodStart = timeToMinutes(period.start);
-      const periodEnd = timeToMinutes(period.end);
-
-      // If period is completely before or after unavailable time, keep it as is
-      if (periodEnd <= unavailableStart || periodStart >= unavailableEnd) {
-        result.push(period);
-        return;
-      }
-
-      // If unavailable time completely covers the period, skip it
-      if (unavailableStart <= periodStart && unavailableEnd >= periodEnd) {
-        return;
-      }
-
-      // If unavailable time is in the middle of the period, split into two periods
-      if (unavailableStart > periodStart && unavailableEnd < periodEnd) {
-        result.push({
-          start: period.start,
-          end: minutesToTime(unavailableStart),
-        });
-        result.push({
-          start: minutesToTime(unavailableEnd),
-          end: period.end,
-        });
-        return;
-      }
-
-      // If unavailable time overlaps with the start of the period
-      if (unavailableStart <= periodStart && unavailableEnd < periodEnd) {
-        result.push({
-          start: minutesToTime(unavailableEnd),
-          end: period.end,
-        });
-        return;
-      }
-
-      // If unavailable time overlaps with the end of the period
-      if (unavailableStart > periodStart && unavailableEnd >= periodEnd) {
-        result.push({
-          start: period.start,
-          end: minutesToTime(unavailableStart),
-        });
-        return;
-      }
-    });
-
-    return result;
-  };
-
-  // Function to format working hours for display
-  const formatWorkingHours = (workingHours: any[]) => {
-    return workingHours.map((dayHours, index) => {
-      const dayName = getDayName(index);
-
-      if (dayHours.periods.length === 0) {
-        return { day: dayName, hours: "Not available" };
-      }
-
-      // Sort periods by start time
-      const sortedPeriods = [...dayHours.periods].sort(
-        (a, b) => timeToMinutes(a.start) - timeToMinutes(b.start),
-      );
-
-      // Format each period
-      const timeRanges = sortedPeriods
-        .map(
-          (period) => `${formatTime(period.start)} - ${formatTime(period.end)}`,
-        )
-        .join(", ");
-
-      let displayHours = timeRanges;
-
-      // Add note about exceptions if needed
-      if (dayHours.hasExceptions) {
-        displayHours += "";
-      }
-
-      return { day: dayName, hours: displayHours };
-    });
-  };
 
   const handleOccupiedSlotClick = async (schedule: any) => {
     if (!schedule || !schedule.learner_id) return;
@@ -1147,495 +910,466 @@ export default function CreateScheduleWithInstructor({
   return (
     <div className="flex space-x-4">
       {/* Left Panel: Instructor's Schedule */}
-      <div className="w-1/2">
-        <Card className="mb-4">
-          <CardContent>
-            <h3 className="mb-4 mt-4 font-medium">Select Instructor</h3>
-            <Select
-              value={selectedInstructorId || ""}
-              onValueChange={(value) => setSelectedInstructorId(value)}
-            >
-              <SelectTrigger>
-                <SelectValue
-                  placeholder={
-                    isLoadingDistances
-                      ? "Calculating distances..."
-                      : "Select an instructor"
-                  }
-                />
-              </SelectTrigger>
-              <SelectContent className="max-h-[300px]">
-                {isLoadingDistances ? (
-                  <div className="flex items-center justify-center p-4">
-                    <div className="mr-2 h-5 w-5 animate-spin rounded-full border-2 border-primary border-t-transparent"></div>
-                    <span>Calculating distances...</span>
-                  </div>
-                ) : (
-                  instructorsWithDistance.map((instructor) => (
-                    <SelectItem
-                      key={instructor.id_instructor}
-                      value={instructor.id_instructor}
-                      className="w-full"
-                    >
-                      <div className="flex w-full flex-wrap items-center justify-between">
-                        {/* Name + badges container */}
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span>
-                            {instructor.name}
-                            {instructor.areas && instructor.areas.length > 0
-                              ? ` (${instructor.areas.join(", ")})`
-                              : ""}
-                          </span>
-
-                          {instructor.areas.some(
-                            (area) =>
-                              area.toLowerCase() === learnerArea.toLowerCase(),
-                          ) && (
-                            <Badge
-                              variant="outline"
-                              className="border-blue-200 bg-blue-50 text-blue-700"
-                            >
-                              Matching Area
-                            </Badge>
-                          )}
-
-                          {instructor.isWithinRadius && true && (
-                            <Badge
-                              variant="outline"
-                              className="border-green-200 bg-green-50 text-green-700"
-                            >
-                              Matching Radius
-                            </Badge>
-                          )}
-                        </div>
-
-                        {/* Distance is a sibling element, to avoid overflow masking*/}
-                        {instructor.distance !== null && (
-                          <div className="text-xs text-gray-500">
-                            {instructor.distance.toFixed(1)}km
-                          </div>
-                        )}
-                      </div>
-                    </SelectItem>
-                  ))
-                )}
-              </SelectContent>
-            </Select>
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardContent>
-            {/* Schedule Header and Navigation */}
-            <h3 className="mb-3 text-xl font-bold text-black">
-              Instructor's Schedule
-            </h3>
-            <div className="mb-4 flex items-center justify-between">
-              <Button
-                variant="outline"
-                size="icon"
-                onClick={() => handleDateRangeChange("prev")}
+      <ScheduleInstructorWorkspace
+        instructorPicker={
+          <Card className="mb-4">
+            <CardContent>
+              <h3 className="mb-4 mt-4 font-medium">Select Instructor</h3>
+              <Select
+                value={selectedInstructorId || ""}
+                onValueChange={(value) => setSelectedInstructorId(value)}
               >
-                <ChevronLeft className="h-4 w-4" />
-              </Button>
-              <div className="text-lg font-medium">
-                {format(currentRangeStart, "MMM d, yyyy")} -{" "}
-                {format(addDays(currentRangeStart, 6), "MMM d, yyyy")}
-              </div>
-              <Button
-                variant="outline"
-                size="icon"
-                onClick={() => handleDateRangeChange("next")}
-              >
-                <ChevronRight className="h-4 w-4" />
-              </Button>
-            </div>
-
-            {/* Schedule Table */}
-            <div className="w-full overflow-x-auto">
-              <table className="table-fixed border-collapse border border-gray-200">
-                <thead>
-                  <tr>
-                    <th className="sticky left-0 z-10 min-w-24 border border-gray-200 bg-white p-2 text-base font-semibold text-gray-700">
-                      Time
-                    </th>
-                    {Array.from({ length: 7 }).map((_, index) => {
-                      const day = addDays(currentRangeStart, index);
-                      return (
-                        <th
-                          key={index}
-                          className="min-w-24 border border-gray-200 p-2 text-center text-base font-semibold text-gray-700"
-                        >
-                          <div>{format(day, "EEE")}</div>
-                          <div className="text-sm text-gray-500">
-                            {format(day, "MMM d")}
-                          </div>
-                        </th>
-                      );
-                    })}
-                  </tr>
-                </thead>
-                <tbody>
-                  {Array.from({ length: SlotConfig.numSlotsPerDay }).map(
-                    (_, timeIndex) => {
-                      const hour =
-                        Math.floor(timeIndex / SlotConfig.numSlotsPerHour) +
-                        SlotConfig.startHourOfDay; // Start from 5 AM
-                      const minute =
-                        (SlotConfig.numMinutesPerSlot *
-                          (timeIndex % SlotConfig.numSlotsPerHour)) %
-                        60;
-                      // console.log("Learner slot", hour, minute);
-                      return (
-                        <tr key={timeIndex} className="h-10">
-                          <td className="sticky left-0 z-10 border border-gray-200 bg-white px-2 py-0 text-center text-base text-gray-700">
-                            {format(
-                              new Date().setHours(hour, minute),
-                              "h:mm a",
-                            )}
-                          </td>
-                          {Array.from({ length: 7 }).map((_, dayIndex) => {
-                            const day = addDays(currentRangeStart, dayIndex);
-
-                            // Find the schedule for the current day and time
-                            const schedule = instructorSchedule?.find((s) => {
-                              const scheduleStart = new Date(
-                                `${s.date}T${s.start_time}`,
-                              );
-                              const scheduleEnd = new Date(
-                                `${s.date}T${s.end_time}`,
-                              );
-                              const currentTime = new Date(day);
-                              currentTime.setHours(hour, minute);
-                              return (
-                                isSameDay(scheduleStart, day) &&
-                                currentTime >= scheduleStart &&
-                                currentTime < scheduleEnd
-                              );
-                            });
-
-                            const unavailable = isTimeSlotUnavailable(
-                              selectedInstructorId,
-                              instructorsWithDistance,
-                              day,
-                              hour,
-                              minute,
-                            );
-
-                            // Determine if this cell is the start of a schedule
-                            const isScheduleStart =
-                              schedule &&
-                              parseInt(schedule.start_time.split(":")[0]) ===
-                                hour &&
-                              parseInt(schedule.start_time.split(":")[1]) ===
-                                minute;
-
-                            return (
-                              <td
-                                key={dayIndex}
-                                className={`h-12 max-h-12 border border-gray-200 px-2 py-0 text-center align-middle ${
-                                  schedule
-                                    ? schedule.isTentative
-                                      ? "bg-orange-200 text-white"
-                                      : "bg-green-500 text-white"
-                                    : unavailable
-                                      ? "bg-gray-300 text-red-800"
-                                      : ""
-                                } ${schedule ? "cursor-pointer hover:opacity-80" : ""}`}
-                                onClick={() => {
-                                  if (schedule && !schedule.isTentative) {
-                                    handleOccupiedSlotClick(schedule);
-                                  } else {
-                                    if (schedule?.isTentative) {
-                                      // Show message to user to manage tentative schedules from Instructor management
-                                      toast({
-                                        title: "Tentative Schedule",
-                                        description:
-                                          "Tentative schedules can be updated from Instructor management panel",
-                                        variant: "destructive",
-                                      });
-                                      return;
-                                    }
-
-                                    // The following can be implemented to create the schedules also from the Intructor calender
-                                    // However, it can be done from the Learner panel by selecting the same slot hence it is added functionality not must have
-                                    // handleAvailableSlotClick(request.Learner, selectedInstructorId, instructorsWithDistance, tentativeSchedules, day, hour, minute);
-                                  }
-                                }}
-                              >
-                                <div className="flex h-full flex-col items-center justify-center">
-                                  {isScheduleStart &&
-                                  schedule &&
-                                  !schedule.isTentative ? (
-                                    getBookedDetailsForShow(
-                                      schedule,
-                                      learnerDetails,
-                                    )
-                                  ) : isScheduleStart &&
-                                    schedule &&
-                                    schedule.isTentative ? (
-                                    <span className="text-base leading-tight text-gray-500">
-                                      <ul className="text-left text-xs">
-                                        <li>
-                                          <strong>
-                                            {schedule.tentative_details?.name ||
-                                              "Tentative"}
-                                          </strong>
-                                        </li>
-                                        <li>
-                                          Lead Name:{" "}
-                                          {schedule.tentative_details
-                                            ?.leadName || "N/A"}
-                                        </li>
-                                        <li>
-                                          Phone:{" "}
-                                          {schedule.tentative_details?.phone ||
-                                            "N/A"}
-                                        </li>
-                                        <li className="overflow-hidden text-ellipsis whitespace-nowrap">
-                                          Description:{" "}
-                                          {schedule.tentative_details
-                                            ?.description || "N/A"}
-                                        </li>
-                                        <li>
-                                          Paid Info:{" "}
-                                          {schedule.tentative_details
-                                            ?.paid_info || "N/A"}
-                                        </li>
-                                        <li>
-                                          {schedule.tentative_details
-                                            ?.latitude &&
-                                          schedule.tentative_details
-                                            ?.longitude ? (
-                                            <a
-                                              href={`https://www.google.com/maps?q=${schedule.tentative_details.latitude},${schedule.tentative_details.longitude}`}
-                                              target="_blank"
-                                              rel="noopener noreferrer"
-                                              className="flex items-center gap-1 truncate text-xs underline hover:text-blue-800"
-                                            >
-                                              {/* {`https://www.google.com/maps?q=${schedule.tentative_details.latitude},${schedule.tentative_details.longitude}`} */}
-                                              Map link
-                                            </a>
-                                          ) : (
-                                            <span className="text-muted-foreground">
-                                              Map N/A
-                                            </span>
-                                          )}
-                                        </li>
-                                      </ul>
-                                    </span>
-                                  ) : null}
-                                </div>
-                              </td>
-                            );
-                          })}
-                        </tr>
-                      );
-                    },
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </CardContent>
-        </Card>
-      </div>
-      {/* Tentative schedule dialog */}
-      {/* <TentativeScheduleDialog
-        isOpen={instructorDialogOpen}
-        onClose={() => setInstructorDialogOpen(false)}
-        selectedDateTime={selectedSlotForDialog}
-        /> */}
-      {/* Right Panel: Learner's Schedule Selection */}
-      <div className="w-1/2">
-        <Card className="mb-4">
-          <CardContent>
-            <div className="mb-[18px] mt-10">
-              <Button
-                variant="outline"
-                className="flex w-full justify-between"
-                onClick={() => setShowInstructorDetails(!showInstructorDetails)}
-              >
-                Instructor Details
-                {showInstructorDetails ? (
-                  <ChevronUp className="h-4 w-4" />
-                ) : (
-                  <ChevronDown className="h-4 w-4" />
-                )}
-              </Button>
-              {showInstructorDetails && selectedInstructorId && (
-                <div className="mt-2 grid grid-cols-2 gap-1 rounded bg-gray-50 p-2">
-                  <div>
-                    <p className="mb-1 text-sm">
-                      <span className="font-bold">Address:</span>
-                      <span className="ml-2">
-                        {
-                          instructorsWithDistance.find(
-                            (instructor) =>
-                              instructor.id_instructor === selectedInstructorId,
-                          )?.address
-                        }
-                      </span>
-                    </p>
-                  </div>
-                  <div className="items-right ml-10 flex">
-                    <p className="mb-1 text-sm">
-                      <span className="font-bold">Radius:</span>
-                      <span className="ml-2">
-                        {
-                          instructorsWithDistance.find(
-                            (instructor) =>
-                              instructor.id_instructor === selectedInstructorId,
-                          )?.radius
-                        }{" "}
-                        km
-                      </span>
-                    </p>
-                  </div>
-                  <div className="col-span-2">
-                    <p className="mt-1 text-sm">
-                      <span className="font-bold">Areas:</span>
-                      <span className="ml-2">
-                        {instructorsWithDistance
-                          .find(
-                            (instructor) =>
-                              instructor.id_instructor === selectedInstructorId,
-                          )
-                          ?.areas.join(", ")}
-                      </span>
-                    </p>
-                  </div>
-                  <div className="col-span-2">
-                    <p className="mt-1 text-sm">
-                      <span className="font-bold">Distance from learner:</span>
-                      <span className="ml-2">
-                        {instructorsWithDistance
-                          .find(
-                            (instructor) =>
-                              instructor.id_instructor === selectedInstructorId,
-                          )
-                          ?.distance?.toFixed(1) || "Unknown"}{" "}
-                        km
-                      </span>
-                      {instructorsWithDistance.find(
-                        (instructor) =>
-                          instructor.id_instructor === selectedInstructorId,
-                      )?.isWithinRadius && (
-                        <Badge className="ml-2 border-green-200 bg-green-50 text-green-700">
-                          Within serviceable radius
-                        </Badge>
-                      )}
-                    </p>
-                  </div>
-                  <div className="col-span-2 mt-3">
-                    <p className="mb-2 font-bold">Regular Working Hours:</p>
-                    <div className="max-h-40 overflow-y-auto rounded border border-gray-200 p-2">
-                      {(() => {
-                        const selectedInstructor = instructorsWithDistance.find(
-                          (instructor) =>
-                            instructor.id_instructor === selectedInstructorId,
-                        );
-
-                        // Parse unavailability if it's a string
-                        let unavailabilityData =
-                          selectedInstructor?.unavailability;
-                        if (typeof unavailabilityData === "string") {
-                          try {
-                            unavailabilityData = JSON.parse(unavailabilityData);
-                          } catch (e) {
-                            console.error(
-                              "Error parsing unavailability data:",
-                              e,
-                            );
-                            unavailabilityData = [];
-                          }
-                        }
-
-                        const workingHours =
-                          calculateWorkingHours(unavailabilityData);
-                        const formattedHours = formatWorkingHours(workingHours);
-
-                        return (
-                          <table className="w-full text-sm">
-                            <tbody>
-                              {formattedHours.map((dayHours, index) => (
-                                <tr
-                                  key={index}
-                                  className={
-                                    index % 2 === 0 ? "bg-gray-50" : ""
-                                  }
-                                >
-                                  <td
-                                    className="py-1 pr-2 font-medium"
-                                    style={{ width: "100px" }}
-                                  >
-                                    {dayHours.day}
-                                  </td>
-                                  <td className="py-1">{dayHours.hours}</td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        );
-                      })()}
-                    </div>
-                    <p className="mt-2 text-xs text-gray-500">
-                      Note: Working hours may vary on specific dates due to
-                      instructor unavailability. Check the calendar view for the
-                      most accurate availability.
-                    </p>
-                  </div>
-                </div>
-              )}
-              {showInstructorDetails &&
-                selectedInstructorId &&
-                learnerDetails && (
-                  <MapWithRoute
-                    origin={{
-                      lat: learnerDetails.address_lat,
-                      lng: learnerDetails.address_lng,
-                    }}
-                    destination={{
-                      lat: instructorsWithDistance.find(
-                        (instructor) =>
-                          instructor.id_instructor === selectedInstructorId,
-                      )?.latitude,
-                      lng: instructorsWithDistance.find(
-                        (instructor) =>
-                          instructor.id_instructor === selectedInstructorId,
-                      )?.longitude,
-                    }}
-                    apiKey={import.meta.env.VITE_GOOGLE_MAPS_API_KEY}
-                    instructorName={
-                      instructorsWithDistance.find(
-                        (instructor) =>
-                          instructor.id_instructor === selectedInstructorId,
-                      )?.name
+                <SelectTrigger>
+                  <SelectValue
+                    placeholder={
+                      isLoadingDistances
+                        ? "Calculating distances..."
+                        : "Select an instructor"
                     }
                   />
+                </SelectTrigger>
+                <SelectContent className="max-h-[300px]">
+                  {isLoadingDistances ? (
+                    <div className="flex items-center justify-center p-4">
+                      <div className="mr-2 h-5 w-5 animate-spin rounded-full border-2 border-primary border-t-transparent"></div>
+                      <span>Calculating distances...</span>
+                    </div>
+                  ) : (
+                    instructorsWithDistance.map((instructor) => (
+                      <SelectItem
+                        key={instructor.id_instructor}
+                        value={instructor.id_instructor}
+                        className="w-full"
+                      >
+                        <div className="flex w-full flex-wrap items-center justify-between">
+                          {/* Name + badges container */}
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span>
+                              {instructor.name}
+                              {instructor.areas && instructor.areas.length > 0
+                                ? ` (${instructor.areas.join(", ")})`
+                                : ""}
+                            </span>
+
+                            {instructor.areas.some(
+                              (area) =>
+                                area.toLowerCase() ===
+                                learnerArea.toLowerCase(),
+                            ) && (
+                              <Badge
+                                variant="outline"
+                                className="border-blue-200 bg-blue-50 text-blue-700"
+                              >
+                                Matching Area
+                              </Badge>
+                            )}
+
+                            {instructor.isWithinRadius && true && (
+                              <Badge
+                                variant="outline"
+                                className="border-green-200 bg-green-50 text-green-700"
+                              >
+                                Matching Radius
+                              </Badge>
+                            )}
+                          </div>
+
+                          {/* Distance is a sibling element, to avoid overflow masking*/}
+                          {instructor.distance !== null && (
+                            <div className="text-xs text-gray-500">
+                              {instructor.distance.toFixed(1)}km
+                            </div>
+                          )}
+                        </div>
+                      </SelectItem>
+                    ))
+                  )}
+                </SelectContent>
+              </Select>
+            </CardContent>
+          </Card>
+        }
+        instructorSchedule={
+          <Card>
+            <CardContent>
+              {/* Schedule Header and Navigation */}
+              <h3 className="mb-3 text-xl font-bold text-black">
+                Instructor's Schedule
+              </h3>
+              <ScheduleWeekNavigation
+                start={currentRangeStart}
+                onPrevious={() => handleDateRangeChange("prev")}
+                onNext={() => handleDateRangeChange("next")}
+              />
+
+              {/* Schedule Table */}
+              <WeeklyScheduleTable
+                days={Array.from({ length: 7 }, (_, index) =>
+                  addDays(currentRangeStart, index),
                 )}
-              {/* <div>A is the location of Learner<br>B is the location of Instructor</br></div> */}
-            </div>
-          </CardContent>
-        </Card>
-        <Card>
-          <CardContent>
-            <h3 className="mb-4 mt-4 font-medium">Create learner Schedule</h3>
-            <CreateSchedule
-              learnerId={learnerId}
-              learnerArea={learnerArea}
-              request={request}
-              onScheduleCreate={onScheduleCreate}
-              defaultInstructorId={selectedInstructorId}
-              currentRangeStart={currentRangeStart} // Pass the range start instead of week start
-              onDateChange={(newDate) => setCurrentRangeStart(newDate)} // Add this prop to sync dates
-              instructorsWithDistance={instructorsWithDistance} // Pass the instructors with distance info
-              defaultInstructorSchedule={instructorSchedule}
-              unavailabilityDataChecker={isTimeSlotUnavailable}
-              learnerDetails={learnerDetails}
-            />
-          </CardContent>
-        </Card>
-      </div>
+              >
+                {Array.from({ length: SlotConfig.numSlotsPerDay }).map(
+                  (_, timeIndex) => {
+                    const hour =
+                      Math.floor(timeIndex / SlotConfig.numSlotsPerHour) +
+                      SlotConfig.startHourOfDay; // Start from 5 AM
+                    const minute =
+                      (SlotConfig.numMinutesPerSlot *
+                        (timeIndex % SlotConfig.numSlotsPerHour)) %
+                      60;
+                    // console.log("Learner slot", hour, minute);
+                    return (
+                      <tr key={timeIndex} className="h-10">
+                        <td className="sticky left-0 z-10 border border-gray-200 bg-white px-2 py-0 text-center text-base text-gray-700">
+                          {format(new Date().setHours(hour, minute), "h:mm a")}
+                        </td>
+                        {Array.from({ length: 7 }).map((_, dayIndex) => {
+                          const day = addDays(currentRangeStart, dayIndex);
+
+                          // Find the schedule for the current day and time
+                          const schedule = instructorSchedule?.find((s) => {
+                            const scheduleStart = new Date(
+                              `${s.date}T${s.start_time}`,
+                            );
+                            const scheduleEnd = new Date(
+                              `${s.date}T${s.end_time}`,
+                            );
+                            const currentTime = new Date(day);
+                            currentTime.setHours(hour, minute);
+                            return (
+                              isSameDay(scheduleStart, day) &&
+                              currentTime >= scheduleStart &&
+                              currentTime < scheduleEnd
+                            );
+                          });
+
+                          const unavailable = isTimeSlotUnavailable(
+                            selectedInstructorId,
+                            instructorsWithDistance,
+                            day,
+                            hour,
+                            minute,
+                          );
+
+                          // Determine if this cell is the start of a schedule
+                          const isScheduleStart =
+                            schedule &&
+                            parseInt(schedule.start_time.split(":")[0]) ===
+                              hour &&
+                            parseInt(schedule.start_time.split(":")[1]) ===
+                              minute;
+
+                          return (
+                            <td
+                              key={dayIndex}
+                              className={`h-12 max-h-12 border border-gray-200 px-2 py-0 text-center align-middle ${
+                                schedule
+                                  ? schedule.isTentative
+                                    ? "bg-orange-200 text-white"
+                                    : "bg-green-500 text-white"
+                                  : unavailable
+                                    ? "bg-gray-300 text-red-800"
+                                    : ""
+                              } ${schedule ? "cursor-pointer hover:opacity-80" : ""}`}
+                              onClick={() => {
+                                if (schedule && !schedule.isTentative) {
+                                  handleOccupiedSlotClick(schedule);
+                                } else {
+                                  if (schedule?.isTentative) {
+                                    // Show message to user to manage tentative schedules from Instructor management
+                                    toast({
+                                      title: "Tentative Schedule",
+                                      description:
+                                        "Tentative schedules can be updated from Instructor management panel",
+                                      variant: "destructive",
+                                    });
+                                    return;
+                                  }
+
+                                  // The following can be implemented to create the schedules also from the Intructor calender
+                                  // However, it can be done from the Learner panel by selecting the same slot hence it is added functionality not must have
+                                  // handleAvailableSlotClick(request.Learner, selectedInstructorId, instructorsWithDistance, tentativeSchedules, day, hour, minute);
+                                }
+                              }}
+                            >
+                              <div className="flex h-full flex-col items-center justify-center">
+                                {isScheduleStart &&
+                                schedule &&
+                                !schedule.isTentative ? (
+                                  getBookedDetailsForShow(
+                                    schedule,
+                                    learnerDetails,
+                                  )
+                                ) : isScheduleStart &&
+                                  schedule &&
+                                  schedule.isTentative ? (
+                                  <span className="text-base leading-tight text-gray-500">
+                                    <ul className="text-left text-xs">
+                                      <li>
+                                        <strong>
+                                          {schedule.tentative_details?.name ||
+                                            "Tentative"}
+                                        </strong>
+                                      </li>
+                                      <li>
+                                        Lead Name:{" "}
+                                        {schedule.tentative_details?.leadName ||
+                                          "N/A"}
+                                      </li>
+                                      <li>
+                                        Phone:{" "}
+                                        {schedule.tentative_details?.phone ||
+                                          "N/A"}
+                                      </li>
+                                      <li className="overflow-hidden text-ellipsis whitespace-nowrap">
+                                        Description:{" "}
+                                        {schedule.tentative_details
+                                          ?.description || "N/A"}
+                                      </li>
+                                      <li>
+                                        Paid Info:{" "}
+                                        {schedule.tentative_details
+                                          ?.paid_info || "N/A"}
+                                      </li>
+                                      <li>
+                                        {schedule.tentative_details?.latitude &&
+                                        schedule.tentative_details
+                                          ?.longitude ? (
+                                          <a
+                                            href={`https://www.google.com/maps?q=${schedule.tentative_details.latitude},${schedule.tentative_details.longitude}`}
+                                            target="_blank"
+                                            rel="noopener noreferrer"
+                                            className="flex items-center gap-1 truncate text-xs underline hover:text-blue-800"
+                                          >
+                                            {/* {`https://www.google.com/maps?q=${schedule.tentative_details.latitude},${schedule.tentative_details.longitude}`} */}
+                                            Map link
+                                          </a>
+                                        ) : (
+                                          <span className="text-muted-foreground">
+                                            Map N/A
+                                          </span>
+                                        )}
+                                      </li>
+                                    </ul>
+                                  </span>
+                                ) : null}
+                              </div>
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    );
+                  },
+                )}
+              </WeeklyScheduleTable>
+            </CardContent>
+          </Card>
+        }
+        instructorDetails={
+          <Card className="mb-4">
+            <CardContent>
+              <div className="mb-[18px] mt-10">
+                <Button
+                  variant="outline"
+                  className="flex w-full justify-between"
+                  onClick={() =>
+                    setShowInstructorDetails(!showInstructorDetails)
+                  }
+                >
+                  Instructor Details
+                  {showInstructorDetails ? (
+                    <ChevronUp className="h-4 w-4" />
+                  ) : (
+                    <ChevronDown className="h-4 w-4" />
+                  )}
+                </Button>
+                {showInstructorDetails && selectedInstructorId && (
+                  <div className="mt-2 grid grid-cols-2 gap-1 rounded bg-gray-50 p-2">
+                    <div>
+                      <p className="mb-1 text-sm">
+                        <span className="font-bold">Address:</span>
+                        <span className="ml-2">
+                          {
+                            instructorsWithDistance.find(
+                              (instructor) =>
+                                instructor.id_instructor ===
+                                selectedInstructorId,
+                            )?.address
+                          }
+                        </span>
+                      </p>
+                    </div>
+                    <div className="items-right ml-10 flex">
+                      <p className="mb-1 text-sm">
+                        <span className="font-bold">Radius:</span>
+                        <span className="ml-2">
+                          {
+                            instructorsWithDistance.find(
+                              (instructor) =>
+                                instructor.id_instructor ===
+                                selectedInstructorId,
+                            )?.radius
+                          }{" "}
+                          km
+                        </span>
+                      </p>
+                    </div>
+                    <div className="col-span-2">
+                      <p className="mt-1 text-sm">
+                        <span className="font-bold">Areas:</span>
+                        <span className="ml-2">
+                          {instructorsWithDistance
+                            .find(
+                              (instructor) =>
+                                instructor.id_instructor ===
+                                selectedInstructorId,
+                            )
+                            ?.areas.join(", ")}
+                        </span>
+                      </p>
+                    </div>
+                    <div className="col-span-2">
+                      <p className="mt-1 text-sm">
+                        <span className="font-bold">
+                          Distance from learner:
+                        </span>
+                        <span className="ml-2">
+                          {instructorsWithDistance
+                            .find(
+                              (instructor) =>
+                                instructor.id_instructor ===
+                                selectedInstructorId,
+                            )
+                            ?.distance?.toFixed(1) || "Unknown"}{" "}
+                          km
+                        </span>
+                        {instructorsWithDistance.find(
+                          (instructor) =>
+                            instructor.id_instructor === selectedInstructorId,
+                        )?.isWithinRadius && (
+                          <Badge className="ml-2 border-green-200 bg-green-50 text-green-700">
+                            Within serviceable radius
+                          </Badge>
+                        )}
+                      </p>
+                    </div>
+                    <div className="col-span-2 mt-3">
+                      <p className="mb-2 font-bold">Regular Working Hours:</p>
+                      <div className="max-h-40 overflow-y-auto rounded border border-gray-200 p-2">
+                        {(() => {
+                          const selectedInstructor =
+                            instructorsWithDistance.find(
+                              (instructor) =>
+                                instructor.id_instructor ===
+                                selectedInstructorId,
+                            );
+
+                          // Parse unavailability if it's a string
+                          let unavailabilityData =
+                            selectedInstructor?.unavailability;
+                          if (typeof unavailabilityData === "string") {
+                            try {
+                              unavailabilityData =
+                                JSON.parse(unavailabilityData);
+                            } catch (e) {
+                              console.error(
+                                "Error parsing unavailability data:",
+                                e,
+                              );
+                              unavailabilityData = [];
+                            }
+                          }
+
+                          const workingHours =
+                            calculateWorkingHours(unavailabilityData);
+                          const formattedHours =
+                            formatWorkingHours(workingHours);
+
+                          return (
+                            <table className="w-full text-sm">
+                              <tbody>
+                                {formattedHours.map((dayHours, index) => (
+                                  <tr
+                                    key={index}
+                                    className={
+                                      index % 2 === 0 ? "bg-gray-50" : ""
+                                    }
+                                  >
+                                    <td
+                                      className="py-1 pr-2 font-medium"
+                                      style={{ width: "100px" }}
+                                    >
+                                      {dayHours.day}
+                                    </td>
+                                    <td className="py-1">{dayHours.hours}</td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          );
+                        })()}
+                      </div>
+                      <p className="mt-2 text-xs text-gray-500">
+                        Note: Working hours may vary on specific dates due to
+                        instructor unavailability. Check the calendar view for
+                        the most accurate availability.
+                      </p>
+                    </div>
+                  </div>
+                )}
+                {showInstructorDetails &&
+                  selectedInstructorId &&
+                  learnerDetails && (
+                    <MapWithRoute
+                      origin={{
+                        lat: learnerDetails.address_lat,
+                        lng: learnerDetails.address_lng,
+                      }}
+                      destination={{
+                        lat: instructorsWithDistance.find(
+                          (instructor) =>
+                            instructor.id_instructor === selectedInstructorId,
+                        )?.latitude,
+                        lng: instructorsWithDistance.find(
+                          (instructor) =>
+                            instructor.id_instructor === selectedInstructorId,
+                        )?.longitude,
+                      }}
+                      apiKey={import.meta.env.VITE_GOOGLE_MAPS_API_KEY}
+                      instructorName={
+                        instructorsWithDistance.find(
+                          (instructor) =>
+                            instructor.id_instructor === selectedInstructorId,
+                        )?.name
+                      }
+                    />
+                  )}
+                {/* <div>A is the location of Learner<br>B is the location of Instructor</br></div> */}
+              </div>
+            </CardContent>
+          </Card>
+        }
+        learnerSchedule={
+          <Card>
+            <CardContent>
+              <h3 className="mb-4 mt-4 font-medium">Create learner Schedule</h3>
+              <CreateSchedule
+                learnerId={learnerId}
+                learnerArea={learnerArea}
+                request={request}
+                onScheduleCreate={onScheduleCreate}
+                defaultInstructorId={selectedInstructorId}
+                currentRangeStart={currentRangeStart} // Pass the range start instead of week start
+                onDateChange={(newDate) => setCurrentRangeStart(newDate)} // Add this prop to sync dates
+                instructorsWithDistance={instructorsWithDistance} // Pass the instructors with distance info
+                defaultInstructorSchedule={instructorSchedule}
+                unavailabilityDataChecker={isTimeSlotUnavailable}
+                learnerDetails={learnerDetails}
+              />
+            </CardContent>
+          </Card>
+        }
+      />
 
       {selectedLearner && (
         <LearnerInfoDialog
@@ -1680,9 +1414,7 @@ function CreateSchedule({
 }) {
   const { data: preferences } = usePreferences(learnerId);
   const [startDate, setStartDate] = useState(currentRangeStart);
-  const [selectedSlots, setSelectedSlots] = useState<
-    Array<Omit<Schedule, "lessonId"> & { minutes: number; slotGroupId: string }>
-  >([]);
+  const [selectedSlots, setSelectedSlots] = useState<SelectedSlot[]>([]);
   // Track duration (1 or 2 hours) per slotGroupId
   const [slotDurations, setSlotDurations] = useState<Map<string, number>>(
     new Map(),
@@ -1691,6 +1423,20 @@ function CreateSchedule({
     TimeSlotState["existingSchedule"] | null
   >(null);
   const [isSendingInvites, setIsSendingInvites] = useState(false);
+  // Only moves of existing classes collect change metadata. New bookings
+  // neither show these fields nor send a manufactured rescheduling reason.
+  const [changeReason, setChangeReason] = useState<ChangeReason>({
+    reasonCode: "",
+    responsibleParty: "unknown",
+  });
+  useEffect(
+    () =>
+      setChangeReason({
+        reasonCode: "",
+        responsibleParty: "unknown",
+      }),
+    [request.id, request.type],
+  );
   // console.log("The default instr and their schedule", defaultInstructorId, defaultInstructorSchedule)
   // Dialog state for instructor selection
   const [selectionDialogOpen, setSelectionDialogOpen] = useState(false);
@@ -1720,20 +1466,6 @@ function CreateSchedule({
   useEffect(() => {
     setStartDate(currentRangeStart);
   }, [currentRangeStart]);
-
-  // check selectedInstrScheduleAndUnavailibi
-  const checkInstrctrScheduleAndUnavailability = () => {
-    // const variable used, but not passed as arguments - defaultInstructorUnavailability
-    // required selected instrutor id and distancedata - both are available
-    return unavailabilityDataChecker(
-      defaultInstructorId,
-      instructorsWithDistance,
-      day,
-      hour,
-      minute,
-    );
-    return true;
-  };
 
   // Ensure the selected instructor is updated when defaultInstructorId changes
   useEffect(() => {
@@ -1772,7 +1504,8 @@ function CreateSchedule({
         .lte("date", format(prevWindowEnd, "yyyy-MM-dd"))
         .order("date", { ascending: false })
         .order("end_time", { ascending: false })
-        .neq("status", "paused");
+        .neq("status", "paused")
+        .not("status", "in", nonOccupyingStatusFilter);
 
       if (error) throw error;
       // console.log("Fetched instructor schedules in time range:", prevWindowStart, prevWindowEnd, data);
@@ -1840,31 +1573,46 @@ function CreateSchedule({
     request.lesson_ids.length > 0 &&
     request.lesson_ids[0]?.startsWith?.("virtual-lesson-");
 
-  // The learner's latest active enrollment. Drives both the virtual-lesson
-  // hour count below and whether demo hours are credited against this request.
-  //
-  // Only the LATEST active enrollment counts: a learner who finishes a custom
-  // course and then buys a top-up still has the (active) custom enrollment on
-  // file, and its hours must not override the top-up's own correct lesson_ids.
-  const { data: latestEnrollment } = useQuery({
-    queryKey: ["latest-active-enrollment", learnerId],
+  // Actual request enrollment, never the learner's latest other course.
+  const { data: latestEnrollment, error: enrollmentError } = useQuery({
+    queryKey: [
+      "request-enrollment",
+      request.id,
+      request.enrollment_id,
+      learnerId,
+    ],
     queryFn: async () => {
-      const { data } = await supabase
+      let query = supabase
         .from("enrollment")
-        .select("progress")
-        .eq("learner_id", learnerId)
-        .eq("status", "active")
-        .order("created_at", { ascending: false })
-        .limit(1)
-        .maybeSingle();
-
-      const progress = data?.progress as {
+        .select("id,course_id,progress,status,payment_status")
+        .eq("learner_id", learnerId);
+      if (request.enrollment_id) query = query.eq("id", request.enrollment_id);
+      else if (isVirtualLessons) query = query.is("course_id", null);
+      const { data, error } = await query;
+      if (error) throw error;
+      if (data?.length !== 1) {
+        if (isVirtualLessons)
+          throw new Error(
+            "Request enrollment is missing or ambiguous; Operations must resolve its enrollment_id.",
+          );
+        return { type: null, totalHours: 0, courseId: null };
+      }
+      const enrollment = data[0];
+      if (
+        enrollment.status !== "active" ||
+        !["full_paid", "half_paid"].includes(enrollment.payment_status ?? "")
+      )
+        throw new Error(
+          "Payment eligibility not confirmed for this request's enrollment.",
+        );
+      const progress = enrollment.progress as {
         type?: string;
         total_hours?: number;
       } | null;
       return {
         type: progress?.type ?? null,
         totalHours: Math.ceil(Number(progress?.total_hours) || 0),
+        courseId: enrollment.course_id,
       };
     },
     enabled: !!learnerId,
@@ -2017,7 +1765,8 @@ function CreateSchedule({
         )
         .gte("date", startDate.toISOString().split("T")[0])
         .lte("date", endDate.toISOString().split("T")[0])
-        .neq("status", "paused");
+        .neq("status", "paused")
+        .not("status", "in", nonOccupyingStatusFilter);
 
       if (error) throw error;
       return data;
@@ -2043,7 +1792,11 @@ function CreateSchedule({
         `,
         )
         .eq("learner_id", learnerId)
-        .not("status", "in", '("completed","paused")');
+        .not(
+          "status",
+          "in",
+          `(${["completed", "paused", ...NON_OCCUPYING_SCHEDULE_STATUSES].join(",")})`,
+        );
 
       if (error) throw error;
       console.log(data);
@@ -2686,117 +2439,113 @@ function CreateSchedule({
                 </div>
               ) : (
                 filteredInstructors.map((instructor, index) => (
-                  <Card
+                  <InstructorResultCard
                     key={instructor.id_instructor}
-                    className={`border-2 ${instructorId === instructor.id_instructor ? "border-blue-500 bg-blue-50" : "border-gray-200"}`}
+                    selected={instructorId === instructor.id_instructor}
                   >
-                    <CardContent className="p-4">
-                      <div className="grid grid-cols-[2fr_1fr] gap-6">
-                        {/* Map Section */}
-                        <div className="min-h-[300px]">
-                          <MapWithRoute
-                            origin={{
-                              lat: learnerDetails?.address_lat,
-                              lng: learnerDetails?.address_lng,
-                            }}
-                            destination={instructor.currentLocation}
-                            apiKey={import.meta.env.VITE_GOOGLE_MAPS_API_KEY}
-                            instructorName={instructor.name}
-                          />
+                    <div className="grid grid-cols-[2fr_1fr] gap-6">
+                      {/* Map Section */}
+                      <div className="min-h-[300px]">
+                        <MapWithRoute
+                          origin={{
+                            lat: learnerDetails?.address_lat,
+                            lng: learnerDetails?.address_lng,
+                          }}
+                          destination={instructor.currentLocation}
+                          apiKey={import.meta.env.VITE_GOOGLE_MAPS_API_KEY}
+                          instructorName={instructor.name}
+                        />
+                      </div>
+
+                      {/* Instructor Info & Selection */}
+                      <div className="flex flex-col justify-between">
+                        <div className="space-y-3">
+                          <div className="flex items-center justify-between">
+                            <h3 className="text-lg font-semibold">
+                              {instructor.name}
+                            </h3>
+                            {index === 0 && (
+                              <Badge className="border-green-300 bg-green-100 text-green-800">
+                                🚀 Fastest Route
+                              </Badge>
+                            )}
+                          </div>
+
+                          <Badge
+                            variant={
+                              instructor.locationSource === "default"
+                                ? "secondary"
+                                : "outline"
+                            }
+                          >
+                            {instructor.locationSource === "default"
+                              ? "📍 At Office"
+                              : "🚗 From Previous Lesson"}
+                          </Badge>
+
+                          {/* Travel Info */}
+                          <div className="space-y-2 rounded-lg bg-gray-50 p-3">
+                            <div className="flex justify-between text-sm">
+                              <span className="font-medium">Distance:</span>
+                              <span className="font-semibold text-blue-600">
+                                {instructor.travelDistanceText}
+                              </span>
+                            </div>
+                            <div className="flex justify-between text-sm">
+                              <span className="font-medium">Travel Time:</span>
+                              <span className="font-semibold text-green-600">
+                                {instructor.travelTimeText}
+                              </span>
+                            </div>
+                          </div>
+
+                          {/* Areas */}
+                          <div className="space-y-1 text-sm text-gray-600">
+                            <p>
+                              <strong>Areas Covered:</strong>
+                            </p>
+                            <div className="flex flex-wrap gap-1">
+                              {instructor.areas.map((area) => (
+                                <Badge
+                                  key={area}
+                                  variant={
+                                    area.toLowerCase() ===
+                                    learnerArea.toLowerCase()
+                                      ? "default"
+                                      : "outline"
+                                  }
+                                  className="text-xs"
+                                >
+                                  {area}
+                                </Badge>
+                              ))}
+                            </div>
+                          </div>
                         </div>
 
-                        {/* Instructor Info & Selection */}
-                        <div className="flex flex-col justify-between">
-                          <div className="space-y-3">
-                            <div className="flex items-center justify-between">
-                              <h3 className="text-lg font-semibold">
-                                {instructor.name}
-                              </h3>
-                              {index === 0 && (
-                                <Badge className="border-green-300 bg-green-100 text-green-800">
-                                  🚀 Fastest Route
-                                </Badge>
-                              )}
-                            </div>
-
-                            <Badge
-                              variant={
-                                instructor.locationSource === "default"
-                                  ? "secondary"
-                                  : "outline"
+                        <div className="space-y-2">
+                          {/* Selection Radio */}
+                          <label className="flex cursor-pointer items-center space-x-2 rounded border p-2 hover:bg-gray-50">
+                            <input
+                              type="radio"
+                              name="instructor"
+                              value={instructor.id_instructor}
+                              checked={
+                                instructorId === instructor.id_instructor
                               }
-                            >
-                              {instructor.locationSource === "default"
-                                ? "📍 At Office"
-                                : "🚗 From Previous Lesson"}
-                            </Badge>
-
-                            {/* Travel Info */}
-                            <div className="space-y-2 rounded-lg bg-gray-50 p-3">
-                              <div className="flex justify-between text-sm">
-                                <span className="font-medium">Distance:</span>
-                                <span className="font-semibold text-blue-600">
-                                  {instructor.travelDistanceText}
-                                </span>
-                              </div>
-                              <div className="flex justify-between text-sm">
-                                <span className="font-medium">
-                                  Travel Time:
-                                </span>
-                                <span className="font-semibold text-green-600">
-                                  {instructor.travelTimeText}
-                                </span>
-                              </div>
-                            </div>
-
-                            {/* Areas */}
-                            <div className="space-y-1 text-sm text-gray-600">
-                              <p>
-                                <strong>Areas Covered:</strong>
-                              </p>
-                              <div className="flex flex-wrap gap-1">
-                                {instructor.areas.map((area) => (
-                                  <Badge
-                                    key={area}
-                                    variant={
-                                      area.toLowerCase() ===
-                                      learnerArea.toLowerCase()
-                                        ? "default"
-                                        : "outline"
-                                    }
-                                    className="text-xs"
-                                  >
-                                    {area}
-                                  </Badge>
-                                ))}
-                              </div>
-                            </div>
-                          </div>
-
-                          <div className="space-y-2">
-                            {/* Selection Radio */}
-                            <label className="flex cursor-pointer items-center space-x-2 rounded border p-2 hover:bg-gray-50">
-                              <input
-                                type="radio"
-                                name="instructor"
-                                value={instructor.id_instructor}
-                                checked={
-                                  instructorId === instructor.id_instructor
-                                }
-                                onChange={() =>
-                                  setInstructorId(instructor.id_instructor)
-                                }
-                                className="h-4 w-4 text-blue-600"
-                              />
-                              <span className="text-sm font-medium">
-                                Select this instructor
-                              </span>
-                            </label>
-                          </div>
+                              onChange={() =>
+                                setInstructorId(instructor.id_instructor)
+                              }
+                              className="h-4 w-4 text-blue-600"
+                            />
+                            <span className="text-sm font-medium">
+                              Select this instructor
+                            </span>
+                          </label>
                         </div>
                       </div>
-                    </CardContent>
-                  </Card>
+                    </div>
+                  </InstructorResultCard>
                 ))
               )}
             </div>
@@ -2982,7 +2731,7 @@ function CreateSchedule({
       // Build all half-hour slots for the selected duration
       const startMinutes = isStartSlot ? 0 : 30;
       const startTotalMinutes = hour * 60 + startMinutes;
-      const slots = [];
+      const slots: SelectedSlot[] = [];
 
       for (let i = 0; i < numHalfHourSlots; i++) {
         const totalMin = startTotalMinutes + i * 30;
@@ -3000,11 +2749,7 @@ function CreateSchedule({
   };
 
   // Helper function to count total class hours (a 2hr slot = 2 classes)
-  const countUniqueHourlySlots = (
-    slots: Array<
-      Omit<Schedule, "lessonId"> & { minutes: number; slotGroupId?: string }
-    >,
-  ) => {
+  const countUniqueHourlySlots = (slots: SelectedSlot[]) => {
     const uniqueGroups = new Set(
       slots.map((s) => s.slotGroupId).filter(Boolean),
     );
@@ -3038,9 +2783,13 @@ function CreateSchedule({
     }
 
     // For demo/custom courses with virtual lessons, pass null as courseId
+    if (enrollmentError) {
+      alert(enrollmentError.message);
+      return false;
+    }
     const courseIdToPass = isVirtualLessons
-      ? null
-      : (allLessons?.[0]?.course_id ?? "");
+      ? (latestEnrollment?.courseId ?? null)
+      : (allLessons?.[0]?.course_id ?? null);
 
     // Get all existing schedules for the course (excluding ones being rescheduled)
     const existingCourseSchedules =
@@ -3405,7 +3154,7 @@ function CreateSchedule({
     });
 
     // Get schedules that were explicitly requested to be rescheduled
-    const schedulesToCancel = schedulesToChange || [];
+    let schedulesToCancel: PreviousSchedule[] = [];
 
     // Filter out only the schedules that need to be created/updated
     // IMPORTANT: Only include schedules for lessons that are EXPLICITLY being rescheduled
@@ -3452,13 +3201,19 @@ function CreateSchedule({
           hour: schedule.hour,
           instructorId: schedule.instructorId,
           lessonId: schedule.lessonId,
+          originalScheduleId:
+            request.original_schedule_ids?.[
+              request.lesson_ids.indexOf(schedule.lessonId)
+            ],
           lessonNumber: schedule.lessonNumber,
           start_time: `${formattedHour}:${formattedMinutes}:00`,
           end_time: `${String(endHour).padStart(2, "0")}:${String(endMinutes).padStart(2, "0")}:00`,
           status: "booked",
           otp: generateRandomOTP(),
           otp_end: generateRandomOTP(),
-          calendar_uid: "", // Will be populated for schedules only
+          calendar_uid: "", // Initial classes receive a UID after commit.
+          calendar_sequence: 0,
+          database_id: undefined as number | undefined,
           duration: dur,
         };
       });
@@ -3471,7 +3226,7 @@ function CreateSchedule({
       );
     });
     console.log(
-      "These lesson IDs will be DELETED and recreated with new dates",
+      "Original class IDs and lesson links are preserved by the atomic RPC.",
     );
     console.log("================================================");
 
@@ -3485,7 +3240,24 @@ function CreateSchedule({
     // calendar-event construction.
     try {
       console.log("Creating schedules in the database first...");
-      await onScheduleCreate(finalSchedules, courseIdToPass);
+      const committed = await onScheduleCreate(
+        finalSchedules,
+        courseIdToPass,
+        request.type === "new" ? undefined : changeReason,
+      );
+      if (!committed) return false;
+      schedulesToCancel = committed.flatMap((row) =>
+        row.previous_schedule ? [row.previous_schedule] : [],
+      );
+      finalSchedules.forEach((s, index) => {
+        const saved =
+          committed.find((row) => row.id === s.originalScheduleId) ??
+          committed.find((row) => row.lesson_id === s.lessonId) ??
+          committed[index];
+        s.database_id = saved?.id;
+        s.calendar_uid = saved?.calendar_uid ?? "";
+        s.calendar_sequence = saved?.calendar_sequence ?? 0;
+      });
     } catch (error) {
       console.error("Failed to save schedules:", error);
       // The mutation threw; toast was raised by the parent handler. Don't
@@ -3504,33 +3276,23 @@ function CreateSchedule({
         .eq("id", learnerId)
         .single();
 
-      if (!learnerData?.email) {
+      if (!learnerData) {
+        console.warn(
+          "Calendar learner details unavailable; the class transaction is already committed.",
+        );
+        return true;
+      }
+      if (!learnerData.email) {
         console.warn("Learner has no email — calendar invites will be skipped");
       }
 
-      // Create a map to track which lesson IDs are being rescheduled
-      const rescheduledLessonIds = new Set(request.lesson_ids);
-
-      // Map to store calendar UIDs from cancelled lessons to reuse
-      const lessonIdToCalendarUid = new Map();
-      const lessonIdToSequence = new Map();
-
-      // First, collect all the calendar UIDs from lessons being rescheduled
-      for (const scheduleToCancel of schedulesToCancel) {
-        if (scheduleToCancel.lesson_id && scheduleToCancel.calendar_uid) {
-          lessonIdToCalendarUid.set(
-            scheduleToCancel.lesson_id,
-            scheduleToCancel.calendar_uid,
-          );
-          lessonIdToSequence.set(
-            scheduleToCancel.lesson_id,
-            scheduleToCancel.calendar_sequence || 0,
-          );
-        }
-      }
-
-      // Fetch all instructor details we'll need
-      const instructorIds = new Set(finalSchedules.map((s) => s.instructorId));
+      // Cancellation recipients include old instructors, not just replacements.
+      const instructorIds = new Set([
+        ...finalSchedules.map((s) => s.instructorId),
+        ...schedulesToCancel
+          .map((s) => s.instructor_id)
+          .filter((id): id is string => typeof id === "string"),
+      ]);
       // console.log("instructor ids ", instructorIds, finalSchedules);
       const { data: instructorsData, error: instructorsError } = await supabase
         .from("Instructor")
@@ -3539,7 +3301,9 @@ function CreateSchedule({
 
       if (instructorsError) {
         console.error("Error fetching instructors:", instructorsError);
-        return;
+        // The class/request transaction already committed. Missing calendar
+        // metadata must not expose a retry of that successful operation.
+        return true;
       }
 
       // Create a map of instructor details for easy lookup
@@ -3554,7 +3318,13 @@ function CreateSchedule({
       // 1. Process explicitly requested reschedules
       for (const scheduleToCancel of schedulesToCancel) {
         // Skip if no calendar UID (can't cancel what wasn't in the calendar)
-        if (!scheduleToCancel.calendar_uid || !scheduleToCancel.lesson_id) {
+        if (
+          !scheduleToCancel.calendar_uid ||
+          !scheduleToCancel.date ||
+          !scheduleToCancel.instructor_id ||
+          !scheduleToCancel.start_time ||
+          !scheduleToCancel.end_time
+        ) {
           continue;
         }
 
@@ -3571,12 +3341,11 @@ function CreateSchedule({
           .map(Number);
         endDate.setHours(endHour, endMinute, 0);
 
-        // Get lesson details
-        const { data: lessonData } = await supabase
-          .from("Lesson")
-          .select("number, id")
-          .eq("id", scheduleToCancel.lesson_id)
-          .single();
+        // UUID and virtual classes both retain their original calendar UID.
+        const lessonNumber = finalSchedules.find(
+          (s) => s.database_id === scheduleToCancel.id,
+        )?.lessonNumber;
+        if (lessonNumber == null) continue;
 
         // Get instructor details for this cancelled lesson
         const instructorId = scheduleToCancel.instructor_id;
@@ -3594,12 +3363,12 @@ function CreateSchedule({
             : "To be confirmed");
 
         console.log(
-          `Cancelling lesson ${scheduleToCancel.lesson_id}, lesson number ${lessonData?.number || scheduleToCancel.lesson_number}`,
+          `Cancelling original class ${scheduleToCancel.id}, lesson number ${lessonNumber}`,
         );
         cancellationEvents.push({
           startTime: startDate,
           endTime: endDate,
-          lessonNumber: lessonData?.number || scheduleToCancel.lesson_number,
+          lessonNumber,
           pickupLocation: pickupLocation,
           uid: scheduleToCancel.calendar_uid,
           sequence: (scheduleToCancel.calendar_sequence || 0) + 1,
@@ -3619,13 +3388,8 @@ function CreateSchedule({
 
       // Prepare new/updated events
       const newEvents = finalSchedules.map((schedule) => {
-        // Get matching lesson being rescheduled (if any)
-        const matchingLesson = courseLessons.find(
-          (l) => l.id === schedule.lessonId,
-        );
-
-        const matchingLessonId = matchingLesson?.id;
-
+        // Calendar identity/sequence comes from the committed class, including
+        // virtual lessons. Never infer it from a course-shared Lesson row.
         // Create start and end date objects
         const startDate = new Date(schedule.date);
         const [startHour, startMinute] = schedule.start_time
@@ -3651,22 +3415,13 @@ function CreateSchedule({
             ? `${learnerData.address_lat},${learnerData.address_lng}`
             : "To be confirmed");
 
-        // Determine if this is a rescheduled event
-        // Only consider explicitly rescheduled lessons, not lessons with just number changes
-        const isRescheduled =
-          matchingLessonId && rescheduledLessonIds.has(matchingLessonId);
-
-        const sequenceNumber = isRescheduled
-          ? (lessonIdToSequence.get(matchingLessonId) || 0) + 1
-          : 0;
-
         return {
           startTime: startDate,
           endTime: endDate,
           lessonNumber: schedule.lessonNumber,
           pickupLocation: pickupLocation,
-          uid: undefined,
-          sequence: sequenceNumber,
+          uid: schedule.calendar_uid || undefined,
+          sequence: schedule.calendar_sequence,
           isCancellation: false,
           instructorId: schedule.instructorId,
           instructorName: instructorDetails.name,
@@ -3676,7 +3431,13 @@ function CreateSchedule({
       });
 
       // Combine all events (cancellations and new/updated)
-      const allEvents = [...cancellationEvents, ...newEvents];
+      // The calendar helper falls back to the primary email. Never use that
+      // fallback to send an event to a different instructor with an email.
+      const deliverableCancellations = cancellationEvents.filter(
+        (e) => e.instructorEmail,
+      );
+      const deliverableNewEvents = newEvents.filter((e) => e.instructorEmail);
+      const allEvents = [...deliverableCancellations, ...deliverableNewEvents];
 
       // STEP 2: SEND CALENDAR INVITES (only if both instructor and learner have emails)
       // Schedules were already saved above before this try block ran.
@@ -3685,9 +3446,7 @@ function CreateSchedule({
           `Sending ${allEvents.length} calendar events (${cancellationEvents.length} cancellations, ${newEvents.length} new/updated)`,
         );
         const primaryInstructorEmail =
-          instructorsData && instructorsData.length > 0
-            ? instructorsData[0].email
-            : "";
+          instructorsData?.find((i) => i.email)?.email ?? "";
         if (!primaryInstructorEmail) {
           console.warn(
             "Skipping calendar invites — instructor has no email",
@@ -3701,7 +3460,7 @@ function CreateSchedule({
 
           try {
             // SEND CANCELLATION EVENTS FIRST (if any)
-            if (cancellationEvents.length > 0) {
+            if (deliverableCancellations.length > 0) {
               console.log(
                 `Sending ${cancellationEvents.length} cancellation events`,
               );
@@ -3709,7 +3468,7 @@ function CreateSchedule({
                 await sendMultiEventCalendarInvite(
                   `${learnerData.email}`,
                   primaryInstructorEmail,
-                  cancellationEvents,
+                  deliverableCancellations,
                   instructorsData[0]?.name || "Your Instructor",
                   learnerData.name || "Student",
                   learnerData.phone,
@@ -3725,13 +3484,13 @@ function CreateSchedule({
             }
 
             // THEN SEND NEW EVENTS
-            if (newEvents.length > 0) {
+            if (deliverableNewEvents.length > 0) {
               console.log(`Sending ${newEvents.length} new events`);
               try {
                 const uidMap = await sendMultiEventCalendarInvite(
                   `${learnerData.email}`,
                   primaryInstructorEmail,
-                  newEvents,
+                  deliverableNewEvents,
                   instructorsData[0]?.name || "Your Instructor",
                   learnerData.name || "Student",
                   learnerData.phone,
@@ -3743,14 +3502,20 @@ function CreateSchedule({
                 if (uidMap) {
                   console.log("Updating schedules with calendar UIDs");
                   for (const schedule of finalSchedules) {
-                    if (uidMap[schedule.lessonNumber]) {
-                      await supabase
+                    if (
+                      !schedule.calendar_uid &&
+                      uidMap[schedule.lessonNumber] &&
+                      schedule.database_id != null
+                    ) {
+                      const { error } = await supabase
                         .from("Schedule")
                         .update({
                           calendar_uid: uidMap[schedule.lessonNumber],
-                          calendar_sequence: 0, // Reset sequence for new UIDs
+                          calendar_sequence: schedule.calendar_sequence,
                         })
-                        .eq("lesson_id", schedule.lessonId);
+                        .eq("id", schedule.database_id)
+                        .eq("learner_id", learnerId);
+                      if (error) throw error;
                     }
 
                     // if it lesson 10, set the flag has_lesson10_booked
@@ -3784,6 +3549,7 @@ function CreateSchedule({
       // Always reset loading state when done
       setIsSendingInvites(false);
     }
+    return true;
   };
 
   // Utility function to group array items by a key
@@ -4057,35 +3823,28 @@ function CreateSchedule({
             const daySchedule = calculateDaySchedule(date);
             // console.log("daySchedule", daySchedule);
             return (
-              <Card key={index} className="w-[120px] flex-shrink-0">
-                <CardContent className="p-4">
-                  <div className="mb-3 text-sm font-medium">
-                    {format(date, "EEE, MMM d")}
-                  </div>
-                  <div className="space-y-2">
-                    {daySchedule.map((slot, idx) => (
-                      <button
-                        key={idx}
-                        className={`h-10 w-full rounded ${getSlotColor(slot)} hover:opacity-80 ${
-                          !slot.timeSlot ? "cursor-default" : "cursor-pointer"
-                        }`}
-                        onClick={() => handleSlotClick(date, slot)}
-                        title={
-                          slot.timestamp
-                            ? `${formatTimeDisplay(slot.timestamp)} ${
-                                slot.state.existingSchedule
-                                  ? `- Scheduled for ${slot.state.existingSchedule.learner_name}`
-                                  : ""
-                              }`
-                            : undefined
-                        }
-                      >
-                        {formatTimeDisplay(slot.timestamp)}
-                      </button>
-                    ))}
-                  </div>
-                </CardContent>
-              </Card>
+              <ScheduleDayColumn key={index} date={date}>
+                {daySchedule.map((slot, idx) => (
+                  <button
+                    key={idx}
+                    className={`h-10 w-full rounded ${getSlotColor(slot)} hover:opacity-80 ${
+                      !slot.timeSlot ? "cursor-default" : "cursor-pointer"
+                    }`}
+                    onClick={() => handleSlotClick(date, slot)}
+                    title={
+                      slot.timestamp
+                        ? `${formatTimeDisplay(slot.timestamp)} ${
+                            slot.state.existingSchedule
+                              ? `- Scheduled for ${slot.state.existingSchedule.learner_name}`
+                              : ""
+                          }`
+                        : undefined
+                    }
+                  >
+                    {formatTimeDisplay(slot.timestamp)}
+                  </button>
+                ))}
+              </ScheduleDayColumn>
             );
           })}
         </div>
@@ -4127,6 +3886,14 @@ function CreateSchedule({
           <div className="text-sm text-gray-500"></div>
         </div>
       </div>
+      {enrollmentError && (
+        <p role="alert" className="text-sm text-red-700">
+          {enrollmentError.message}
+        </p>
+      )}
+      {request.type !== "new" && (
+        <ScheduleChangeReason value={changeReason} onChange={setChangeReason} />
+      )}
       <div className="flex items-center justify-between">
         <div className="text-md flex flex-col text-gray-500">
           <span>
@@ -4135,11 +3902,17 @@ function CreateSchedule({
         </div>
         <Button
           onClick={async () => {
-            await handleCreateSchedule();
-            window.location.reload();
+            setIsSendingInvites(true);
+            try {
+              if (await handleCreateSchedule()) window.location.reload();
+            } finally {
+              setIsSendingInvites(false);
+            }
           }}
           disabled={
-            selectedSlots.length / 2 !== requiredLessonCount || isSendingInvites
+            selectedSlots.length / 2 !== requiredLessonCount ||
+            isSendingInvites ||
+            (request.type !== "new" && !changeReason.reasonCode)
           }
           className="whitespace-nowrap"
         >
@@ -4205,20 +3978,4 @@ function CreateSchedule({
       />
     </div>
   );
-}
-
-// Update the TimeSlotSelectionDialogProps interface
-interface TimeSlotSelectionDialogProps {
-  open: boolean;
-  onClose: () => void;
-  slot: HourlySlot | null;
-  date: Date | null;
-  instructorsWithDistance: InstructorWithDistance[];
-  otherSchedules: any[];
-  onConfirm: (instructorId: string, duration: number) => void;
-  learnerDetails: {
-    // Add proper type definition
-    address_lat: number;
-    address_lng: number;
-  };
 }

@@ -88,8 +88,8 @@
   --gc-unavailable-fill: #e2e8f0;
   --gc-shadow: 0 1px 3px rgba(0, 0, 0, 0.1), 0 1px 2px rgba(0, 0, 0, 0.06);
   --gc-pop-shadow: 0 4px 6px rgba(0, 0, 0, 0.1), 0 2px 4px rgba(0, 0, 0, 0.06);
-  --gc-suggest-shadow:
-    0 10px 15px rgba(0, 0, 0, 0.1), 0 4px 6px rgba(0, 0, 0, 0.05);
+  --gc-suggest-shadow: 0 10px 15px rgba(0, 0, 0, 0.1),
+    0 4px 6px rgba(0, 0, 0, 0.05);
 }
 
 .shell {
@@ -1688,8 +1688,8 @@ table.grid tr.instr-group > td {
   border: 1px solid var(--gc-blue);
   background: var(--gc-blue);
   color: var(--gc-blue-contrast);
-  border-radius:  8px;
-  font-size:  12px;
+  border-radius: 8px;
+  font-size: 12px;
   font-family: "Glancyr", sans-serif;
   font-weight: 500;
   white-space: nowrap;
@@ -1710,8 +1710,8 @@ table.grid tr.instr-group > td {
   border: 1px solid var(--gc-border);
   background: var(--gc-red-bg);
   color: var(--gc-red-text);
-  border-radius:  8px;
-  font-size:  12px;
+  border-radius: 8px;
+  font-size: 12px;
   font-family: "Glancyr", sans-serif;
   font-weight: 500;
 }

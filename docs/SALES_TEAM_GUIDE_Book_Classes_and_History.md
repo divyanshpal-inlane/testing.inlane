@@ -1,6 +1,6 @@
 # Booking Classes for a Service, and the Learner History: Sales Team Guide
 
-*For: Sales and iLeads team. No technical knowledge needed.*
+_For: Sales and iLeads team. No technical knowledge needed._
 
 This guide covers three things on the Sales Dashboard:
 
@@ -16,11 +16,11 @@ Just **below the top bar**, across the full width of the page, there is a **Find
 
 Pick how to search with the three small tabs:
 
-| Tab | What to type | What happens |
-|---|---|---|
-| **Lead ID** (default) | The Cratio Lead ID, then press **Find** (or Enter) | The learner's phone number is fetched from Cratio, and the learner is searched by that number. |
-| **Name** | At least 3 letters of the name or e-mail | **Every** matching learner is listed (newest first), with a count such as "37 learners found". Scroll the list and pick one. A masked phone number is shown beside each name to tell people with the same name apart. |
-| **Phone** | A 10-digit number, then **Find** | The learner with that number. |
+| Tab                   | What to type                                       | What happens                                                                                                                                                                                                          |
+| --------------------- | -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Lead ID** (default) | The Cratio Lead ID, then press **Find** (or Enter) | The learner's phone number is fetched from Cratio, and the learner is searched by that number.                                                                                                                        |
+| **Name**              | At least 3 letters of the name or e-mail           | **Every** matching learner is listed (newest first), with a count such as "37 learners found". Scroll the list and pick one. A masked phone number is shown beside each name to tell people with the same name apart. |
+| **Phone**             | A 10-digit number, then **Find**                   | The learner with that number.                                                                                                                                                                                         |
 
 Whichever tab you use, the learner is finally found by **phone number only**. The number is shown masked unless your account may see it.
 
@@ -37,34 +37,39 @@ You then see, in the panel: **Learner** (their status and buttons: Send Payment 
 ## 1. Book classes for a service you sold
 
 ### From "Services & payments"
+
 1. Open the learner's **Additional service** dialog (left panel, after you click one of their slots).
 2. Sell **Another course** or **Top-up classes** and press **Create & send link** (or **Create & copy link**).
-3. The **Services & payments** tab opens with a green message: *"Beginner Course added. Book its classes now?"* Press **Book classes**.
+3. The **Services & payments** tab opens with a green message: _"Beginner Course added. Book its classes now?"_ Press **Book classes**.
    - You can also press **Book classes** on any service card at any time.
-4. The dialog closes and a banner appears: *"Booking classes for NAME: Beginner Course · 10 classes. Click any white (free) cell on the calendar to pick the first class."*
-5. Click a **white (free) cell**. The booking form opens with the **learner, phone, email, service and payment status already filled in**. The form shows a blue line: *"For service: Beginner Course"*.
+4. The dialog closes and a banner appears: _"Booking classes for NAME: Beginner Course · 10 classes. Click any white (free) cell on the calendar to pick the first class."_
+5. Click a **white (free) cell**. The booking form opens with the **learner, phone, email, service and payment status already filled in**. The form shows a blue line: _"For service: Beginner Course"_.
 6. Add more classes with **+ Add another class** if the learner needs several, then save.
 
 Press the **x** on the banner to cancel. Nothing is saved until you submit the form.
 
 ### From the learner's History & orders
+
 Scroll to **History & orders** in the left panel (section 2). Each order shows one of two things:
 
 - **No classes booked yet:** a **Book classes** button.
-- **Classes already booked:** a line such as *"2 classes booked of 10 · next 26 Oct 5:30 PM"* and an **Edit slots** button. **There is no Book classes button** once classes are booked; to add more, press **Edit slots** and use **+ Add another class** in the form.
+- **Classes already booked:** a line such as _"2 classes booked of 10 · next 26 Oct 5:30 PM"_ and an **Edit slots** button. **There is no Book classes button** once classes are booked; to add more, press **Edit slots** and use **+ Add another class** in the form.
 
 **Which classes count as booked for an order:** every class linked to that order, **and** older classes of the same learner for the same course that were booked before linking existed (for example holds made in Instructor Management, or classes Operations confirmed). Earlier dates count too.
 
 **Edit slots** opens that booking in the booking form so you can move a class, remove one, or add another. It works for earlier dates as well (the app loads them for you). Things to know:
+
 - You can only edit a booking you are allowed to edit (the creator, a super admin, or anyone while it is unpaid). Otherwise you see the reason instead.
-- Classes **Operations has already confirmed** are counted but cannot be edited here. If all of an order's classes are confirmed you see *"... booked · confirmed"* and no button.
+- Classes **Operations has already confirmed** are counted but cannot be edited here. If all of an order's classes are confirmed you see _"... booked · confirmed"_ and no button.
 
 ### You are not asked for the learner or service again
+
 When you start from **Find learner**, from **History & orders** (Book classes / Edit slots), or when the form finds the learner by the phone number, the booking form already has the learner and the service filled in. It then shows only a blue line **"For service: Beginner Course"**. The **Existing learner** search box and the **Service for these classes** drop-down are **hidden**; there is nothing to pick. If the learner has more than one service, a small **Change** link on that blue line lets you pick a different one.
 
 The **Existing learner** search box only appears when the form does not yet know who the customer is.
 
 ### From a free slot (no service started yet)
+
 1. Click a **white (free) cell**. The booking form opens.
 2. In **"Existing learner (book for one of their services)"**, type at least 3 letters of the learner's **name or e-mail** and **pick them from the list**. You do not need their phone number (the list shows a masked one only to tell namesakes apart).
 3. The name, phone, email and address fill in automatically (the real number is copied for you and stays hidden if you may not see it). If the learner has services, pick one under **"This slot is for"** (if there is only one, it is chosen for you). Press **x** to choose a different learner.
@@ -96,8 +101,9 @@ Every course or top-up covers a fixed number of classes (for example a course of
 
 ## 2a. Every course has its own schedule
 
-In **History & orders**, the **Orders** section is a plain list: **every course the learner has, one after another** (no tabs). Each course has its own **Schedule** drop-down, closed by default, headed *"Schedule · 5 classes"* (or *"Schedule · 0 classes"* when nothing is booked yet). Click it to see **only that course's classes**, in date order. Each row shows:
-- the day, date and time (for example *Wed 28 Oct · 5:30 PM – 6:30 PM*);
+In **History & orders**, the **Orders** section is a plain list: **every course the learner has, one after another** (no tabs). Each course has its own **Schedule** drop-down, closed by default, headed _"Schedule · 5 classes"_ (or _"Schedule · 0 classes"_ when nothing is booked yet). Click it to see **only that course's classes**, in date order. Each row shows:
+
+- the day, date and time (for example _Wed 28 Oct · 5:30 PM – 6:30 PM_);
 - the **class number** and the **instructor**;
 - a status tag: **Tentative** (a hold), **Booked** (confirmed by Operations), **Completed**, or **Paused**.
 
@@ -111,13 +117,13 @@ Click any **yellow (tentative) slot**. The learner opens in the left panel. **Le
 
 **History & orders** shows, for your reference:
 
-| Part | What you see |
-|---|---|
-| **Summary** | Number of **Orders**, total **Paid**, and **Outstanding** (ordered minus paid). |
-| **Warning** | *"N manual payments awaiting verification"* when a colleague still has to verify. |
-| **Orders** | Every course, top-up and licence service, newest first, with date, amount, classes and a **Paid / Half paid / Unpaid** tag. An order with no classes booked has **Book classes**; one with classes booked shows how many and **Edit slots** (no Book classes). |
-| **Payments** | Every payment with its **Payment ID** (click to copy), amount, status, **UTR**, who recorded it, **View proof**, and whether it is **online**, **verified** or **awaiting verification**. |
-| **Payment links sent** | Each link's ID, service, amount and when/by whom it was sent or copied. |
+| Part                   | What you see                                                                                                                                                                                                                                                   |
+| ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Summary**            | Number of **Orders**, total **Paid**, and **Outstanding** (ordered minus paid).                                                                                                                                                                                |
+| **Warning**            | _"N manual payments awaiting verification"_ when a colleague still has to verify.                                                                                                                                                                              |
+| **Orders**             | Every course, top-up and licence service, newest first, with date, amount, classes and a **Paid / Half paid / Unpaid** tag. An order with no classes booked has **Book classes**; one with classes booked shows how many and **Edit slots** (no Book classes). |
+| **Payments**           | Every payment with its **Payment ID** (click to copy), amount, status, **UTR**, who recorded it, **View proof**, and whether it is **online**, **verified** or **awaiting verification**.                                                                      |
+| **Payment links sent** | Each link's ID, service, amount and when/by whom it was sent or copied.                                                                                                                                                                                        |
 
 It is read-only, so you cannot change anything by accident.
 
@@ -127,20 +133,22 @@ It is read-only, so you cannot change anything by accident.
 
 A booking can carry two different things, and they are easy to mix up:
 
-| Thing | What it is |
-|---|---|
-| **Course written on the booking** | Only a note, for example *"Comprehensive/Beginner's course"*. It is **not** a link to anything. |
-| **Service linked to the slot** | The learner's actual order. This is what makes the class count against that order and what decides the **Payment** label. |
+| Thing                             | What it is                                                                                                                |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| **Course written on the booking** | Only a note, for example _"Comprehensive/Beginner's course"_. It is **not** a link to anything.                           |
+| **Service linked to the slot**    | The learner's actual order. This is what makes the class count against that order and what decides the **Payment** label. |
 
 From now on **slots are linked to the learner's service automatically. You do not link them by hand and there is no "Not linked" box to deal with.**
 
 **When you book a slot** (the booking form):
+
 - The form finds the learner by the phone number (from the CRM autofill, or the existing-learner search).
 - If the learner has services, one is **chosen for you** (the one that matches the course, or their only service). The field is called **"Service for these classes"**. You can switch to another of their services. If they have several and none stands out, you **must choose one** before you can save.
 - A linked slot has no separate **Course** field; its course is the service's name.
 - If there is **no learner or no service yet**, you see a yellow note and the slot is saved. It **links itself** as soon as the service exists (see below).
 
 **Later, a slot links itself when:**
+
 - you create the learner or sell a service from that slot's panel;
 - you open an old or unlinked slot and exactly one of the learner's services matches its course (or, if it names no course, the learner has exactly one service). If it would be a guess, nothing is linked and nothing is changed.
 

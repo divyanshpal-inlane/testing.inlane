@@ -285,6 +285,8 @@ interface Store {
   grid: Map<string, Map<string, number[]>>;
   blocks: BlockDetail[];
   loading: Set<string>;
+  // Includes silent refreshes without exposing them as foreground skeletons.
+  fetching: Set<string>;
   // Display name per loading/errored instructor id. The roster grid renders
   // loading/error rows from `loading`/`errors`, whose names used to be resolved
   // through the light instructor index (allRef). On a cold load that index can
@@ -301,6 +303,8 @@ export function useSalesData() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [data, setData] = useState<SalesData | null>(null);
 
+  const pendingRefreshRef = useRef(new Set<string>());
+  const refreshRef = useRef<(ids: string[]) => void>(() => {});
   const configRef = useRef<BookingFlowConfig | null>(null);
   const datesRef = useRef<string[]>([]);
   // The forward slice of datesRef the main roster grid uses (tomorrow onward).
@@ -315,6 +319,7 @@ export function useSalesData() {
     grid: new Map(),
     blocks: [],
     loading: new Set(),
+    fetching: new Set(),
     names: new Map(),
     errors: {},
   });
@@ -372,11 +377,12 @@ export function useSalesData() {
       const { silent = false, force = false, range } = opts;
       const s = storeRef.current;
       const wanted = [...new Set(ids)].filter(
-        (id) => !s.loading.has(id) && (force || !s.instructors.has(id)),
+        (id) => !s.fetching.has(id) && (force || !s.instructors.has(id)),
       );
       if (wanted.length === 0) return;
       const nameById = new Map(allRef.current.map((a) => [a.id, a.name]));
       for (const id of wanted) {
+        s.fetching.add(id);
         // A retry must clear the previous error or the row would show both the
         // error and the skeleton at once.
         delete s.errors[id];
@@ -388,7 +394,10 @@ export function useSalesData() {
       if (!silent) commit();
       const cfg = configRef.current;
       if (!cfg) {
-        for (const id of wanted) s.loading.delete(id);
+        for (const id of wanted) {
+          s.loading.delete(id);
+          s.fetching.delete(id);
+        }
         commit();
         return;
       }
@@ -396,9 +405,11 @@ export function useSalesData() {
       const windowTo = datesRef.current[datesRef.current.length - 1];
       const from = range && range.from < windowFrom ? range.from : windowFrom;
       const to = range && range.to > windowTo ? range.to : windowTo;
-      const excluded = cfg.excluded_schedule_statuses ?? [
-        "cancelled",
-        "rejected",
+      const excluded = [
+        ...new Set([
+          ...(cfg.excluded_schedule_statuses ?? ["cancelled", "rejected"]),
+          "missed",
+        ]),
       ];
 
       // Aborts the in-flight queries when the deadline below fires. Without
@@ -687,20 +698,33 @@ export function useSalesData() {
             ? buildInstructorFreeGrid(baseInput, engineInstructors)
             : new Map<string, Map<string, number[]>>();
 
+        // Replace this instructor's live window, never append old occupancy.
+        // A reassigned class belongs only to its current Schedule instructor.
+        if (storeRef.current !== s) return;
         for (const info of infos.values()) s.instructors.set(info.id, info);
         for (const [id, perDate] of grid) s.grid.set(id, perDate);
-        // Replace, don't append: a silent refresh (or removing then re-adding
-        // an instructor) re-fetches the same window, and blind push would leave
-        // duplicate BlockDetail rows for every refreshed instructor.
-        const wantedSet = new Set(wanted);
-        s.blocks = s.blocks.filter((b) => !wantedSet.has(b.instructorId));
-        s.blocks.push(...blockDetails);
+        const refreshed = new Set(wanted);
+        s.blocks = s.blocks
+          .filter((block) => !refreshed.has(block.instructorId))
+          .concat(blockDetails);
+        allRef.current = allRef.current.map((row) => {
+          const info = infos.get(row.id);
+          return info
+            ? {
+                id: info.id,
+                name: info.name,
+                status: info.status,
+                enabled: info.enabled,
+              }
+            : row;
+        });
         for (const id of wanted) {
           s.loading.delete(id);
           s.names.delete(id);
           delete s.errors[id];
         }
       } catch (err) {
+        if (storeRef.current !== s) return;
         const message = loadErrorToMessage(err);
         for (const id of wanted) {
           s.loading.delete(id);
@@ -712,8 +736,16 @@ export function useSalesData() {
         }
       } finally {
         if (timeoutId !== null) clearTimeout(timeoutId);
+        for (const id of wanted) s.fetching.delete(id);
       }
+      if (storeRef.current !== s) return;
       commit();
+      // A change arriving during a fetch must be checked after that fetch,
+      // rather than dropped because the instructor is temporarily loading.
+      const pending = wanted.filter((id) =>
+        pendingRefreshRef.current.delete(id),
+      );
+      if (pending.length) refreshRef.current(pending);
     },
     [commit],
   );
@@ -748,7 +780,7 @@ export function useSalesData() {
       const s = storeRef.current;
       s.instructors.delete(id);
       s.grid.delete(id);
-      s.blocks = s.blocks.filter((b) => b.instructorId !== id);
+      s.blocks = s.blocks.filter((block) => block.instructorId !== id);
       s.loading.delete(id);
       s.names.delete(id);
       delete s.errors[id];
@@ -757,47 +789,51 @@ export function useSalesData() {
     [commit],
   );
 
-  const loadInstructorIndex = useCallback(async () => {
-    // Lazy-load instructor index only when needed (for search suggestions)
-    if (allRef.current.length > 0) return;
-    // Cache-first: the light index (names/status for search suggestions)
-    // changes rarely, so a fresh copy skips the request entirely. On a failed
-    // fetch an older copy still beats an empty search box.
-    let listRes = cacheRead<Record<string, unknown>[]>(
-      INDEX_CACHE_KEY,
-      INDEX_FRESH_MS,
-    );
-    if (!listRes) {
-      try {
-        const { data, error: listErr } = await withRetry(
-          () =>
-            sb
-              .from("Instructor")
-              .select("id_instructor, name, status, enabled")
-              .abortSignal(AbortSignal.timeout(LOAD_TIMEOUT_MS)),
-          { retries: LOAD_RETRIES },
-        );
-        if (listErr) throw listErr;
-        listRes = (data ?? []) as Record<string, unknown>[];
-        cacheWrite(INDEX_CACHE_KEY, listRes);
-      } catch (err) {
-        listRes = cacheRead<Record<string, unknown>[]>(
-          INDEX_CACHE_KEY,
-          INDEX_STALE_OK_MS,
-        );
-        if (!listRes) throw err;
+  const loadInstructorIndex = useCallback(
+    async (force = false) => {
+      // Lazy-load instructor index only when needed (for search suggestions)
+      if (allRef.current.length > 0 && !force) return;
+      // Cache-first: the light index (names/status for search suggestions)
+      // changes rarely, so a fresh copy skips the request entirely. On a failed
+      // fetch an older copy still beats an empty search box.
+      // Status-change/focus refreshes must bypass both fresh and stale caches.
+      let listRes = force
+        ? null
+        : cacheRead<Record<string, unknown>[]>(INDEX_CACHE_KEY, INDEX_FRESH_MS);
+      if (!listRes) {
+        try {
+          const { data, error: listErr } = await withRetry(
+            () =>
+              sb
+                .from("Instructor")
+                .select("id_instructor, name, status, enabled")
+                .abortSignal(AbortSignal.timeout(LOAD_TIMEOUT_MS)),
+            { retries: LOAD_RETRIES },
+          );
+          if (listErr) throw listErr;
+          listRes = (data ?? []) as Record<string, unknown>[];
+          cacheWrite(INDEX_CACHE_KEY, listRes);
+        } catch (err) {
+          if (force) throw err;
+          listRes = cacheRead<Record<string, unknown>[]>(
+            INDEX_CACHE_KEY,
+            INDEX_STALE_OK_MS,
+          );
+          if (!listRes) throw err;
+        }
       }
-    }
-    allRef.current = parseLight((listRes ?? []) as Record<string, unknown>[]);
-    // This runs in parallel with loadSession() on mount (Promise.all in
-    // SalesDashboard). Without this commit, the index only reaches the UI if
-    // some unrelated action happens to call commit() afterward — a race that
-    // made the search box intermittently show zero suggestions depending on
-    // which fetch won. commit() itself no-ops until configRef is set, so this
-    // is a safe no-op when loadSession() hasn't resolved yet; loadSession()'s
-    // own commit() picks up the already-populated allRef in that case.
-    commit();
-  }, [commit]);
+      allRef.current = parseLight((listRes ?? []) as Record<string, unknown>[]);
+      // This runs in parallel with loadSession() on mount (Promise.all in
+      // SalesDashboard). Without this commit, the index only reaches the UI if
+      // some unrelated action happens to call commit() afterward — a race that
+      // made the search box intermittently show zero suggestions depending on
+      // which fetch won. commit() itself no-ops until configRef is set, so this
+      // is a safe no-op when loadSession() hasn't resolved yet; loadSession()'s
+      // own commit() picks up the already-populated allRef in that case.
+      commit();
+    },
+    [commit],
+  );
 
   const loadSession = useCallback(async () => {
     // Fast startup: only load config, not all instructors
@@ -881,6 +917,7 @@ export function useSalesData() {
       grid: new Map(),
       blocks: [],
       loading: new Set(),
+      fetching: new Set(),
       names: new Map(),
       errors: {},
     };
@@ -936,12 +973,34 @@ export function useSalesData() {
   const refreshInstructors = useCallback(
     (ids: string[]) => {
       const s = storeRef.current;
-      const present = ids.filter((id) => s.instructors.has(id));
+      const unique = [...new Set(ids)];
+      for (const id of unique) {
+        if (s.fetching.has(id)) pendingRefreshRef.current.add(id);
+      }
+      const present = unique.filter(
+        (id) => s.instructors.has(id) && !s.fetching.has(id),
+      );
       if (present.length === 0) return;
       void doLoad(present, { silent: true, force: true });
     },
     [doLoad],
   );
+
+  refreshRef.current = refreshInstructors;
+
+  // Also reconcile on focus if Realtime replication is not enabled. Only the
+  // already-loaded roster is refreshed; startup still makes no Schedule reads.
+  useEffect(() => {
+    const refresh = () => {
+      const store = storeRef.current;
+      refreshInstructors([...store.instructors.keys(), ...store.loading]);
+      void loadInstructorIndex(true).catch(() =>
+        console.warn("Instructor index refresh failed"),
+      );
+    };
+    window.addEventListener("focus", refresh);
+    return () => window.removeEventListener("focus", refresh);
+  }, [refreshInstructors, loadInstructorIndex]);
 
   // Realtime sync: when a Schedule row changes anywhere (e.g. a new
   // tentative/booked class created from another module), silently re-fetch
@@ -1000,20 +1059,39 @@ export function useSalesData() {
   const instructorsAffectedBy = useCallback(
     (payload: {
       new?: { id?: number; instructor_id?: string; date?: string } | null;
-      old?: { id?: number } | null;
+      old?: { id?: number; instructor_id?: string } | null;
     }): string[] => {
+      const s = storeRef.current;
+      const affected = new Set<string>();
       const rowId = payload.old?.id ?? payload.new?.id;
-      if (rowId != null) {
-        const shown = storeRef.current.blocks.find((b) => b.id === rowId);
-        if (shown) return [shown.instructorId];
+      const shown =
+        rowId == null
+          ? undefined
+          : s.blocks.find((block) => block.id === Number(rowId));
+      if (shown) affected.add(shown.instructorId);
+      const oldOwner = payload.old?.instructor_id;
+      if (
+        oldOwner &&
+        (s.instructors.has(oldOwner) || s.fetching.has(oldOwner))
+      ) {
+        affected.add(oldOwner);
       }
       const instr = payload.new?.instructor_id;
       const date = payload.new?.date;
-      if (!instr || !storeRef.current.instructors.has(instr)) return [];
       const from = datesRef.current[0];
       const to = datesRef.current[datesRef.current.length - 1];
-      if (date && from && to && (date < from || date > to)) return [];
-      return [instr];
+      if (
+        instr &&
+        (s.instructors.has(instr) || s.fetching.has(instr)) &&
+        !(date && from && to && (date < from || date > to))
+      )
+        affected.add(instr);
+      // PK-only old payloads can race the initial read, before its block has
+      // reached the store. Recheck those in-flight reads, not the whole roster.
+      if (payload.old?.id != null && !shown && !oldOwner) {
+        for (const id of s.fetching) affected.add(id);
+      }
+      return [...affected];
     },
     [],
   );
@@ -1029,10 +1107,24 @@ export function useSalesData() {
         { event: "*", schema: "public", table: "Schedule" },
         (payload: {
           new?: { id?: number; instructor_id?: string; date?: string } | null;
-          old?: { id?: number } | null;
+          old?: { id?: number; instructor_id?: string } | null;
         }) => {
           const ids = instructorsAffectedBy(payload);
           if (ids.length > 0) queueRealtimeRefresh(ids);
+        },
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "Instructor" },
+        (payload: {
+          new?: { id_instructor?: string };
+          old?: { id_instructor?: string };
+        }) => {
+          const id = payload.new?.id_instructor ?? payload.old?.id_instructor;
+          if (id) refreshInstructors([id]);
+          void loadInstructorIndex(true).catch(() =>
+            console.warn("Instructor index refresh failed"),
+          );
         },
       )
       .subscribe();
@@ -1064,7 +1156,12 @@ export function useSalesData() {
       pendingIds.clear();
       void sb.removeChannel(channel);
     };
-  }, [instructorsAffectedBy, queueRealtimeRefresh]);
+  }, [
+    refreshInstructors,
+    loadInstructorIndex,
+    instructorsAffectedBy,
+    queueRealtimeRefresh,
+  ]);
 
   return {
     phase,

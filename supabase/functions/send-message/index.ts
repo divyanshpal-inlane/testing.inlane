@@ -33,6 +33,26 @@ Deno.serve(async (req) => {
       );
     }
 
+    // These types are emitted only by the Trainer Reallocation "Send
+    // Notification" action, which first claims each recipient in the database
+    // (send-once per reallocation event and recipient). A generic frontend call
+    // must not bypass that claim.
+    if (
+      message_type === "REASSIGNMENT_CUSTOMER" ||
+      message_type === "REASSIGNMENT_TRAINER"
+    ) {
+      return new Response(
+        JSON.stringify({
+          error:
+            "Reassignment notifications require a committed Operations reassignment",
+        }),
+        {
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+          status: 403,
+        },
+      );
+    }
+
     const result = await heltarMessageService.processMessageRequest(
       message_type,
       data,

@@ -157,6 +157,10 @@ export default function App() {
                   <Route index element={<Navigate to="/home" replace />} />
                   <Route path="home" element={<Home />} />
                   <Route
+                    path="trainer-decisions"
+                    element={<Navigate to="/home" replace />}
+                  />
+                  <Route
                     path="prep"
                     element={
                       <Suspense fallback={<div>Loading prep...</div>}>
@@ -462,7 +466,10 @@ export default function App() {
                     element={<InstructorPerformance />}
                   />
                   <Route path="control-tower" element={<ControlTower />} />
-                  <Route path="lesson-alerts" element={<LessonAlertDashboard />} />
+                  <Route
+                    path="lesson-alerts"
+                    element={<LessonAlertDashboard />}
+                  />
                 </Route>
                 <Route path="/payment" element={<PaymentPage />} />
                 <Route path="/payment/callback" element={<PaymentCallback />} />

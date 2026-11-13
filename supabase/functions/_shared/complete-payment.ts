@@ -486,7 +486,10 @@ export async function completePayment(
   // homepage shows the Fill-LL-Form state and the day-1/day-2 form reminders
   // (ll-flow-reminders) anchor to the payment date. Skipped for learners who
   // already hold an LL/DL or already have an active application.
-  if (!licenceHandled && (paymentType === "course" || paymentType === "custom")) {
+  if (
+    !licenceHandled &&
+    (paymentType === "course" || paymentType === "custom")
+  ) {
     try {
       const { data: learnerFlags } = await supabaseClient
         .from("Learner")

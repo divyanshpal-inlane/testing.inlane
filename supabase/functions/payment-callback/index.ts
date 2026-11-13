@@ -286,7 +286,10 @@ serve(async (req) => {
           // Never let this lookup break an ordinary course payment: on any
           // error fall through to the unchanged course branch below.
           if (licenceQueryError) {
-            console.error("Licence enrollment lookup failed:", licenceQueryError);
+            console.error(
+              "Licence enrollment lookup failed:",
+              licenceQueryError,
+            );
           }
           if (!licenceQueryError && isLicenceEnrollment(licenceRow)) {
             const { error: licenceUpdateError } = await supabaseClient

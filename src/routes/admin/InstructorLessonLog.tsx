@@ -78,6 +78,7 @@ const STATUS_COLORS: Record<string, string> = {
   ongoing: "bg-blue-100 text-blue-800",
   booked: "bg-yellow-100 text-yellow-800",
   penalty: "bg-red-100 text-red-800",
+  missed: "bg-orange-100 text-orange-800",
 };
 
 // A lesson is "properly completed" only if it has both started_at AND ended_at
@@ -101,7 +102,7 @@ function isPenalty(s: {
 }): boolean {
   // Check if the lesson time has passed
   const now = new Date();
-  const lessonEnd = new Date(`${s.date}T${s.end_time}`);
+  const lessonEnd = new Date(`${s.date}T${s.end_time}+05:30`);
   const timePassed = lessonEnd < now;
 
   if (!timePassed) return false;
@@ -429,6 +430,9 @@ export default function InstructorLessonLog() {
                           </SelectItem>
                           <SelectItem value="penalty">Penalty</SelectItem>
                           <SelectItem value="ongoing">Ongoing</SelectItem>
+                          <SelectItem value="missed">
+                            Missed (review)
+                          </SelectItem>
                           <SelectItem value="booked">Booked</SelectItem>
                         </SelectContent>
                       </Select>

@@ -169,6 +169,11 @@ function setup({
     "@/queries/learner": learner,
     "@/queries/preferences": {
       ...preferences,
+      useSchedulingRequestStats: () => ({
+        data: { new_today: 0, new_pending: 0, new_resolved_today: 0 },
+        isLoading: false,
+      }),
+      useResolvedTodayRequests: () => ({ data: [], isLoading: false }),
       useInfiniteSchedulingRequests: () => ({
         data: client.getQueryData(queryKey),
       }),
@@ -309,7 +314,9 @@ test("Cancel hides selection controls, clears checked requests and preserves the
   assert.equal(ui.writes.length, 0);
   ui.startSelecting();
   assert.equal(ui.selectedCount(), 0);
-  assert.ok(ui.requestCheckboxes().every((checkbox) => !checkbox.props.checked));
+  assert.ok(
+    ui.requestCheckboxes().every((checkbox) => !checkbox.props.checked),
+  );
   assert.equal(ui.buttons()[0].props.disabled, true);
 });
 
@@ -380,6 +387,7 @@ test("single completion updates only the checked request and clears its selectio
     ["scheduling-requests"],
     ["scheduling-requests-infinite"],
     ["learnerRescheduleRequests"],
+    ["scheduling-request-stats"],
   ]);
   assert.equal(ui.toasts[0].title, "Requests completed");
 });
@@ -394,7 +402,7 @@ test("multiple selected requests complete in one backend update across queue pag
     "in",
     [first.id, second.id],
   ]);
-  assert.equal(ui.invalidations.length, 3);
+  assert.equal(ui.invalidations.length, 4);
   assert.equal(ui.cards().length, 0);
   assert.equal(ui.selectedCount(), 0);
   assert.equal(

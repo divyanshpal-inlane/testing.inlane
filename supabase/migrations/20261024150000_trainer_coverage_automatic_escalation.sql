@@ -1,0 +1,5 @@
+-- Historical version retained as an intentional no-op.
+-- The final implementation has no automatic level advancement, owner delivery,
+-- level settings, staff-recipient notification columns or notification claims.
+-- No cron job, HTTP dispatch, Vault lookup or notification/event write is added.
+-- Normal learner/trainer notification logging is defined by its own migration.

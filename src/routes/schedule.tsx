@@ -235,7 +235,10 @@ export default function Schedule() {
                       <Button
                         variant="link"
                         onClick={() => {
-                          if (lesson.status && lesson.status != "completed") {
+                          if (
+                            lesson.status &&
+                            !["completed", "missed"].includes(lesson.status)
+                          ) {
                             navigate(`/reschedule/${lesson?.lesson?.id}`);
                           } else {
                             alert("Lesson already completed");
@@ -244,7 +247,7 @@ export default function Schedule() {
                         disabled={
                           !lesson ||
                           !lesson.lesson ||
-                          lesson.status === "completed"
+                          ["completed", "missed"].includes(lesson.status ?? "")
                         }
                       >
                         Reschedule

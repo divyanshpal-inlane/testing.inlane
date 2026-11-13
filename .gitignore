@@ -1,5 +1,11 @@
 node_modules
 .DS_Store
+
+# Scratch/recovery working directory - may contain local DB dumps; never commit
+tmp/
+
+# Supabase Studio SQL editor auto-save (local scratch, duplicates real migrations)
+supabase/snippets/
 dist
 dist-ssr
 *.local
