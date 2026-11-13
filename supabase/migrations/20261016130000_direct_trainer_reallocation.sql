@@ -6,6 +6,7 @@ DECLARE
   target record;
   signature regprocedure;
   definition text;
+  guard text;
 BEGIN
   FOR target IN SELECT * FROM (VALUES
     ('public.get_ops_replacement_context(bigint)', $guard$
@@ -21,11 +22,13 @@ BEGIN
     -- Phase 0 is optional on older installations; never add a parallel workflow.
     IF signature IS NULL THEN CONTINUE; END IF;
     definition:=replace(pg_get_functiondef(signature),E'\r\n',E'\n');
-    IF strpos(definition,target.body)>0 THEN
-      IF (length(definition)-length(replace(definition,target.body,'')))/length(target.body)<>1 THEN
+    -- The guard text may arrive with Windows line endings (a pasted file); compare like with like.
+    guard:=replace(target.body,E'\r\n',E'\n');
+    IF strpos(definition,guard)>0 THEN
+      IF (length(definition)-length(replace(definition,guard,'')))/length(guard)<>1 THEN
         RAISE EXCEPTION 'Unexpected duplicate consent guard in %',signature;
       END IF;
-      EXECUTE replace(definition,target.body,'');
+      EXECUTE replace(definition,guard,'');
     ELSIF strpos(definition,'trainer_reallocation_decision')>0 THEN
       RAISE EXCEPTION 'Consent guard differs in %; review before changing it',signature;
     END IF;

@@ -1,3 +1,5 @@
+-- Safe to run on a database that ALREADY has the legacy trainer-reallocation
+-- functions/trigger (they are replaced by these definitions) and on a fresh one.
 -- Map integration. Reuses the LOCAL inspected trainer_reallocation and
 -- trainer_reallocation_event contract. These tables/functions exist locally but
 -- their DDL is absent from repo history. IF NOT EXISTS below only bootstraps that
@@ -48,7 +50,7 @@ CREATE INDEX IF NOT EXISTS trainer_reallocation_event_target_idx ON public.train
 CREATE INDEX IF NOT EXISTS trainer_reallocation_event_case_idx ON public.trainer_reallocation_event(reallocation_id,created_at DESC);
 
 -- Prefer the existing schedule_management permission helper when installed.
-CREATE FUNCTION public.can_reallocate_trainers() RETURNS boolean
+CREATE OR REPLACE FUNCTION public.can_reallocate_trainers() RETURNS boolean
 LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = public AS $$
 DECLARE allowed boolean;
 BEGIN
@@ -290,7 +292,7 @@ GRANT EXECUTE ON FUNCTION public.reassignment_notification_states(uuid[]),
 NOTIFY pgrst, 'reload schema';
 -- END manual reassignment notifications
 
-CREATE FUNCTION public.trainer_coverage_learner(p_id uuid) RETURNS jsonb
+CREATE OR REPLACE FUNCTION public.trainer_coverage_learner(p_id uuid) RETURNS jsonb
 LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = public AS $$
 DECLARE remaining numeric; result jsonb;
 BEGIN
@@ -331,7 +333,7 @@ DO $patch$ BEGIN
   END IF;
 END $patch$;
 
-CREATE FUNCTION public.get_trainer_coverage(p_instructor_id uuid) RETURNS jsonb
+CREATE OR REPLACE FUNCTION public.get_trainer_coverage(p_instructor_id uuid) RETURNS jsonb
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
   SELECT jsonb_build_object(
     'instructor',(to_jsonb(i)-ARRAY['password','phone','email','DL_number'])||jsonb_build_object('unavailability',
@@ -362,7 +364,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public AS $$
   ) FROM "Instructor" i WHERE i.id_instructor=p_instructor_id;
 $$;
 
-CREATE FUNCTION public.get_trainer_reallocation_context(p_schedule_id bigint,p_today date) RETURNS jsonb
+CREATE OR REPLACE FUNCTION public.get_trainer_reallocation_context(p_schedule_id bigint,p_today date) RETURNS jsonb
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = public AS $$
 DECLARE s "Schedule"; payload jsonb; locked boolean:=false;
 BEGIN
@@ -404,7 +406,7 @@ $$;
 -- Service-only: the Edge endpoint revalidates with the existing TS availability
 -- engine. Locks + fresh snapshot comparison close the validation/write gap,
 -- including direct legacy writes. Existing coverage constraints are checked too.
-CREATE FUNCTION public.assign_trainer_slot(p_schedule_id bigint,p_replacement_id uuid,p_date date,p_start time,
+CREATE OR REPLACE FUNCTION public.assign_trainer_slot(p_schedule_id bigint,p_replacement_id uuid,p_date date,p_start time,
   p_end time,p_reason text,p_actor uuid,p_today date,p_fingerprint text) RETURNS jsonb
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = public AS $$
 DECLARE old_row "Schedule"; case_id uuid; event_id uuid; fresh jsonb; why text; enrollment_id uuid;
@@ -492,7 +494,7 @@ $$;
 
 -- Reuse the existing guard if installed; otherwise install a narrowly scoped
 -- guard protecting these SAME cases from legacy-ID and learner double bookings.
-CREATE FUNCTION public.protect_reallocated_slot() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=public AS $$
+CREATE OR REPLACE FUNCTION public.protect_reallocated_slot() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=public AS $$
 BEGIN
   PERFORM pg_advisory_xact_lock(730093001);
   IF coalesce(NEW.status,'') IN ('cancelled','rejected') THEN RETURN NEW; END IF;
@@ -505,7 +507,7 @@ END;
 $$;
 DO $$ BEGIN
   IF NOT EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid='public."Schedule"'::regclass AND tgname='coverage_schedule_guard') THEN
-    CREATE TRIGGER protect_reallocated_slot BEFORE INSERT OR UPDATE OF instructor_id,learner_id,date,start_time,end_time,status ON "Schedule" FOR EACH ROW EXECUTE FUNCTION protect_reallocated_slot();
+    CREATE OR REPLACE TRIGGER protect_reallocated_slot BEFORE INSERT OR UPDATE OF instructor_id,learner_id,date,start_time,end_time,status ON "Schedule" FOR EACH ROW EXECUTE FUNCTION protect_reallocated_slot();
   END IF;
 END $$;
 REVOKE ALL ON FUNCTION public.trainer_coverage_learner(uuid),public.get_trainer_coverage(uuid),public.get_trainer_reallocation_context(bigint,date),

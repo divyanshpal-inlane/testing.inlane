@@ -71,11 +71,13 @@ CREATE FUNCTION public.schedule_blocks_instructor(p_status text) RETURNS boolean
 LANGUAGE sql IMMUTABLE AS $$ SELECT coalesce(p_status,'') NOT IN ('cancelled','rejected','missed') $$;
 
 -- Preserve every actually installed legacy status in addition to known writers.
+-- 'tentative' is handled by the live change_booking_slot RPC, so it stays writable even
+-- when no row currently carries it.
 -- NOT VALID leaves old data intact while enforcing the contract on new writes.
 DO $$ DECLARE values_sql text; BEGIN
  SELECT string_agg(quote_literal(status),',' ORDER BY status) INTO values_sql FROM (
    SELECT DISTINCT status FROM "Schedule" WHERE status IS NOT NULL
-   UNION SELECT unnest(ARRAY['booked','ongoing','completed','cancelled','rejected','missed','hold','paused','pending_payment','topup','reschedule_requested','confirmed','active'])
+   UNION SELECT unnest(ARRAY['booked','ongoing','completed','cancelled','rejected','missed','hold','paused','pending_payment','topup','reschedule_requested','confirmed','active','tentative'])
  ) s;
  EXECUTE 'ALTER TABLE public."Schedule" ADD CONSTRAINT schedule_status_phase0_check CHECK (status IS NULL OR status IN ('||values_sql||')) NOT VALID';
  ALTER TABLE public."Schedule" ADD CONSTRAINT schedule_interval_phase0_check CHECK (
@@ -172,7 +174,7 @@ CREATE TABLE public.schedule_change_event (
 );
 -- New explicit no-show reports snapshot the class/instructor at report time.
 -- Legacy reports remain NULL: current assignment is not proof of old fault.
-ALTER TABLE public.schedule_no_show ADD COLUMN class_snapshot jsonb;
+ALTER TABLE public.schedule_no_show ADD COLUMN IF NOT EXISTS class_snapshot jsonb;
 CREATE FUNCTION public.phase0_no_show_snapshot() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=public AS $$
 BEGIN
  PERFORM pg_advisory_xact_lock(730093001);
