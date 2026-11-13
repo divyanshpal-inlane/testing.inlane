@@ -21,6 +21,10 @@ export interface PaymentRow extends PaymentTraceRow {
   paid_on?: string | null;
   proof_path?: string | null;
   recorded_by?: string | null;
+  // Phone of the staff Admin/User account that recorded it, resolved
+  // server-side (migration 20261107000000_manual_payment_recorder_account.sql).
+  // Absent on payments recorded before that migration.
+  recorded_by_phone?: string | null;
   manual_note?: string | null;
 }
 
@@ -40,7 +44,7 @@ export interface LinkRow {
 // the Payment ID and the service it paid for. Reads degrade step by step so the
 // frontend can deploy before the migrations.
 const MANUAL_COLUMNS =
-  "id, reference_id, status, amount, created_at, payment_type, enrollment_id, source, method, utr, paid_on, proof_path, recorded_by, manual_note";
+  "id, reference_id, status, amount, created_at, payment_type, enrollment_id, source, method, utr, paid_on, proof_path, recorded_by, recorded_by_phone, manual_note";
 const FULL_COLUMNS =
   "id, reference_id, status, amount, created_at, payment_type, enrollment_id";
 const BASIC_COLUMNS = "id, status, amount, created_at, payment_type";
@@ -120,6 +124,24 @@ const METHOD_LABELS: Record<string, string> = {
   other: "Other",
 };
 
+/** Last 10 digits, spaced as "98765 43210" so a staff phone reads easily. */
+const fmtPhone = (raw: string | null | undefined) => {
+  const digits = (raw ?? "").replace(/\D/g, "").slice(-10);
+  return digits.length === 10
+    ? `${digits.slice(0, 5)} ${digits.slice(5)}`
+    : raw || "";
+};
+
+/** Colour for a payment's status chip — display only, mirrors the order chip. */
+const statusChipClass = (status: string | null | undefined) => {
+  if (status === "completed" || status === "upgraded")
+    return "bg-green-100 text-green-800";
+  if (status === "pending") return "bg-amber-100 text-amber-800";
+  if (status === "failed" || status === "cancelled")
+    return "bg-red-50 text-red-700";
+  return "bg-muted text-foreground";
+};
+
 /** How a manually recorded payment was received, who entered it, and its proof. */
 function ManualPaymentDetails({ payment: p }: { payment: PaymentRow }) {
   const [opening, setOpening] = useState(false);
@@ -137,7 +159,7 @@ function ManualPaymentDetails({ payment: p }: { payment: PaymentRow }) {
     }
   };
   return (
-    <div className="mt-1 space-y-0.5 text-muted-foreground">
+    <div className="space-y-0.5 text-muted-foreground">
       <div>
         <span className="rounded bg-amber-100 px-1.5 text-amber-800">
           Manual
@@ -146,7 +168,17 @@ function ManualPaymentDetails({ payment: p }: { payment: PaymentRow }) {
         {p.utr ? ` · UTR ${p.utr}` : ""}
         {p.paid_on ? ` · received ${fmtDate(p.paid_on)}` : ""}
       </div>
-      {p.recorded_by && <div>Entered by {p.recorded_by}</div>}
+      {(p.recorded_by || p.recorded_by_phone) && (
+        <div>
+          Entered by{" "}
+          {p.recorded_by ? (
+            <span className="font-medium text-foreground">{p.recorded_by}</span>
+          ) : (
+            "an unnamed staff account"
+          )}
+          {p.recorded_by_phone ? ` · ${fmtPhone(p.recorded_by_phone)}` : ""}
+        </div>
+      )}
       {p.manual_note && <div>Note: {p.manual_note}</div>}
       {p.proof_path && (
         <button
@@ -163,22 +195,38 @@ function ManualPaymentDetails({ payment: p }: { payment: PaymentRow }) {
   );
 }
 
-/** One payment: its Payment ID (click to copy), amount, status and date. */
+/**
+ * One payment: Payment ID / amount / status / date up top (the fields
+ * someone scans first), then course + manual-entry detail (method, who
+ * recorded it, proof) below a subtle divider — secondary, not equally
+ * prominent with the metadata row above it.
+ */
 export function PaymentItem({ payment: p }: { payment: PaymentRow }) {
+  const hasExtra = Boolean(p.payment_type) || p.source === "manual";
   return (
-    <li className="rounded border p-2 text-xs">
-      <div className="flex flex-wrap items-center gap-2">
+    <li className="rounded-lg border bg-muted/20 p-2 text-xs">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
         <CopyableId value={displayPaymentId(p)} />
-        <span className="font-medium">
+        <span className="font-semibold text-foreground">
           ₹{Number(p.amount ?? 0).toLocaleString("en-IN")}
         </span>
-        <span className="rounded bg-muted px-1.5">{p.status}</span>
-        <span className="text-muted-foreground">{fmtDate(p.created_at)}</span>
+        <span
+          className={`rounded px-1.5 py-0.5 font-medium ${statusChipClass(p.status)}`}
+        >
+          {p.status}
+        </span>
+        <span className="ml-auto text-muted-foreground">
+          {fmtDate(p.created_at)}
+        </span>
       </div>
-      {p.payment_type && (
-        <div className="mt-1 text-muted-foreground">{p.payment_type}</div>
+      {hasExtra && (
+        <div className="mt-1.5 space-y-1 border-t border-dashed pt-1.5">
+          {p.payment_type && (
+            <div className="text-muted-foreground">{p.payment_type}</div>
+          )}
+          {p.source === "manual" && <ManualPaymentDetails payment={p} />}
+        </div>
       )}
-      {p.source === "manual" && <ManualPaymentDetails payment={p} />}
     </li>
   );
 }

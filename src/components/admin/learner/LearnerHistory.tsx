@@ -165,18 +165,18 @@ function OrderPayLink({
     }
   };
   return (
-    <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+    <div className="order-actions mt-2 flex flex-wrap items-center gap-1.5">
       <Button
         size="sm"
-        className="h-7 px-2 text-xs"
+        className="h-auto min-h-7 flex-1 basis-[9rem] whitespace-normal px-2 py-1 text-center text-xs leading-snug"
         disabled={busy !== null}
         onClick={() => void send()}
         data-testid={`order-send-link-${order.id}`}
       >
         {busy === "send" ? (
-          <RefreshCcw size={12} className="mr-1 animate-spin" />
+          <RefreshCcw size={12} className="mr-1 shrink-0 animate-spin" />
         ) : (
-          <Send size={12} className="mr-1" />
+          <Send size={12} className="mr-1 shrink-0" />
         )}
         Send payment link · {rupees(link.amount)}
       </Button>
@@ -194,16 +194,16 @@ function OrderPayLink({
       <Button
         size="sm"
         variant="outline"
-        className="h-7 px-2 text-xs"
+        className="h-auto min-h-7 flex-1 basis-[9rem] whitespace-normal px-2 py-1 text-center text-xs leading-snug"
         disabled={busy !== null}
         onClick={() => setManualOpen(true)}
         title="The customer paid cash / UPI / bank transfer outside the link"
         data-testid={`order-manual-payment-${order.id}`}
       >
-        <Banknote size={12} className="mr-1" />
+        <Banknote size={12} className="mr-1 shrink-0" />
         Record manual payment
       </Button>
-      <span className="text-[10px] text-muted-foreground">
+      <span className="w-full text-[10px] text-muted-foreground sm:w-auto">
         {second ? "2nd instalment due" : "Due"}
       </span>
       <ManualPaymentDialog
@@ -284,18 +284,24 @@ export function LearnerHistory({
 
   return (
     <div className="space-y-3 text-xs">
-      {/* Summary */}
-      <div className="grid grid-cols-3 gap-2">
-        <div className="rounded-md border bg-muted/40 p-2 text-center">
-          <div className="text-base font-semibold">{orders.length}</div>
+      {/* Summary: auto-fit so 3 cards share a row whenever there is room for
+          them (desktop, tablet, most phones) and only drop to a 2-col + 1
+          wrap on a panel narrow enough that 3 would truncate the numbers. */}
+      <div className="grid grid-cols-[repeat(auto-fit,minmax(84px,1fr))] gap-1.5">
+        <div className="min-w-0 rounded-md border bg-muted/40 px-2 py-1.5 text-center">
+          <div className="break-words text-sm font-semibold leading-tight sm:text-base">
+            {orders.length}
+          </div>
           <div className="text-[10px] text-muted-foreground">Orders</div>
         </div>
-        <div className="rounded-md border bg-muted/40 p-2 text-center">
-          <div className="text-base font-semibold">{rupees(paidTotal)}</div>
+        <div className="min-w-0 rounded-md border bg-muted/40 px-2 py-1.5 text-center">
+          <div className="break-words text-sm font-semibold leading-tight sm:text-base">
+            {rupees(paidTotal)}
+          </div>
           <div className="text-[10px] text-muted-foreground">Paid</div>
         </div>
-        <div className="rounded-md border bg-muted/40 p-2 text-center">
-          <div className="text-base font-semibold">
+        <div className="min-w-0 rounded-md border bg-muted/40 px-2 py-1.5 text-center">
+          <div className="break-words text-sm font-semibold leading-tight sm:text-base">
             {rupees(Math.max(0, orderTotal - paidTotal))}
           </div>
           <div className="text-[10px] text-muted-foreground">Outstanding</div>
@@ -304,7 +310,7 @@ export function LearnerHistory({
 
       {/* Orders */}
       <section>
-        <h4 className="mb-1.5 flex items-center gap-1 font-semibold">
+        <h4 className="mb-1.5 flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
           <ReceiptText size={13} /> Orders
         </h4>
         {orders.length === 0 ? (
@@ -316,13 +322,16 @@ export function LearnerHistory({
               const bookable = e.case_type !== "rto_only";
               const hours = e.progress?.total_hours ?? e.Courses?.duration;
               return (
-                <li key={e.id} className="rounded-md border p-2">
-                  <div className="flex items-start justify-between gap-2">
+                <li
+                  key={e.id}
+                  className="rounded-lg border bg-card p-2.5 shadow-sm"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-x-2 gap-y-1">
                     <div className="min-w-0">
-                      <div className="truncate font-medium">
+                      <div className="break-words font-medium leading-snug">
                         {serviceLabel(e)}
                       </div>
-                      <div className="text-muted-foreground">
+                      <div className="mt-0.5 text-muted-foreground">
                         {fmtDate((e as { created_at?: string }).created_at)}
                         {e.amount ? ` · ${rupees(e.amount)}` : ""}
                         {hours ? ` · ${hours} classes` : ""}
@@ -353,7 +362,7 @@ export function LearnerHistory({
                             <Button
                               size="sm"
                               variant="outline"
-                              className="mt-1.5 h-7 px-2 text-xs"
+                              className="mt-2 h-7 px-2 text-xs"
                               onClick={() =>
                                 onBookClasses({
                                   learnerId: learner.id,
@@ -377,7 +386,7 @@ export function LearnerHistory({
                       }
                       return (
                         <>
-                          <p className="mt-1.5 text-muted-foreground">
+                          <p className="mt-2 text-muted-foreground">
                             {booked.total} class
                             {booked.total === 1 ? "" : "es"} booked
                             {hours ? ` of ${hours}` : ""}
@@ -392,7 +401,7 @@ export function LearnerHistory({
                             <Button
                               size="sm"
                               variant="outline"
-                              className="mt-1.5 h-7 px-2 text-xs"
+                              className="mt-2 h-7 px-2 text-xs"
                               onClick={() => onEditSlots(booked.tentative)}
                             >
                               <Pencil size={12} className="mr-1" />
@@ -418,8 +427,10 @@ export function LearnerHistory({
       </section>
 
       {/* Payments */}
-      <section>
-        <h4 className="mb-1.5 font-semibold">Payments</h4>
+      <section className="border-t pt-2.5">
+        <h4 className="mb-1.5 flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+          <Banknote size={13} /> Payments
+        </h4>
         {pays.length === 0 ? (
           <p className="text-muted-foreground">No payments yet.</p>
         ) : (
@@ -433,8 +444,10 @@ export function LearnerHistory({
 
       {/* Links */}
       {linkList.length > 0 && (
-        <section>
-          <h4 className="mb-1.5 font-semibold">Payment links sent</h4>
+        <section className="border-t pt-2.5">
+          <h4 className="mb-1.5 flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+            <Send size={13} /> Payment links sent
+          </h4>
           <ul className="space-y-1">
             {linkList.slice(0, 8).map((l) => (
               <li key={l.id} className="flex flex-wrap items-center gap-1.5">

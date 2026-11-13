@@ -90,7 +90,7 @@ export function HalfPaidTracker() {
             name,
             duration
           ),
-          payment (
+          payment!enrollment_payment_id_fkey (
             id,
             amount,
             status,

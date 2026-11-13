@@ -15,6 +15,33 @@ type ExistingSchedule = {
   isTentative: boolean | null;
 };
 
+// The admin queue is newest-first. Collapse only identical pending reschedule
+// lesson sets for display; retain every stored row and distinct/overlapping set.
+export function uniqueRescheduleQueueRequests<
+  T extends QueueRequest & { status: string },
+>(requests: T[]): T[] {
+  const seen = new Set<string>();
+  return requests.filter((request) => {
+    // QueueRequest.lesson_ids is nullable in this codebase.
+    const lessonIds = request.lesson_ids ?? [];
+    if (
+      request.type !== "reschedule" ||
+      request.status !== "pending" ||
+      !request.learner_id ||
+      lessonIds.length === 0
+    ) {
+      return true;
+    }
+    const key = JSON.stringify([
+      request.learner_id,
+      [...new Set(lessonIds)].sort(),
+    ]);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
 // Allow the original payment-webhook race, but never fulfill another enrollment
 // or an unrelated lesson. Keep ambiguous/partial requests visible for review.
 const FULFILL_BACKDATE_MS = 24 * 60 * 60 * 1000;

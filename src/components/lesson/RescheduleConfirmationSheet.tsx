@@ -2,6 +2,7 @@
 import { format } from "date-fns";
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -106,6 +107,19 @@ export default function RescheduleConfirmationSheet({
         })
         .select()
         .single();
+
+      if (
+        rescheduleError?.code === "23505" &&
+        rescheduleError.message ===
+          "An active reschedule request already exists for a selected lesson"
+      ) {
+        toast.info("Reschedule request already received", {
+          description:
+            "You already have an active request for this lesson. No additional reschedule request was created.",
+        });
+        setIsLoading(false);
+        return;
+      }
 
       if (rescheduleError) throw rescheduleError;
 

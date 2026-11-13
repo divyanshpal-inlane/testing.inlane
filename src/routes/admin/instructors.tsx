@@ -73,6 +73,7 @@ import {
 } from "react-router-dom";
 
 import { SearchInstructorScheduleInfo } from "@/components/admin/InstructorScheduleInfo";
+import { ReviewInstructorCard } from "@/components/admin/ReviewInstructorCard";
 import { SendSlotsWhatsApp } from "@/components/admin/sales-dashboard/SendSlotsWhatsApp";
 import { CalendarImport } from "@/components/instructor/CalendarImport";
 import type { ZoneCoordinate } from "@/components/instructor-zones/types";
@@ -115,6 +116,7 @@ import {
 import { usePhoneVisibility } from "@/context/phone-visibility-context";
 import { useAdminImportedCalendar } from "@/hooks/useAdminImportedCalendar";
 import { fetchInstructorModuleSchedules } from "@/lib/admin-schedules";
+import { describeCratioLookupFailure } from "@/lib/cratioLookupError";
 import { istTodayISO, normalizePhone } from "@/lib/sales-dashboard/validation";
 import {
   deleteZoneById,
@@ -125,6 +127,8 @@ import {
 import { supabase } from "@/lib/supabaseClient";
 import { cn } from "@/lib/utils";
 import { useCurrentAdmin } from "@/queries/adminPermissions";
+import { checkInstructorAvailability } from "@/queries/instructor";
+import { useReviewInstructors } from "@/queries/instructorReview";
 import { useCurrentUser } from "@/queries/userManagement";
 import { SlotConfig } from "@/types/schedule";
 import { googleMapsLoader } from "@/utils/googleMaps";
@@ -825,6 +829,61 @@ const AddressAutocomplete = memo(
 
 export default function InstructorsManagement() {
   const navigate = useNavigate();
+
+  // Review stage filter state - must be defined before useMemo
+  const [reviewStageFilter, setReviewStageFilter] = useState<
+    "all" | "stage1_documents" | "stage2_pedal_video"
+  >("all");
+
+  // Map frontend stage filter to backend API parameter
+  const apiStageParam =
+    reviewStageFilter === "all"
+      ? "all"
+      : reviewStageFilter === "stage1_documents"
+        ? "documents"
+        : "pedal_videos";
+
+  // DEBUG: Check token before calling hook
+  useEffect(() => {
+    const token = localStorage.getItem("go_access_token");
+    console.log(
+      "[INSTRUCTORS] DEBUG - go_access_token in localStorage:",
+      !!token,
+    );
+    if (token) {
+      console.log("[INSTRUCTORS] DEBUG - Token length:", token.length);
+    } else {
+      console.log(
+        "[INSTRUCTORS] DEBUG - ALL localStorage keys:",
+        Object.keys(localStorage),
+      );
+    }
+  }, []);
+
+  // Fetch review instructors from backend API
+  const {
+    data: reviewResponse,
+    isLoading: reviewLoading,
+    error: reviewError,
+  } = useReviewInstructors(
+    apiStageParam as "all" | "documents" | "pedal_videos",
+  );
+
+  // Extract instructors and counts from API response
+  const reviewInstructors = reviewResponse?.instructors || [];
+  const reviewCounts = reviewResponse?.counts || {
+    all: 0,
+    documents: 0,
+    pedal_videos: 0,
+  };
+
+  // Use counts directly from API response
+  const reviewCount = reviewCounts.all;
+  const stage1Count = reviewCounts.documents;
+  const stage2Count = reviewCounts.pedal_videos;
+
+  // Review instructors are already filtered by backend based on stage parameter
+  const filteredReviewInstructors = reviewInstructors;
   const [searchParams, setSearchParams] = useSearchParams();
 
   // Keep list filters in the route so returning from a schedule restores them.
@@ -970,6 +1029,37 @@ export default function InstructorsManagement() {
       });
     },
   });
+
+  // Review filter toggle
+  const [showReviewFilter, setShowReviewFilter] = useState(false);
+
+  // Check URL for tab=review parameter on component mount
+  useEffect(() => {
+    const tabParam = searchParams.get("tab");
+    if (tabParam === "review") {
+      setShowReviewFilter(true);
+      updateListFilter("status", "");
+      setReviewStageFilter("all");
+    }
+  }, [searchParams]);
+
+  // Handle Review tab click - mutually exclusive with status filters
+  const handleReviewFilterClick = () => {
+    if (showReviewFilter) {
+      // If already on Review tab, turn it off
+      setShowReviewFilter(false);
+    } else {
+      // If not on Review tab, turn it on and clear status filters
+      setShowReviewFilter(true);
+      updateListFilter("status", "");
+      setReviewStageFilter("all");
+    }
+  };
+
+  // Handle status filter selection
+  const handleStatusFilterClick = (status: InstructorStatusFilter) => {
+    selectStatusFilter(status);
+  };
 
   const [returnState] = useState(() =>
     instructorListReturnState?.statusFilter === statusFilter &&
@@ -1402,12 +1492,7 @@ export default function InstructorsManagement() {
       latitude: instructor.latitude || null,
       longitude: instructor.longitude || null,
       car_fuel_type: instructor.car_fuel_type as
-        | "petrol"
-        | "diesel"
-        | "ev"
-        | "cng"
-        | "lpg"
-        | null,
+        "petrol" | "diesel" | "ev" | "cng" | "lpg" | null,
       unavailability: instructor.unavailability || [],
       serviceZone: null,
       serviceZoneId: null,
@@ -1588,6 +1673,8 @@ export default function InstructorsManagement() {
           return (
             <div
               key={s.value}
+              type="button"
+              onClick={() => handleStatusFilterClick(s.value)}
               className={cn(
                 "inline-flex items-center overflow-hidden rounded-full border text-sm transition-colors",
                 selected
@@ -1623,14 +1710,156 @@ export default function InstructorsManagement() {
         })}
         <button
           type="button"
-          onClick={clearStatusFilter}
-          className="flex items-center gap-1 text-sm text-muted-foreground underline-offset-2 hover:underline"
+          onClick={handleReviewFilterClick}
+          className={cn(
+            "flex items-center gap-2 rounded-full border px-3 py-1 text-sm transition-colors",
+            showReviewFilter
+              ? "border-purple-500 bg-purple-50 font-semibold text-purple-700"
+              : "border-input bg-white text-muted-foreground hover:bg-muted",
+          )}
         >
-          <X className="h-3.5 w-3.5" />
-          Clear filter
+          <span
+            className={cn(
+              "h-2 w-2 rounded-full",
+              showReviewFilter ? "bg-purple-500" : "bg-purple-500",
+            )}
+          />
+          Review
+          <span
+            className={cn(
+              "rounded-full px-1.5 text-xs font-semibold",
+              showReviewFilter
+                ? "bg-white text-purple-700"
+                : "bg-muted text-muted-foreground",
+            )}
+          >
+            {reviewCount}
+          </span>
         </button>
+        {statusFilter !== "all" && (
+          <button
+            type="button"
+            onClick={clearStatusFilter}
+            className="flex items-center gap-1 text-sm text-muted-foreground underline-offset-2 hover:underline"
+          >
+            <X className="h-3.5 w-3.5" />
+            Clear filter
+          </button>
+        )}
       </div>
-      {isInstructorListLoading ? (
+
+      {/* Review stage filter tabs - Show when Review tab is selected */}
+      {showReviewFilter && (
+        <div className="flex flex-wrap gap-2 border-t bg-white px-6 py-4">
+          <button
+            type="button"
+            onClick={() => setReviewStageFilter("all")}
+            className={cn(
+              "flex items-center gap-2 rounded-full border px-3 py-1 text-sm font-medium transition-colors",
+              reviewStageFilter === "all"
+                ? "border-purple-500 bg-white text-gray-900"
+                : "hover:bg-gray-150 border-gray-300 bg-gray-100 text-gray-600",
+            )}
+          >
+            All
+            <span
+              className={cn(
+                "rounded-full px-1.5 text-xs font-semibold",
+                reviewStageFilter === "all"
+                  ? "bg-gray-200 text-gray-700"
+                  : "bg-gray-200 text-gray-700",
+              )}
+            >
+              {reviewCount}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setReviewStageFilter("stage1_documents")}
+            className={cn(
+              "flex items-center gap-2 rounded-full border px-3 py-1 text-sm font-medium transition-colors",
+              reviewStageFilter === "stage1_documents"
+                ? "border-purple-500 bg-white text-gray-900"
+                : "hover:bg-gray-150 border-gray-300 bg-gray-100 text-gray-600",
+            )}
+          >
+            Stage 1 · Documents
+            <span
+              className={cn(
+                "rounded-full px-1.5 text-xs font-semibold",
+                reviewStageFilter === "stage1_documents"
+                  ? "bg-gray-200 text-gray-700"
+                  : "bg-gray-200 text-gray-700",
+              )}
+            >
+              {stage1Count}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setReviewStageFilter("stage2_pedal_video")}
+            className={cn(
+              "flex items-center gap-2 rounded-full border px-3 py-1 text-sm font-medium transition-colors",
+              reviewStageFilter === "stage2_pedal_video"
+                ? "border-purple-500 bg-white text-gray-900"
+                : "hover:bg-gray-150 border-gray-300 bg-gray-100 text-gray-600",
+            )}
+          >
+            Stage 2 · Pedal video
+            <span
+              className={cn(
+                "rounded-full px-1.5 text-xs font-semibold",
+                reviewStageFilter === "stage2_pedal_video"
+                  ? "bg-gray-200 text-gray-700"
+                  : "bg-gray-200 text-gray-700",
+              )}
+            >
+              {stage2Count}
+            </span>
+          </button>
+        </div>
+      )}
+
+      {/* Show review instructors when Review tab is selected, otherwise show status-filtered instructors */}
+      {showReviewFilter ? (
+        // Review tab selected - show review instructor cards
+        reviewLoading ? (
+          <div className="flex h-64 items-center justify-center">
+            <div className="text-center">
+              <div className="mx-auto mb-2 h-8 w-8 animate-spin rounded-full border-4 border-primary border-t-transparent"></div>
+              <p className="text-gray-500">Loading review data...</p>
+            </div>
+          </div>
+        ) : reviewError ? (
+          <div className="flex h-64 items-center justify-center">
+            <div className="text-center">
+              <AlertCircle className="mx-auto mb-2 h-8 w-8 text-red-500" />
+              <p className="font-semibold text-red-600">
+                Error loading review data
+              </p>
+              <p className="text-sm text-gray-500">
+                {(reviewError as Error).message}
+              </p>
+            </div>
+          </div>
+        ) : filteredReviewInstructors &&
+          filteredReviewInstructors.length > 0 ? (
+          <div className="grid grid-cols-1 gap-6 px-6 py-4 md:grid-cols-2 lg:grid-cols-3">
+            {filteredReviewInstructors.map((reviewInstructor) => (
+              <ReviewInstructorCard
+                key={reviewInstructor.id}
+                instructor={reviewInstructor}
+              />
+            ))}
+          </div>
+        ) : (
+          <div className="flex h-64 items-center justify-center">
+            <p className="text-gray-500">No instructors in review</p>
+          </div>
+        )
+      ) : isInstructorListLoading ? (
         <div className="flex h-64 items-center justify-center">
           <div className="h-8 w-8 animate-spin rounded-full border-4 border-primary border-t-transparent">
             <ChevronsUpDown> </ChevronsUpDown>
@@ -2117,12 +2346,7 @@ export default function InstructorsManagement() {
                   onValueChange={(value) =>
                     handleCarFuelChange(
                       value as
-                        | "petrol"
-                        | "diesel"
-                        | "ev"
-                        | "cng"
-                        | "lpg"
-                        | null,
+                        "petrol" | "diesel" | "ev" | "cng" | "lpg" | null,
                     )
                   }
                 >
@@ -4726,40 +4950,15 @@ export const AddTentativeSchedule = ({
         });
         return;
       }
-      if (result.error) {
-        toast({
-          title: "CRM lookup failed",
-          description:
-            "Could not fetch the lead from the CRM. Enter the details manually.",
-          variant: "destructive",
-        });
-        return;
-      }
-      if (result.code === "CRM_LOOKUP_LEAD_ID_UNAVAILABLE") {
-        toast({
-          title: "Lead ID search not available yet",
-          description:
-            "The CRM does not expose Lead ID yet. Switch to the E-mail tab and enter the customer's e-mail.",
-          variant: "destructive",
-        });
-        return;
-      }
-      if (result.code === "CRM_LOOKUP_USE_EMAIL") {
-        toast({
-          title: "Enter a valid e-mail",
-          description: "That doesn't look like an e-mail address.",
-          variant: "destructive",
-        });
-        return;
-      }
+      // A `code` means the lookup FAILED (rate limited, daily quota,
+      // timeout, CRM error, ...) -- not that the lead is missing. Show which
+      // one it was instead of always claiming "not found".
       const customer = result.customer;
-      if (!result.found || !customer) {
+      if (result.code || !result.found || !customer) {
+        const failure = describeCratioLookupFailure(result.code, id, lookupBy);
         toast({
-          title: "Lead not found",
-          description:
-            lookupBy === "email"
-              ? `No Cratio lead has the e-mail ${id}. If the lead has no e-mail in Cratio, add one to the lead there first.`
-              : `No CRM lead matched ${id}.`,
+          title: failure.title,
+          description: failure.message,
           variant: "destructive",
         });
         return;
@@ -5473,40 +5672,15 @@ export const EditTentativeSchedule = ({
         });
         return;
       }
-      if (result.error) {
-        toast({
-          title: "CRM lookup failed",
-          description:
-            "Could not fetch the lead from the CRM. Enter the details manually.",
-          variant: "destructive",
-        });
-        return;
-      }
-      if (result.code === "CRM_LOOKUP_LEAD_ID_UNAVAILABLE") {
-        toast({
-          title: "Lead ID search not available yet",
-          description:
-            "The CRM does not expose Lead ID yet. Switch to the E-mail tab and enter the customer's e-mail.",
-          variant: "destructive",
-        });
-        return;
-      }
-      if (result.code === "CRM_LOOKUP_USE_EMAIL") {
-        toast({
-          title: "Enter a valid e-mail",
-          description: "That doesn't look like an e-mail address.",
-          variant: "destructive",
-        });
-        return;
-      }
+      // A `code` means the lookup FAILED (rate limited, daily quota,
+      // timeout, CRM error, ...) -- not that the lead is missing. Show which
+      // one it was instead of always claiming "not found".
       const customer = result.customer;
-      if (!result.found || !customer) {
+      if (result.code || !result.found || !customer) {
+        const failure = describeCratioLookupFailure(result.code, id, lookupBy);
         toast({
-          title: "Lead not found",
-          description:
-            lookupBy === "email"
-              ? `No Cratio lead has the e-mail ${id}. If the lead has no e-mail in Cratio, add one to the lead there first.`
-              : `No CRM lead matched ${id}.`,
+          title: failure.title,
+          description: failure.message,
           variant: "destructive",
         });
         return;

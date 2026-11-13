@@ -1,5 +1,6 @@
 import "@/components/admin/sales-dashboard/sales-dashboard.css";
 
+import { useQuery } from "@tanstack/react-query";
 import {
   ChevronLeft,
   ChevronRight,
@@ -103,6 +104,10 @@ import {
   normalizePhone,
   timeToMinutes,
 } from "@/lib/sales-dashboard/validation";
+import type {
+  WhatsAppSlot,
+  WhatsAppTarget,
+} from "@/lib/sales-dashboard/whatsappSlots";
 import type { InstructorWorkingHours } from "@/lib/sales-dashboard/workingHours";
 import { inferInstructorWorkingHours } from "@/lib/sales-dashboard/workingHours";
 import type { DbZone } from "@/lib/sales-dashboard/zones-db";
@@ -216,6 +221,11 @@ interface SlotInfo {
   // Schedule row id of a tentative hold, so "Send Tentative Slots on WhatsApp"
   // can tell the server which booking to message (the phone stays server-side).
   scheduleId?: number;
+  // batch_id every row of a multi-class tentative booking was saved with
+  // (present on bookings made since batch_id existed). Lets "Send Tentative
+  // Slots on WhatsApp" message EVERY class in the booking, not just whichever
+  // ones happen to be in the currently loaded/expanded part of the calendar.
+  batchId?: string;
 }
 
 type SortKey = "distance" | "freeDesc" | "freeAsc" | "alpha";
@@ -1142,6 +1152,95 @@ function AvailabilityGridInner(props: GridProps) {
 
 const AvailabilityGrid = memo(AvailabilityGridInner);
 
+/**
+ * "Send Tentative Slots on WhatsApp" for a tentative hold clicked on the
+ * calendar. Every class saved together in one booking shares a `batch_id`
+ * (tentative_details.batch_id); when it is present this fetches EVERY
+ * upcoming tentative row of that batch directly from the database, so the
+ * message lists every class the customer booked -- not just whichever ones
+ * happen to be sitting in the currently loaded/expanded part of the on-screen
+ * calendar (which is what the old sibling-scan over `blocksIndex` was limited
+ * to: a different instructor row or a date outside the visible range meant
+ * those classes were silently left out).
+ *
+ * `target={{ batchId }}` also matches exactly how the "Booking saved" flow
+ * already sends its WhatsApp message elsewhere in this file -- not a new
+ * code path, just reusing the one proven to list every class in a batch.
+ *
+ * Falls back to the old phone-based sibling scan only for bookings made
+ * before batch_id existed (no batch_id saved on the row).
+ */
+function TentativeWhatsAppSection({
+  batchId,
+  fallbackSlots,
+  fallbackScheduleIds,
+  customerName,
+  hasPhone,
+  today,
+  reactKey,
+}: {
+  batchId?: string;
+  /** Phone-matched siblings from the visible calendar, for bookings with no batch_id. */
+  fallbackSlots: WhatsAppSlot[];
+  /** Their Schedule ids, same order as fallbackSlots, for bookings with no batch_id. */
+  fallbackScheduleIds: number[];
+  customerName: string;
+  hasPhone: boolean;
+  /** Local YYYY-MM-DD, so the preview only lists classes still ahead. */
+  today: string;
+  reactKey: string;
+}) {
+  const batchQuery = useQuery({
+    queryKey: ["tentative-batch-slots", batchId],
+    enabled: Boolean(batchId),
+    staleTime: 15_000,
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from("Schedule" as never)
+        .select("id, date, start_time, end_time, isTentative")
+        .eq("tentative_details->>batch_id", batchId as string)
+        .limit(50);
+      if (error) throw error;
+      return (data ?? []) as unknown as {
+        id: number;
+        date: string;
+        start_time: string;
+        end_time: string;
+        isTentative: boolean | null;
+      }[];
+    },
+  });
+
+  const batchSlots: WhatsAppSlot[] = (batchQuery.data ?? [])
+    .filter((r) => r.isTentative && r.date >= today)
+    .map((r) => ({
+      date: r.date,
+      startTime: r.start_time.slice(0, 5),
+      endTime: r.end_time.slice(0, 5),
+    }));
+
+  // Prefer the batch's full list whenever one was found; only fall back (to
+  // the phone-scanned siblings, or the single clicked slot) when there is no
+  // batch_id at all, or the batch query hasn't found any upcoming tentative
+  // rows for it (shouldn't happen for a real tentative row, but never worse
+  // than the old single-slot behaviour).
+  const useBatch = Boolean(batchId) && batchSlots.length > 0;
+  const slots: WhatsAppSlot[] = useBatch ? batchSlots : fallbackSlots;
+  const target: WhatsAppTarget = useBatch
+    ? { batchId: batchId as string }
+    : { scheduleIds: fallbackScheduleIds };
+
+  return (
+    <SendSlotsWhatsApp
+      key={reactKey}
+      customerName={customerName}
+      slots={slots}
+      target={target}
+      hasPhone={hasPhone}
+    />
+  );
+}
+
 export default function SalesDashboard() {
   const {
     phase,
@@ -1291,6 +1390,14 @@ export default function SalesDashboard() {
   // True while Sales has clicked "+ Add another class" and is picking
   // the next slot for the SAME in-progress batch.
   const [addingSlotMode, setAddingSlotMode] = useState(false);
+  // Continuous ("toggle") add mode: when on, each free cell click appends
+  // another class and the grid STAYS armed, so Sales can add several classes in
+  // a row without re-clicking the toggle. Turned off by clicking the toggle
+  // again, cancelling, or when the order runs out of classes.
+  const [keepAdding, setKeepAdding] = useState(false);
+  useEffect(() => {
+    if (!addingSlotMode) setKeepAdding(false);
+  }, [addingSlotMode]);
   // Set (together with addingSlotMode) when Sales clicks "Change slot" on a
   // conflicting class: the next clicked free slot REPLACES that row of
   // pendingSlots instead of being appended. Cleared whenever the picking mode
@@ -1761,6 +1868,13 @@ export default function SalesDashboard() {
   // handleSlotSelect appends the next clicked free slot to
   // pendingSlots and reopens the modal.
   const handleAddAnotherSlot = useCallback(() => {
+    // Toggle: a second click turns continuous add mode off.
+    if (addingSlotMode) {
+      setAddingSlotMode(false);
+      setKeepAdding(false);
+      return;
+    }
+    setKeepAdding(true);
     setAddingSlotMode(true);
     // `tentativeModalOpen` is deliberately LEFT TRUE. This used to close the
     // form, which was fine when the form was a floating dialog over the grid:
@@ -1779,7 +1893,7 @@ export default function SalesDashboard() {
     // already-open row: expandRow only opens, so it can be called
     // unconditionally.
     if (lockedInstructorId) expandRow(lockedInstructorId);
-  }, [expandRow, lockedInstructorId]);
+  }, [addingSlotMode, expandRow, lockedInstructorId]);
 
   // "Change slot" on a conflicting class: same hide-the-modal / pick-on-the-
   // calendar flow as "+ Add another class", but remembers WHICH row is being
@@ -1796,6 +1910,7 @@ export default function SalesDashboard() {
 
   const cancelAddingSlot = useCallback(() => {
     setAddingSlotMode(false);
+    setKeepAdding(false);
     setTentativeModalOpen(true);
   }, []);
 
@@ -2516,7 +2631,9 @@ export default function SalesDashboard() {
           showSlotNotice(
             `This slot doesn't have a full free hour — it's within the instructor's ${gapMinutes}-minute travel-gap buffer around another booking. Please select a different time.`,
           );
-          if (addingSlotMode) {
+          // In continuous (keep-adding) mode, stay armed so Sales can just
+          // click a different free cell instead of re-opening the toggle.
+          if (addingSlotMode && !keepAdding) {
             setAddingSlotMode(false);
             setTentativeModalOpen(true);
           }
@@ -2542,7 +2659,7 @@ export default function SalesDashboard() {
         showSlotNotice(
           "This slot doesn't have a full free hour available for this instructor. Please select a different time.",
         );
-        if (addingSlotMode) {
+        if (addingSlotMode && !keepAdding) {
           setAddingSlotMode(false);
           setTentativeModalOpen(true);
         }
@@ -2570,6 +2687,7 @@ export default function SalesDashboard() {
             `This order has no classes left to add (${classBudgetNow?.total} in total, ${classBudgetNow?.bookedElsewhere} already booked elsewhere).`,
           );
           setAddingSlotMode(false);
+          setKeepAdding(false);
           setTentativeModalOpen(true);
           return;
         }
@@ -2597,8 +2715,10 @@ export default function SalesDashboard() {
           showSlotNotice(
             "That slot overlaps with a class already in this booking.",
           );
-          setAddingSlotMode(false);
-          setTentativeModalOpen(true);
+          if (!keepAdding) {
+            setAddingSlotMode(false);
+            setTentativeModalOpen(true);
+          }
           return;
         }
         if (
@@ -2615,8 +2735,20 @@ export default function SalesDashboard() {
           return;
         }
         setPendingSlots((prev) => [...prev, newSlot]);
-        setAddingSlotMode(false);
-        setTentativeModalOpen(true);
+        // Continuous (toggle) mode: stay armed for the next free-cell click
+        // unless the order has just run out of room for another class. A
+        // single, one-off pick (toggle was never turned on) still ends here,
+        // same as before.
+        const roomLeft = moreAllowed(classBudgetNow, pendingSlots.length + 1);
+        const roomAfterThis = roomLeft === null || roomLeft > 0;
+        if (keepAdding && roomAfterThis) {
+          showSlotNotice(
+            "Class added. Keep tapping free cells to add more, or turn off “Adding classes”.",
+          );
+        } else {
+          setAddingSlotMode(false);
+          setTentativeModalOpen(true);
+        }
         return;
       }
 
@@ -2672,6 +2804,7 @@ export default function SalesDashboard() {
       instructorsById,
       blocksIndex,
       addingSlotMode,
+      keepAdding,
       replacingSlotIndex,
       pendingSlots,
       editContext,
@@ -3322,9 +3455,7 @@ export default function SalesDashboard() {
       const timeLabel = `${minutesToTime(minute)}–${minutesToTime(minute + (config?.gridMinutes ?? 30))}`;
 
       const unavail = (instr?.unavailability ?? null) as
-        | unknown[]
-        | null
-        | undefined;
+        unknown[] | null | undefined;
       const weekday = dateToWeekdayLower(date);
       const blockedByUnavail =
         unavail != null && isTimeUnavailable(unavail, date, weekday, minute);
@@ -3725,6 +3856,11 @@ export default function SalesDashboard() {
               : null,
             scheduleBlock: scheduleBlock("Tentative"),
             scheduleId: cover.id,
+            batchId:
+              typeof cover.rawTentativeDetails?.batch_id === "string" &&
+              cover.rawTentativeDetails.batch_id
+                ? cover.rawTentativeDetails.batch_id
+                : undefined,
             // Every tentative hold gets the Learner section. Holds made in
             // Instructor Management carry no phone, so the section then looks
             // the learner up by name instead.
@@ -4296,6 +4432,7 @@ export default function SalesDashboard() {
                     slots={pendingSlots}
                     onRemoveSlot={handleRemoveSlot}
                     onAddAnotherSlot={handleAddAnotherSlot}
+                    adding={addingSlotMode && replacingSlotIndex === null}
                     onChangeSlot={handleChangeSlot}
                     onAddBulkSlots={handleAddBulkSlots}
                     validateSlot={validateSlotFresh}
@@ -4444,8 +4581,10 @@ export default function SalesDashboard() {
                           startTime: minutesToTime(selectedSlot.minute),
                           endTime: minutesToTime(selectedSlot.minute + 60),
                         };
-                        // Same phone => same customer: send every upcoming hold,
-                        // not just the one clicked. No phone => just this slot.
+                        // Fallback for bookings with no batch_id (made before
+                        // it existed): same phone => same customer, send every
+                        // upcoming hold found in the currently loaded part of
+                        // the calendar. No phone => just this slot.
                         const siblings: (typeof picked & { id: number })[] = [];
                         if (key) {
                           for (const perDate of blocksIndex.values())
@@ -4470,20 +4609,23 @@ export default function SalesDashboard() {
                                   });
                               }
                         }
+                        const fallbackSlots =
+                          siblings.length > 0 ? siblings : [picked];
+                        const fallbackScheduleIds =
+                          siblings.length > 0
+                            ? siblings.map((x) => x.id)
+                            : selectedSlot.info.scheduleId != null
+                              ? [selectedSlot.info.scheduleId]
+                              : [];
                         return (
-                          <SendSlotsWhatsApp
-                            key={`wa-${selectedSlot.instrId}-${selectedSlot.date}-${selectedSlot.minute}`}
+                          <TentativeWhatsAppSection
+                            reactKey={`wa-${selectedSlot.instrId}-${selectedSlot.date}-${selectedSlot.minute}`}
+                            batchId={selectedSlot.info.batchId}
                             customerName={c.name}
-                            slots={siblings.length > 0 ? siblings : [picked]}
-                            target={{
-                              scheduleIds:
-                                siblings.length > 0
-                                  ? siblings.map((x) => x.id)
-                                  : selectedSlot.info.scheduleId != null
-                                    ? [selectedSlot.info.scheduleId]
-                                    : [],
-                            }}
+                            fallbackSlots={fallbackSlots}
+                            fallbackScheduleIds={fallbackScheduleIds}
                             hasPhone={Boolean(key)}
+                            today={today}
                           />
                         );
                       })()}
@@ -4901,17 +5043,25 @@ export default function SalesDashboard() {
                     <h3>Book multiple classes in one go</h3>
                     <ul>
                       <li>
-                        While the booking form is open, click{" "}
-                        <strong>+ Add another class</strong> instead of
+                        While the booking form is open, flip the{" "}
+                        <strong>Add another class</strong> toggle instead of
                         submitting — useful for a customer buying a course of
                         several classes at once.
                       </li>
                       <li>
-                        The form hides and the grid gets a pulsing yellow
-                        border: <strong>click the next free slot</strong> (any
-                        date/instructor) to add it. The form reopens with that
-                        class added — your name/phone/agent/course entries are
-                        kept, nothing is lost.
+                        The form stays open and the grid gets a pulsing yellow
+                        border: <strong>click a free slot</strong> (any
+                        date/instructor) to add it. The toggle{" "}
+                        <strong>stays on</strong> (it turns green and reads
+                        &quot;Adding classes…&quot;), so keep clicking free
+                        slots to add several in a row — your
+                        name/phone/agent/course entries are kept the whole time,
+                        nothing is lost.
+                      </li>
+                      <li>
+                        Click the toggle again (or the × on the yellow banner)
+                        when you&apos;re done adding — it switches back to blue
+                        and the form is ready to submit.
                       </li>
                       <li>
                         Every class you&apos;ve already picked shows{" "}
@@ -5169,6 +5319,17 @@ export default function SalesDashboard() {
                 form isn&apos;t closed — it will reopen with your new slot in
                 place of Class {replacingSlotIndex + 1}.
               </>
+            ) : keepAdding ? (
+              <>
+                <strong>
+                  🔁 Adding classes to {lockedInstructorName}&apos;s booking:
+                </strong>{" "}
+                click any white (free) cell on {lockedInstructorName}
+                &apos;s schedule to add it — the toggle stays on, so keep
+                clicking to add more. Turn the toggle off (or click × here) when
+                you&apos;re done. Other instructors are hidden — this booking
+                must stay with the same instructor.
+              </>
             ) : (
               <>
                 <strong>
@@ -5187,7 +5348,7 @@ export default function SalesDashboard() {
             aria-label={
               replacingSlotIndex !== null
                 ? "Cancel changing slot"
-                : "Cancel adding another class"
+                : "Turn off adding classes"
             }
             onClick={cancelAddingSlot}
           >
