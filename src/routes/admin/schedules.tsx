@@ -38,7 +38,6 @@ import LessonRouteMap from "@/components/admin/LessonRouteMap";
 import CreateSchedule from "@/components/lesson/CreateSchedule";
 import CreateScheduleWithInstructor from "@/components/lesson/CreateSchedule";
 import { ScheduleChangeReason } from "@/components/scheduling/ScheduleChangeReason";
-import { ScheduleOperationsHealth } from "@/components/scheduling/ScheduleOperationsHealth";
 import { TrainerReallocationSidebar } from "@/components/scheduling/TrainerReallocationTab";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -75,9 +74,11 @@ import {
   applyScheduleChanges,
   type ChangeReason,
   type CommittedSchedule,
+  recordManualCompletion,
   scheduleIdentity,
   schedulingQueryKeys,
 } from "@/lib/scheduling/operations";
+import { slotHasPassed } from "@/lib/scheduling/slot-time";
 import { uniqueRescheduleQueueRequests } from "@/lib/scheduling-requests";
 import { supabase } from "@/lib/supabaseClient";
 import { generateRandomOTP } from "@/lib/utils";
@@ -1235,7 +1236,6 @@ export default function AdminSchedules() {
         backgroundSize: "cover",
       }}
     >
-      <ScheduleOperationsHealth />
       <div className="border-b bg-white px-4 py-2">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
@@ -2473,6 +2473,12 @@ export const LearnerSchedulesManager = ({
   const [isInstructorChangeModalOpen, setIsInstructorChangeModalOpen] =
     useState(false);
   const [isRescheduleModalOpen, setIsRescheduleModalOpen] = useState(false);
+  // The new date/time has already passed. The only valid reading is "this class already took place", which
+  // Operations must confirm explicitly (recorded by ops_record_manual_completion, never by a plain reschedule).
+  const [recordAsHeld, setRecordAsHeld] = useState(false);
+  useEffect(() => {
+    if (isRescheduleModalOpen) setRecordAsHeld(false);
+  }, [isRescheduleModalOpen]);
   // NEW - Pause Lesson Dialog State
   const [isPauseDialogOpen, setIsPauseDialogOpen] = useState(false);
 
@@ -2908,6 +2914,15 @@ export const LearnerSchedulesManager = ({
     }
   };
 
+  // IST (the operating time zone), compared with now.
+  const rescheduleSlotHasPassed = slotHasPassed(
+    selectedSchedule?.date,
+    selectedSchedule?.start_time,
+  );
+  const canRecordAsHeld = ["booked", "reschedule_requested"].includes(
+    selectedSchedule?.status ?? "",
+  );
+
   const handleRescheduleSubmit = async () => {
     if (!selectedSchedule || !learner) return;
 
@@ -2925,14 +2940,32 @@ export const LearnerSchedulesManager = ({
 
       if (oldScheduleError) throw oldScheduleError;
 
+      const recordingHeldClass =
+        rescheduleSlotHasPassed && recordAsHeld && canRecordAsHeld;
+      if (rescheduleSlotHasPassed && !recordingHeldClass) {
+        toast({
+          title: "That time has already passed",
+          description: canRecordAsHeld
+            ? 'Tick "This class already took place" to record it as completed, or pick a future time.'
+            : "Pick a future date and time.",
+          variant: "destructive",
+        });
+        return;
+      }
+
       if (oldScheduleData.instructor_id) {
-        const conflicts = await checkScheduleConflict({
+        const found = await checkScheduleConflict({
           instructorId: oldScheduleData.instructor_id,
           date: selectedSchedule.date,
           startTime: selectedSchedule.start_time,
           endTime: selectedSchedule.end_time,
           excludeScheduleId: selectedSchedule.id,
         });
+        // A class that already happened was not "booked into" the instructor's unavailability: only a real
+        // overlap with another class matters.
+        const conflicts = recordingHeldClass
+          ? found.filter((c) => c.type === "overlap")
+          : found;
         if (conflicts.length > 0) {
           toast({
             title: "Cannot reschedule",
@@ -2941,6 +2974,26 @@ export const LearnerSchedulesManager = ({
           });
           return;
         }
+      }
+
+      if (recordingHeldClass) {
+        await recordManualCompletion(
+          {
+            id: selectedSchedule.id,
+            expected: scheduleIdentity(oldScheduleData),
+            date: selectedSchedule.date,
+            start_time: selectedSchedule.start_time,
+            end_time: selectedSchedule.end_time,
+          },
+          changeReason,
+        );
+        setIsRescheduleModalOpen(false);
+        await syncData();
+        toast({
+          title: "Recorded as completed",
+          description: `Class recorded as completed on ${selectedSchedule.date} (manual, no OTP, no instructor payout).`,
+        });
+        return;
       }
 
       await applyScheduleChanges(
@@ -3957,6 +4010,40 @@ export const LearnerSchedulesManager = ({
                   </div>
                 </div>
 
+                {rescheduleSlotHasPassed && (
+                  <div
+                    data-testid="reschedule-past-notice"
+                    className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900"
+                  >
+                    <p className="font-medium">This time has already passed.</p>
+                    {canRecordAsHeld ? (
+                      <>
+                        <p className="mt-1">
+                          A class can&apos;t be rescheduled into the past. If it
+                          already took place, record it as completed on this
+                          date and time. It will show as &quot;Manually
+                          Done&quot; (no OTP, no instructor payout).
+                        </p>
+                        <label className="mt-2 flex items-start gap-2 font-medium">
+                          <input
+                            type="checkbox"
+                            data-testid="reschedule-record-as-held"
+                            className="mt-1"
+                            checked={recordAsHeld}
+                            onChange={(e) => setRecordAsHeld(e.target.checked)}
+                          />
+                          <span>
+                            This class already took place. Record it as
+                            completed.
+                          </span>
+                        </label>
+                      </>
+                    ) : (
+                      <p className="mt-1">Pick a future date and time.</p>
+                    )}
+                  </div>
+                )}
+
                 <ScheduleChangeReason
                   value={changeReason}
                   onChange={setChangeReason}
@@ -3970,9 +4057,17 @@ export const LearnerSchedulesManager = ({
                   </Button>
                   <Button
                     onClick={handleRescheduleSubmit}
-                    disabled={isProcessing}
+                    disabled={
+                      isProcessing ||
+                      (rescheduleSlotHasPassed &&
+                        !(canRecordAsHeld && recordAsHeld))
+                    }
                   >
-                    {isProcessing ? "Saving..." : "Save Changes"}
+                    {isProcessing
+                      ? "Saving..."
+                      : rescheduleSlotHasPassed
+                        ? "Record as completed"
+                        : "Save Changes"}
                   </Button>
                 </div>
               </div>

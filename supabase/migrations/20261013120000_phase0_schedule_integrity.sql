@@ -247,7 +247,7 @@ INSERT INTO public.schedule_slot_claim(schedule_id,instructor_id,slot)
 
 CREATE FUNCTION public.phase0_schedule_guard() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER SET search_path=public AS $$
-DECLARE changed boolean:=false; reassigned boolean:=false; ctx jsonb; actor uuid; reason uuid;
+DECLARE changed boolean:=false; reassigned boolean:=false; manual boolean:=false; ctx jsonb; actor uuid; reason uuid;
 BEGIN
  PERFORM pg_advisory_xact_lock(730093001); -- Same ordering/key as installed assignment RPC.
  IF TG_OP='UPDATE' THEN
@@ -287,10 +287,19 @@ BEGIN
    IF OLD.started_at IS NOT NULL OR OLD.ended_at IS NOT NULL OR (coalesce(OLD.status,'') NOT IN ('booked','reschedule_requested','pending_payment') AND OLD."isTentative" IS DISTINCT FROM true AND NOT (ctx->>'source'='existing_reallocation' AND OLD.status='cancelled'
       AND EXISTS(SELECT 1 FROM trainer_reallocation WHERE schedule_id=OLD.id AND status IN ('rejected','expired')))) THEN
     RAISE EXCEPTION 'Started or final-outcome classes cannot be reassigned/rescheduled' USING ERRCODE='23514'; END IF;
-   IF (NEW.date+NEW.start_time) AT TIME ZONE 'Asia/Kolkata'<=now() THEN RAISE EXCEPTION 'Replacement slot must be in the future' USING ERRCODE='23514'; END IF;
-   IF NOT coalesce(ctx->>'source'='booking_slot_change' AND OLD.status='pending_payment' AND OLD.booking_id IS NOT NULL
-     AND OLD.booking_id=NEW.booking_id AND OLD.booking_id=(ctx->>'booking_id')::uuid AND NOT reassigned,false) THEN
-    PERFORM public.phase0_require_payment(NEW);
+   -- A class that ALREADY TOOK PLACE can be recorded as manually completed on the date/time it really
+   -- happened (public.ops_record_manual_completion only). That is the one case where the slot is in the
+   -- past, so it must not be future-dated instead. It is not a new booking, so no payment gate either.
+   manual:=coalesce(ctx->>'source'='manual_completion' AND NEW.status='completed' AND NOT reassigned
+     AND OLD.status IN ('booked','reschedule_requested'),false);
+   IF manual THEN
+    IF (NEW.date+NEW.start_time) AT TIME ZONE 'Asia/Kolkata'>now() THEN RAISE EXCEPTION 'A class can only be recorded as completed after it has started' USING ERRCODE='23514'; END IF;
+   ELSE
+    IF (NEW.date+NEW.start_time) AT TIME ZONE 'Asia/Kolkata'<=now() THEN RAISE EXCEPTION 'Replacement slot must be in the future' USING ERRCODE='23514'; END IF;
+    IF NOT coalesce(ctx->>'source'='booking_slot_change' AND OLD.status='pending_payment' AND OLD.booking_id IS NOT NULL
+      AND OLD.booking_id=NEW.booking_id AND OLD.booking_id=(ctx->>'booking_id')::uuid AND NOT reassigned,false) THEN
+     PERFORM public.phase0_require_payment(NEW);
+    END IF;
    END IF;
   END IF;
   IF ctx IS NULL THEN RAISE EXCEPTION 'Use an audited scheduling RPC with a reason and responsible party' USING ERRCODE='23514'; END IF;

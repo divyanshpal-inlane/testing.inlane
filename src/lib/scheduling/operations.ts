@@ -56,6 +56,29 @@ export async function applyScheduleChanges(
   if (error) throw error;
   return data;
 }
+export interface ManualCompletion {
+  id: number;
+  expected: ScheduleIdentity;
+  date: string;
+  start_time: string;
+  end_time: string;
+}
+// Records a class that ALREADY TOOK PLACE as completed on the date/time it really happened (one audited step).
+// Ordinary rescheduling (applyScheduleChanges) must land in the future; this is the only way to record the past.
+export async function recordManualCompletion(
+  change: ManualCompletion,
+  reason: ChangeReason,
+) {
+  if (!reason.reasonCode) throw new Error("Select a reason for this change");
+  const { data, error } = await supabase.rpc("ops_record_manual_completion", {
+    p_change: change as unknown as Json,
+    p_reason_code: reason.reasonCode,
+    p_responsible_party: reason.responsibleParty,
+    p_note: reason.note ?? undefined,
+  });
+  if (error) throw error;
+  return data;
+}
 export function scheduleIdentity(row: ScheduleIdentity): ScheduleIdentity {
   return {
     id: Number(row.id),
