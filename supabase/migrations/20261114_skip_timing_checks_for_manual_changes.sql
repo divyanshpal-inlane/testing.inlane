@@ -29,7 +29,13 @@ BEGIN
  SELECT * INTO i FROM "Instructor" WHERE id_instructor=p_instructor;
  IF NOT FOUND THEN RETURN 'trainer_unavailable'; END IF;
  IF p_affected.id IS NULL THEN
-  IF i.enabled=false OR lower(btrim(coalesce(i.status,'active')))<>'active' THEN RETURN 'trainer_unavailable'; END IF;
+  -- CHANGED: For manual operations, allow ANY instructor status (active, on_break, inactive, etc.)
+  -- Operations knows the context and can make these decisions
+  IF p_automatic THEN
+   -- Automatic: only active and enabled instructors
+   IF i.enabled=false OR lower(btrim(coalesce(i.status,'active')))<>'active' THEN RETURN 'trainer_unavailable'; END IF;
+  END IF;
+  -- Manual operations: NO status checks at all - Operations can assign anyone
  ELSIF NOT public.trainer_available_at_class_time(p_instructor,p_affected.date,p_affected.start_time,p_affected.end_time)
   OR NOT public.trainer_available_at_class_time(p_instructor,p_schedule.date,p_schedule.start_time,p_schedule.end_time) THEN
   RETURN 'trainer_unavailable';
@@ -97,4 +103,4 @@ EXCEPTION WHEN invalid_text_representation OR datetime_field_overflow THEN RETUR
 END $$;
 
 COMMENT ON FUNCTION public.phase0_assignment_rejection IS
-'Validates instructor assignment. Updated 2024-11-14: Skips 2-hour limit and consecutive checks for manual changes (p_automatic=false).';
+'Validates instructor assignment. Updated 2024-11-14: For manual changes (p_automatic=false), allows ANY instructor status and skips all timing/preference checks. Only automatic scheduling enforces status and timing rules.';
