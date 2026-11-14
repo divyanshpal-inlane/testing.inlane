@@ -629,6 +629,136 @@ export function useLLPipelineEvents(applicationId: string | null) {
   });
 }
 
+export interface LLPipelineSheetMetadata {
+  events: LLPipelineEvent[];
+  documentsSubmittedAt: string | null;
+  classCompletion: string | null;
+}
+
+/** Related records used by the spreadsheet-style RTO data view. */
+export function useLLPipelineSheetMetadata(
+  applications: LLApplication[],
+  enabled: boolean,
+) {
+  const applicationIds = applications.map((application) => application.id);
+  const learnerIds = [
+    ...new Set(applications.map((application) => application.learner_id)),
+  ];
+
+  return useQuery({
+    queryKey: ["ll-pipeline-sheet-metadata", applicationIds],
+    queryFn: async (): Promise<Record<string, LLPipelineSheetMetadata>> => {
+      if (applicationIds.length === 0) return {};
+
+      const eventRows: LLPipelineEvent[] = [];
+      for (let from = 0; ; from += 500) {
+        const { data, error } = await sb
+          .from("ll_pipeline_events")
+          .select(
+            "id, application_id, event_type, from_status, to_status, actor_name, note, changes, created_at",
+          )
+          .in("application_id", applicationIds)
+          .eq("event_type", "status_change")
+          .in("to_status", [
+            "appointment_booked",
+            "rto_application_generated",
+            "submitted_at_rto",
+            "ll_test_passed",
+            "ll_test_failed",
+            "dl_test_passed",
+            "dl_test_failed",
+          ])
+          .order("created_at", { ascending: true })
+          .range(from, from + 499);
+        if (error) throw error;
+        const page = (data ?? []) as unknown as LLPipelineEvent[];
+        eventRows.push(...page);
+        if (page.length < 500) break;
+      }
+
+      const documentRows: {
+        application_id: string;
+        doc_type: string;
+        created_at: string;
+      }[] = [];
+      for (let from = 0; ; from += 500) {
+        const { data, error } = await sb
+          .from("ll_documents")
+          .select("application_id, doc_type, created_at")
+          .in("application_id", applicationIds)
+          .order("created_at", { ascending: true })
+          .range(from, from + 499);
+        if (error) throw error;
+        const page = (data ?? []) as typeof documentRows;
+        documentRows.push(...page);
+        if (page.length < 500) break;
+      }
+
+      const { data: enrollmentRows, error: enrollmentError } = await sb
+        .from("enrollment")
+        .select(
+          "learner_id, course_id, progress, completed_count, created_at, Courses(total_lessons, duration)",
+        )
+        .in("learner_id", learnerIds)
+        .in("status", ["active", "completed"])
+        .order("created_at", { ascending: false });
+      if (enrollmentError) throw enrollmentError;
+
+      const result: Record<string, LLPipelineSheetMetadata> = {};
+      const eventsByApplication = new Map<string, LLPipelineEvent[]>();
+      for (const event of eventRows) {
+        const list = eventsByApplication.get(event.application_id) ?? [];
+        list.push(event);
+        eventsByApplication.set(event.application_id, list);
+      }
+
+      const documentsByApplication = new Map<string, string>();
+      for (const document of documentRows) {
+        if (document.doc_type === "ll_card" || document.doc_type === "dl_card")
+          continue;
+        documentsByApplication.set(
+          document.application_id,
+          document.created_at,
+        );
+      }
+
+      const completionByLearner = new Map<string, string>();
+      for (const enrollment of enrollmentRows ?? []) {
+        const total =
+          enrollment.Courses?.total_lessons ??
+          enrollment.Courses?.duration ??
+          enrollment.progress?.total_hours;
+        const isCourse =
+          !!enrollment.course_id ||
+          ["course", "custom"].includes(enrollment.progress?.type);
+        if (
+          !isCourse ||
+          !total ||
+          completionByLearner.has(enrollment.learner_id)
+        )
+          continue;
+        completionByLearner.set(
+          enrollment.learner_id,
+          `${enrollment.completed_count ?? 0}/${total}`,
+        );
+      }
+
+      for (const application of applications) {
+        result[application.id] = {
+          events: eventsByApplication.get(application.id) ?? [],
+          documentsSubmittedAt:
+            documentsByApplication.get(application.id) ?? null,
+          classCompletion:
+            completionByLearner.get(application.learner_id) ?? null,
+        };
+      }
+      return result;
+    },
+    enabled: enabled && applicationIds.length > 0,
+    staleTime: 30 * 1000,
+  });
+}
+
 /** Learner search for the "New Application" dialog. */
 export function useLLLearnerSearch(term: string) {
   return useQuery({
