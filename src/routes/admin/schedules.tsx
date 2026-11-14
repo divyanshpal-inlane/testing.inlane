@@ -744,9 +744,21 @@ export default function AdminSchedules() {
     }
   };
 
-  const newRequests = useMemo(
+  // Learners whose slot is already formed (some real class booked, even if
+  // not everything the request originally asked for) do not belong in
+  // Learners Needing Schedule at all -- that queue is specifically for
+  // learners nobody has started scheduling yet. hasAnyRealSchedule is tagged
+  // server-side by withScheduleProgress (see src/lib/scheduling-requests.ts)
+  // from the same Schedule rows already fetched to compute this queue -- no
+  // extra query. (Nothing in the database is touched or removed here; this
+  // only changes what this one list displays.)
+  const newRequestsRaw = useMemo(
     () => requests?.filter((r) => (r.type as string) === "new"),
     [requests],
+  );
+  const newRequests = useMemo(
+    () => newRequestsRaw?.filter((r) => !r.hasAnyRealSchedule),
+    [newRequestsRaw],
   );
   const newRequestLearnerIds = useMemo(
     () =>
@@ -1442,12 +1454,12 @@ export default function AdminSchedules() {
                   <div className="mt-2 flex flex-wrap gap-1">
                     {(
                       [
-                        ["all", newRequests?.length ?? 0],
-                        ["course", newCourseRequests?.length ?? 0],
-                        ["demo", newDemoRequests?.length ?? 0],
-                        ["topup", newTopupRequests?.length ?? 0],
+                        ["all", "all", newRequests?.length ?? 0],
+                        ["course", "course", newCourseRequests?.length ?? 0],
+                        ["demo", "demo", newDemoRequests?.length ?? 0],
+                        ["topup", "topup", newTopupRequests?.length ?? 0],
                       ] as const
-                    ).map(([key, count]) => (
+                    ).map(([key, label, count]) => (
                       <button
                         key={key}
                         onClick={() => setNewRequestFilter(key)}
@@ -1457,7 +1469,7 @@ export default function AdminSchedules() {
                             : "bg-muted text-muted-foreground hover:bg-muted/70"
                         }`}
                       >
-                        {key} {count}
+                        {label} {count}
                       </button>
                     ))}
                   </div>

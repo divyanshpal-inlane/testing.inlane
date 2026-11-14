@@ -13,7 +13,8 @@ new Function(
     },
   }).outputText,
 )(helper, helper.exports);
-const { filterUnfulfilledSchedulingRequests } = helper.exports;
+const { filterUnfulfilledSchedulingRequests, withScheduleProgress } =
+  helper.exports;
 const source = ts.createSourceFile(
   "preferences.ts",
   readFileSync("src/queries/preferences.ts", "utf8"),
@@ -90,6 +91,7 @@ for (const name of ["useSchedulingRequests", "useInfiniteSchedulingRequests"]) {
     "supabase",
     "console",
     "filterUnfulfilledSchedulingRequests",
+    "withScheduleProgress",
     `return ${query(name)}`,
   );
   async function run(req, rows) {
@@ -97,6 +99,7 @@ for (const name of ["useSchedulingRequests", "useInfiniteSchedulingRequests"]) {
       client(req, rows),
       { error() {} },
       filterUnfulfilledSchedulingRequests,
+      withScheduleProgress,
     )({
       pageParam: 0,
     });

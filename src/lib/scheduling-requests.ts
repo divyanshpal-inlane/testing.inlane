@@ -115,3 +115,39 @@ export function filterUnfulfilledSchedulingRequests<T extends QueueRequest>(
     return !(realFulfilled && virtualFulfilled);
   });
 }
+
+// "Learners Needing Schedule" lumped two very different situations into one
+// count: a learner with ZERO real classes booked (has never been touched),
+// and a learner who is mid-course with SOME real classes already booked but
+// not yet everything the (possibly outdated) "new" request originally asked
+// for. The second group is real, active progress, not a backlog item in the
+// same sense as the first -- separating them is what actually answers "how
+// many learners has nobody even started scheduling yet".
+//
+// Tags each still-pending 'new' request with whether the learner has ANY
+// qualifying real class at all (any status/lesson_id, not scoped to a
+// specific enrollment or lesson set -- same "enrollment_id is unreliable"
+// lesson as filterUnfulfilledSchedulingRequests). Non-'new' requests
+// (reschedule/lesson10) always report true: by definition they refer to an
+// already-scheduled class, so they are never "brand new, zero progress".
+export function withScheduleProgress<T extends QueueRequest>(
+  requests: T[],
+  schedules: ExistingSchedule[],
+): (T & { hasAnyRealSchedule: boolean })[] {
+  const learnersWithSchedules = new Set<string>();
+  for (const schedule of schedules) {
+    if (
+      !schedule.learner_id ||
+      schedule.isTentative === true ||
+      !FULFILLING_STATUSES.has((schedule.status ?? "").toLowerCase())
+    ) {
+      continue;
+    }
+    learnersWithSchedules.add(schedule.learner_id);
+  }
+  return requests.map((request) => ({
+    ...request,
+    hasAnyRealSchedule:
+      request.type !== "new" || learnersWithSchedules.has(request.learner_id),
+  }));
+}
