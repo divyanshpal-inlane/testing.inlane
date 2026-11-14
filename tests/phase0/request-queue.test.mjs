@@ -117,9 +117,31 @@ for (const name of ["useSchedulingRequests", "useInfiniteSchedulingRequests"]) {
     ])
       assert.equal((await run(request, [row])).length, 1);
   });
-  test(`${name}: ambiguous legacy association stays visible for review`, async () => {
+  // A request with no enrollment_id (e.g. every row the one-time
+  // 20261006000000_recover_missing_new_scheduling_requests.sql backfill
+  // created, which never set it) used to stay "ambiguous" and visible
+  // forever, however many real classes the learner had since been
+  // scheduled for. Verified against live production data (2026-11): 66 of
+  // 74 "Learners Needing Schedule" rows had null enrollment_id, most
+  // already fully scheduled. It now falls back to the learner's schedules
+  // across every enrollment -- the exact lesson_id match is what actually
+  // proves fulfillment, the enrollment key was only ever a first-pass
+  // narrowing.
+  test(`${name}: no enrollment_id falls back to the learner's schedules across every enrollment`, async () => {
     assert.equal(
       (await run({ ...request, enrollment_id: null }, [scheduled])).length,
+      0,
+    );
+    assert.equal(
+      (
+        await run({ ...request, enrollment_id: null }, [
+          { ...scheduled, lesson_id: "unrelated-lesson" },
+        ])
+      ).length,
+      1,
+    );
+    assert.equal(
+      (await run({ ...request, enrollment_id: null }, [])).length,
       1,
     );
   });

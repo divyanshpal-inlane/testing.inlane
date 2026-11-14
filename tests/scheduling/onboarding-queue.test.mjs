@@ -386,7 +386,6 @@ test("reschedule, lesson10 and incomplete metadata are never silently filtered o
     { type: "reschedule" },
     { type: "lesson10" },
     { lesson_ids: [] },
-    { enrollment_id: null },
     { created_at: null },
     { created_at: "invalid" },
   ]) {
@@ -396,6 +395,48 @@ test("reschedule, lesson10 and incomplete metadata are never silently filtered o
       [request],
     );
   }
+});
+
+// A request with no enrollment_id -- e.g. every row the one-time
+// 20261006000000_recover_missing_new_scheduling_requests.sql backfill
+// created, which never set it -- used to be treated the same as the cases
+// above: unconditionally kept visible, forever, regardless of whether the
+// learner had actually been scheduled since. Verified against live
+// production data (2026-11): 66 of 74 "Learners Needing Schedule" rows had
+// null enrollment_id, and most already had real completed/booked classes.
+// The exact lesson_id match is what actually proves fulfillment ("never
+// fulfill ... an unrelated lesson"); the enrollment key was only ever a
+// first-pass narrowing, so falling back to the learner's schedules across
+// every enrollment is still safe.
+test("a request with no enrollment_id falls back to matching the learner's schedules across every enrollment", () => {
+  const request = queueRequest({ enrollment_id: null });
+  // Fulfilled: some OTHER enrollment's schedule happens to carry the exact
+  // lesson_id the request asked for.
+  assert.deepEqual(
+    filterUnfulfilledSchedulingRequests(
+      [request],
+      [scheduled({ enrollment_id: "a-different-enrollment" })],
+    ),
+    [],
+  );
+  // Still unfulfilled: no schedule anywhere for this learner carries that
+  // lesson_id.
+  assert.deepEqual(
+    filterUnfulfilledSchedulingRequests(
+      [request],
+      [
+        scheduled({
+          enrollment_id: "a-different-enrollment",
+          lesson_id: "lesson-2",
+        }),
+      ],
+    ),
+    [request],
+  );
+  // Still unfulfilled: no schedules for this learner at all.
+  assert.deepEqual(filterUnfulfilledSchedulingRequests([request], []), [
+    request,
+  ]);
 });
 
 test("Phase 0 enrollment isolation applies to real and virtual requests", () => {
