@@ -204,13 +204,24 @@ export default function App() {
                   <Route path="profile" element={<Profile2 />} />
                 </Route>
                 <Route path="/signature" element={<Lesson10 />} />
+                {/* FunnelLearnerGate, not FunnelExcludedRoute: unlike /onboard
+                    (the OLD first-time signup chain, which a funnel learner
+                    never needs since they have their own /funnel-onboarding
+                    chain and should never reach this one at all), createSchedule/*
+                    is ALSO the ongoing "submit pickup location + availability"
+                    flow (the /home "Continue setup" card routes here), which a
+                    funnel learner legitimately needs too, once their own
+                    onboarding is done. FunnelLearnerGate sends an INCOMPLETE
+                    funnel learner back to finish /funnel-onboarding/* first
+                    (same as it does for /home), while letting a non-funnel
+                    learner or a COMPLETE funnel learner through unaffected. */}
                 <Route
                   path="createSchedule"
                   element={
                     <ProtectedLearnerRoute>
-                      <FunnelExcludedRoute>
+                      <FunnelLearnerGate>
                         <Outlet />
-                      </FunnelExcludedRoute>
+                      </FunnelLearnerGate>
                     </ProtectedLearnerRoute>
                   }
                 >

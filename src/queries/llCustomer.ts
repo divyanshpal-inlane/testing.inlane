@@ -306,11 +306,17 @@ export function useSubmitLLApplication() {
       learnerName,
       formData,
       uploads,
+      acquiredViaFunnel = false,
     }: {
       learnerId: string;
       learnerName: string | null;
       formData: Record<string, string>;
       uploads: LLDocumentUpload[];
+      /** Traceability only (matches the Active Learners "WEBSITE" badge) —
+       * this learner is filling the form directly from the funnel's own
+       * onboarding (no LL/DL yet at booking time), not via an Ops-sent link.
+       * Omitted by every existing caller, so normal behaviour is unchanged. */
+      acquiredViaFunnel?: boolean;
     }) => {
       // 1. Find (or create) the learner's active application.
       const { data: existing, error: findError } = await sb
@@ -330,6 +336,7 @@ export function useSubmitLLApplication() {
             learner_id: learnerId,
             services: ["ll"],
             status: "docs_submitted",
+            ...(acquiredViaFunnel ? { acquired_via_funnel: true } : {}),
           })
           .select("id, status")
           .single();

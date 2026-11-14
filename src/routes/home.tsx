@@ -275,9 +275,25 @@ export default function Home() {
   // FIX: Don't show RTO LL flow if learner has scheduled lessons or upcoming lesson
   const shouldShowRTOLLFlow = shouldRenderLLFlow && !LessonData?.upcomingLesson;
 
+  // shouldRenderLearnerLLFlow hard-excludes "classes" case types (the normal
+  // assumption is a classes_only learner already has a DL/LL). But they can
+  // still have an open ll_applications row — filled in-app (no DL/LL at
+  // booking time) or created manually by Ops for a no-licence customer — and
+  // that row is the single source of truth regardless of case_type, same
+  // principle as hasLLApplicationInProgress above but without requiring
+  // LL_application_approved (a still-under-review or rejected application
+  // must also show here, not just an approved one).
+  const classesLearnerHasOpenLLApplication =
+    homeExperience === "classes" &&
+    !!myLLApplication?.application &&
+    (schedulePreferences?.length ?? 0) === 0 &&
+    !(Array.isArray(scheduledLessons) && scheduledLessons.length > 0) &&
+    !LessonData?.upcomingLesson;
+
   if (
-    homeExperience === "rto" &&
-    (shouldShowRTOLLFlow || (returnedFromSetup && !!nextSetupRoute))
+    homeExperience === "rto"
+      ? shouldShowRTOLLFlow || (returnedFromSetup && !!nextSetupRoute)
+      : classesLearnerHasOpenLLApplication
   ) {
     return (
       <div className="flex min-h-screen flex-col">

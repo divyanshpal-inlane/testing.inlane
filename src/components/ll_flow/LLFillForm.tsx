@@ -9,14 +9,26 @@ import LLApplicationForm from "./LLApplicationForm";
  * Entry screen for the in-app LL application (WAI-75). Shows the documents
  * checklist, then the native form — the Google Form redirect is gone.
  */
-export default function LLFillForm({ onExit }: { onExit: () => void }) {
+export default function LLFillForm({
+  onExit,
+  acquiredViaFunnel = false,
+}: {
+  onExit: () => void;
+  /** Traceability only — see useSubmitLLApplication. */
+  acquiredViaFunnel?: boolean;
+}) {
   const localImageUrl = "/assets/documents_list.jpg";
 
   const [isPopupOpen, setIsPopupOpen] = useState(false);
   const [continueToForm, setContinueToForm] = useState(false);
 
   if (continueToForm) {
-    return <LLApplicationForm onDone={onExit} />;
+    return (
+      <LLApplicationForm
+        onDone={onExit}
+        acquiredViaFunnel={acquiredViaFunnel}
+      />
+    );
   }
 
   return (

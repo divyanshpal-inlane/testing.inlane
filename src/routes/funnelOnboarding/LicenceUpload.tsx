@@ -2,8 +2,11 @@ import { useQueryClient } from "@tanstack/react-query";
 import { AlertCircle, ArrowLeft, Edit2, RefreshCw, Upload } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Navigate, useNavigate } from "react-router-dom";
+import { toast } from "sonner";
 
+import LLApplicationForm from "@/components/ll_flow/LLApplicationForm";
 import { Button } from "@/components/ui/button";
+import ImagePopup from "@/components/ui/imagePopup";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useCurrentFunnelLearnerStatus } from "@/lib/funnelLearnerFlow";
@@ -14,6 +17,160 @@ import {
   useUploadLLMutation,
 } from "@/queries/learner";
 
+/** The same back-arrow + step-counter header all 3 funnel-onboarding pages use. */
+function StepHeader({
+  onBack,
+  title,
+  subtitle,
+}: {
+  onBack: () => void;
+  title: string;
+  subtitle: string;
+}) {
+  return (
+    <div className="flex flex-col rounded-b-[40px] bg-primary">
+      <div className="flex items-center justify-between p-4">
+        <Button
+          variant="ghost"
+          size="icon"
+          className="text-primary-foreground"
+          onClick={onBack}
+        >
+          <ArrowLeft className="h-6 w-6" />
+        </Button>
+        <span className="text-lg font-semibold text-primary-foreground">
+          3/3
+        </span>
+      </div>
+      <div className="relative z-10 rounded-b-[40px] bg-primary p-6 text-primary-foreground">
+        <h1 className="mb-1 text-xl font-semibold">{title}</h1>
+        <p className="">{subtitle}</p>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Step 3 of 3 for a learner who answered "No, not yet" to "Do you have a
+ * 4-wheeler driving licence?" at booking time (has_a_DL === false) — they
+ * have neither a DL nor an LL to upload, so this re-uses the EXACT in-app
+ * RTO/LL application form prod already uses for anyone self-filling it
+ * (LLApplicationForm), completely unmodified in its own logic. Submitting it
+ * creates an ll_applications row the same way it does for any other
+ * self-fill learner — from then on /home runs the ordinary
+ * LLJourney/DLJourney screens, identical to any other RTO customer, with no
+ * special-casing.
+ *
+ * The checklist screen (same copy LLFillForm shows) is reproduced here
+ * directly, rather than reusing LLFillForm as a black box, because this
+ * step needs a working "back" between its own checklist <-> form views
+ * (back from the detailed form must return to the checklist, not skip past
+ * this whole step to signature) — LLFillForm's internal toggle has no way
+ * to be driven from outside.
+ *
+ * No payment step exists anywhere in this form (verified by reading it) —
+ * the lessons were already charged and recorded on the booking/payment/
+ * enrollment rows at Ops approval, same as every other funnel purchase, so
+ * there is nothing to remove or re-record here.
+ */
+function FunnelRtoOnboarding({
+  learnerId,
+  onBack,
+}: {
+  learnerId: string;
+  onBack: () => void;
+}) {
+  const updateLearner = useLearnerUpdate();
+  const queryClient = useQueryClient();
+  const navigate = useNavigate();
+  const [continueToForm, setContinueToForm] = useState(false);
+  const [isPopupOpen, setIsPopupOpen] = useState(false);
+
+  const handleNotReady = () => {
+    // Doing nothing visible here looks like the button is broken. Give
+    // clear feedback and stay on this same step instead; there is nowhere
+    // else sensible to send them yet (this form is required before lessons
+    // can be scheduled).
+    toast.info("No problem — come back whenever you're ready", {
+      description:
+        "You'll need to complete this form before we can schedule your lessons. We'll be right here when you're ready to continue.",
+    });
+  };
+
+  const handleFormDone = async () => {
+    // Only called by LLApplicationForm's onDone, which only fires after a
+    // real, successful submission — the application is known to exist now.
+    await clearLicenceResubmission({ learnerId });
+    await updateLearner.mutateAsync({ onboarding_completed: true });
+    await queryClient.invalidateQueries({
+      queryKey: ["funnel-learner-flow"],
+    });
+    navigate("/home", { replace: true });
+  };
+
+  if (continueToForm) {
+    return (
+      <div className="flex h-full w-full flex-col rounded-md">
+        <StepHeader
+          onBack={() => setContinueToForm(false)}
+          title="Let's get your Learner's Licence"
+          subtitle="A quick form — our RTO team takes it from here"
+        />
+        <div className="scrollbar-hide flex-1 overflow-y-auto bg-white p-4">
+          <LLApplicationForm
+            onDone={() => void handleFormDone()}
+            onBack={() => setContinueToForm(false)}
+            acquiredViaFunnel
+          />
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex h-full w-full flex-col rounded-md">
+      <StepHeader
+        onBack={onBack}
+        title="Let's get your Learner's Licence"
+        subtitle="A quick form — our RTO team takes it from here"
+      />
+      <div className="scrollbar-hide flex-1 overflow-y-auto bg-white p-4">
+        <div className="container mx-auto p-4 text-center">
+          <h1 className="mb-4 text-2xl font-bold">LL Application Form</h1>
+          <p className="mb-6">
+            Keep your documents ready before proceeding. Fill in your details
+            and upload your documents right here — after submitting, you will be
+            able to book your appointment for OTP verification.
+          </p>
+          <Button
+            className="mb-4 w-full py-3 text-lg"
+            onClick={() => setIsPopupOpen(true)}
+          >
+            Documents List
+          </Button>
+          <div className="sticky bottom-0 space-y-3 border-t bg-white py-4">
+            <Button
+              className="w-full py-3 text-lg"
+              onClick={() => setContinueToForm(true)}
+            >
+              Continue to Form
+            </Button>
+            <Button className="w-full py-3 text-lg" onClick={handleNotReady}>
+              I do not have documents ready
+            </Button>
+          </div>
+          <ImagePopup
+            isOpen={isPopupOpen}
+            onClose={() => setIsPopupOpen(false)}
+            imageUrl="/assets/documents_list.jpg"
+            altText="Required Documents"
+          />
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // Step 3 of 3 of the funnel learner's OWN, separate onboarding. Reuses the
 // EXACT same upload mechanism as the normal flow's /createSchedule/uploadLL
 // (same "LL" storage bucket, same useUploadLLMutation) — this is the licence
@@ -22,6 +179,11 @@ import {
 // reason on the enrollment; this page shows it and lets the learner try
 // again, clearing the marker (same as the earlier resubmission mechanism,
 // now living only here instead of on the shared learner home).
+//
+// A learner who answered "No, not yet" to "Do you have a 4-wheeler driving
+// licence?" at booking time (has_a_DL === false) has nothing to upload —
+// they get the in-app RTO/LL application form instead (FunnelRtoOnboarding,
+// above), which prod already offers to anyone self-filling it.
 export default function FunnelLicenceUpload() {
   const { data: learner } = useLearner();
   const status = useCurrentFunnelLearnerStatus(learner?.id ?? null);
@@ -79,37 +241,28 @@ export default function FunnelLicenceUpload() {
     return <Navigate to="/funnel-onboarding/signature" replace />;
   }
 
-  const licenceName = learner.has_a_DL
-    ? "Driving Licence (DL)"
-    : "Learner's Licence (LL)";
+  if (learner.has_a_DL === false) {
+    return (
+      <FunnelRtoOnboarding
+        learnerId={learner.id}
+        onBack={() => navigate("/funnel-onboarding/signature")}
+      />
+    );
+  }
+
+  const licenceName = "Driving Licence (DL)";
 
   return (
     <div className="flex h-full w-full flex-col rounded-md">
-      <div className="flex flex-col rounded-b-[40px] bg-primary">
-        <div className="flex items-center justify-between p-4">
-          <Button
-            variant="ghost"
-            size="icon"
-            className="text-primary-foreground"
-            onClick={() => navigate("/funnel-onboarding/signature")}
-          >
-            <ArrowLeft className="h-6 w-6" />
-          </Button>
-          <span className="text-lg font-semibold text-primary-foreground">
-            3/3
-          </span>
-        </div>
-        <div className="relative z-10 rounded-b-[40px] bg-primary p-6 text-primary-foreground">
-          <h1 className="mb-1 text-xl font-semibold">
-            {status.resubmissionRequested
-              ? `Please re-upload your ${licenceName}`
-              : `Upload your ${licenceName}`}
-          </h1>
-          <p className="">
-            Our team verifies this before your classes are confirmed
-          </p>
-        </div>
-      </div>
+      <StepHeader
+        onBack={() => navigate("/funnel-onboarding/signature")}
+        title={
+          status.resubmissionRequested
+            ? `Please re-upload your ${licenceName}`
+            : `Upload your ${licenceName}`
+        }
+        subtitle="Our team verifies this before your classes are confirmed"
+      />
       <form onSubmit={handleSubmit} className="flex flex-1 flex-col">
         <div className="scrollbar-hide mx-auto mt-8 flex w-full max-w-96 flex-1 flex-col items-center gap-4 overflow-y-auto bg-white p-4">
           {status.resubmissionRequested && (

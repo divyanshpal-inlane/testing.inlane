@@ -77,6 +77,10 @@ export interface LLApplication {
   dl_test_passed_achieved?: boolean;
   created_at: string;
   updated_at: string;
+  /** This application came from the website funnel (self-filled in-app, or
+   * opened from a purchased RTO add-on) — traceability only, drives the
+   * "Website" badge; never changes how the application itself is handled. */
+  acquired_via_funnel?: boolean | null;
   Learner: {
     id: string;
     name: string | null;

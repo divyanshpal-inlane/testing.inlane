@@ -6,6 +6,7 @@ import {
   ArrowRight,
   CheckCircle2,
   Clock,
+  Globe,
   Plus,
   Search,
   Undo2,
@@ -877,13 +878,21 @@ export default function LLPipeline() {
                         : ""
                     }`}
                   >
-                    <div className="flex items-center justify-between">
-                      <span className="text-sm font-medium">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate text-sm font-medium">
                         {a.Learner?.name ?? "Unknown learner"}
                       </span>
-                      {(a.escalated || isLLFailureStatus(a.status)) && (
-                        <AlertTriangle className="h-4 w-4 text-red-500" />
-                      )}
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {a.acquired_via_funnel && (
+                          <Badge className="gap-1 border-sky-200 bg-sky-50 px-1.5 py-0 text-[10px] font-medium leading-4 text-sky-700 hover:bg-sky-50">
+                            <Globe className="h-2.5 w-2.5" />
+                            Website
+                          </Badge>
+                        )}
+                        {(a.escalated || isLLFailureStatus(a.status)) && (
+                          <AlertTriangle className="h-4 w-4 text-red-500" />
+                        )}
+                      </div>
                     </div>
                     <div className="text-xs text-gray-500">
                       {a.Learner?.phone}
@@ -1141,11 +1150,17 @@ function ApplicationDetail({
       <Card>
         <CardHeader className="p-3">
           <div className="flex items-center justify-between">
-            <CardTitle className="text-base">
+            <CardTitle className="flex items-center gap-2 text-base">
               {application.Learner?.name}{" "}
               <span className="text-sm font-normal text-gray-500">
                 {application.Learner?.phone} · {application.Learner?.area}
               </span>
+              {application.acquired_via_funnel && (
+                <Badge className="gap-1 border-sky-200 bg-sky-50 px-1.5 py-0 text-[10px] font-medium leading-4 text-sky-700 hover:bg-sky-50">
+                  <Globe className="h-2.5 w-2.5" />
+                  Website
+                </Badge>
+              )}
             </CardTitle>
             <StatusBadge status={application.status} />
           </div>

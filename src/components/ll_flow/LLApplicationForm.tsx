@@ -1,4 +1,10 @@
-import { CheckCircle2, FileUp, Loader2, XCircle } from "lucide-react";
+import {
+  ArrowLeft,
+  CheckCircle2,
+  FileUp,
+  Loader2,
+  XCircle,
+} from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -39,7 +45,22 @@ const MAX_FILE_MB = 10;
  * one or more documents. Supports multi-slot uploads (ID front/back,
  * rental agreement + bill, etc.).
  */
-export default function LLApplicationForm({ onDone }: { onDone?: () => void }) {
+export default function LLApplicationForm({
+  onDone,
+  onBack,
+  acquiredViaFunnel = false,
+}: {
+  onDone?: () => void;
+  /** Optional back action, rendered as an arrow next to the title. Omitted
+   * by every existing caller (LLJourney), so normal behaviour — no back
+   * arrow at all — is unchanged. Added for the funnel onboarding step,
+   * where "back" needs to return to the checklist screen before this form,
+   * not skip past it entirely. */
+  onBack?: () => void;
+  /** Traceability only (see useSubmitLLApplication) — omitted by every
+   * existing caller, so normal behaviour is unchanged. */
+  acquiredViaFunnel?: boolean;
+}) {
   const { toast } = useToast();
   const { data: learner } = useLearner();
   const { data: mine, isLoading } = useMyLLApplication(learner?.id);
@@ -195,6 +216,7 @@ export default function LLApplicationForm({ onDone }: { onDone?: () => void }) {
         learnerName: learner.name,
         formData: answers,
         uploads,
+        acquiredViaFunnel,
       },
       {
         onSuccess: () => setSubmitted(true),
@@ -222,7 +244,18 @@ export default function LLApplicationForm({ onDone }: { onDone?: () => void }) {
 
       <Card className="mt-4">
         <CardHeader className="rounded-t-xl bg-primary text-white">
-          <CardTitle className="text-xl font-bold">
+          <CardTitle className="flex items-center gap-2 text-xl font-bold">
+            {onBack && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="-ml-2 h-8 w-8 shrink-0 text-white hover:bg-white/10 hover:text-white"
+                onClick={onBack}
+              >
+                <ArrowLeft className="h-5 w-5" />
+              </Button>
+            )}
             LL Application — Your Details
           </CardTitle>
         </CardHeader>

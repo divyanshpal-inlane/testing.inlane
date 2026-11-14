@@ -27,6 +27,10 @@ export interface FunnelLearnerStatus {
   /** An Ops reject (review-booking) is asking for a fresh licence upload. */
   resubmissionRequested: boolean;
   resubmissionReason: string | null;
+  /** Booking-time answer to "Do you have a 4-wheeler driving licence?" —
+   * false means they have neither a DL nor an LL yet, so step 3 of
+   * onboarding is the in-app RTO/LL application form instead of an upload. */
+  hasADL: boolean | null;
   loading: boolean;
 }
 
@@ -37,6 +41,7 @@ const NOT_FUNNEL: FunnelLearnerStatus = {
   licenceUploaded: false,
   resubmissionRequested: false,
   resubmissionReason: null,
+  hasADL: null,
   loading: false,
 };
 
@@ -50,7 +55,7 @@ export function useFunnelLearnerStatus(
     queryFn: async () => {
       const { data: learner, error: learnerError } = await supabase
         .from("Learner")
-        .select("driving_motivation, signature_storage_path")
+        .select("driving_motivation, signature_storage_path, has_a_DL")
         .eq("id", learnerId as string)
         .maybeSingle();
       if (learnerError) throw learnerError;
@@ -70,7 +75,31 @@ export function useFunnelLearnerStatus(
       const latest = enrollments?.[0] ?? null;
 
       let licenceUploaded = false;
-      if (phone) {
+      if (learner?.has_a_DL === false) {
+        // No DL and no LL yet at booking time: "done" means they have
+        // actually filled the RTO/LL application in-app, not merely that a
+        // row exists — a course+RTO-addon purchase already opens one at
+        // 'payment_received' / 'docs_link_sent' (Ops's "send them a link"
+        // stage) before the learner has touched anything, so those two
+        // statuses must NOT count as done or step 3 gets skipped with
+        // nothing ever filled in.
+        // `ll_applications` is additive DDL not in the generated types yet
+        // (same pattern as queries/llCustomer.ts).
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const { data: app, error: appError } = await (supabase as any)
+          .from("ll_applications")
+          .select("id")
+          .eq("learner_id", learnerId as string)
+          .not(
+            "status",
+            "in",
+            "(payment_received,docs_link_sent,dl_delivered,closed)",
+          )
+          .limit(1)
+          .maybeSingle();
+        if (appError) throw appError;
+        licenceUploaded = !!app;
+      } else if (phone) {
         for (const format of getAllPhoneFormats(phone)) {
           const { data: files, error: listError } = await supabase.storage
             .from("LL")
@@ -90,6 +119,7 @@ export function useFunnelLearnerStatus(
         licenceUploaded,
         resubmissionRequested: !!latest?.licence_resubmission_requested_at,
         resubmissionReason: latest?.licence_resubmission_reason ?? null,
+        hasADL: learner?.has_a_DL ?? null,
       };
     },
   });

@@ -54,6 +54,11 @@ type FunnelRequest = {
     name: string | null;
     phone: string | null;
     email: string | null;
+    /** Booking-time "Do you have a 4-wheeler driving licence?" answer —
+     * false means they filled the in-app RTO/LL application instead of
+     * uploading a file, so licence evidence is an open ll_applications row,
+     * not the LL bucket. */
+    hasADL: boolean | null;
   } | null;
   course: { id: string; name: string | null } | null;
   slots: FunnelSlot[];
@@ -299,8 +304,17 @@ function RequestCard({
     !!llData &&
     !!llData.application &&
     unapprovedRequiredLLDocs(llData.documents).length === 0;
+  // A learner who answered "No" to "Do you have a 4-wheeler driving licence?"
+  // at booking time has nothing to upload to the LL bucket — they fill the
+  // in-app RTO/LL application instead. For them, simply having an open
+  // application is the licence evidence; full per-document Ops approval is a
+  // separate, later step on the LL Pipeline board, not a gate on this
+  // booking's approval.
+  const hasOpenLLApplication = !!llData?.application;
   const licenceMissing = (fresh: boolean | null = hasLicence) =>
-    fresh === false && !!llData && !docsApproved;
+    request.learner?.hasADL === false
+      ? !hasOpenLLApplication
+      : fresh === false && !!llData && !docsApproved;
 
   // The background check above only runs once per card mount, so a learner
   // who uploads AFTER the card was already on screen would otherwise still
