@@ -422,7 +422,7 @@ export default function AdminSchedules() {
   const [selectedSlot, setSelectedSlot] = useState<string | null>(null);
 
   const [newRequestFilter, setNewRequestFilter] = useState<
-    "all" | "course" | "demo" | "topup" | "unscheduled" | "in_progress"
+    "all" | "course" | "demo" | "topup"
   >("all");
 
   const completeRescheduleRequestMutation =
@@ -744,9 +744,21 @@ export default function AdminSchedules() {
     }
   };
 
-  const newRequests = useMemo(
+  // Learners whose slot is already formed (some real class booked, even if
+  // not everything the request originally asked for) do not belong in
+  // Learners Needing Schedule at all -- that queue is specifically for
+  // learners nobody has started scheduling yet. hasAnyRealSchedule is tagged
+  // server-side by withScheduleProgress (see src/lib/scheduling-requests.ts)
+  // from the same Schedule rows already fetched to compute this queue -- no
+  // extra query. (Nothing in the database is touched or removed here; this
+  // only changes what this one list displays.)
+  const newRequestsRaw = useMemo(
     () => requests?.filter((r) => (r.type as string) === "new"),
     [requests],
+  );
+  const newRequests = useMemo(
+    () => newRequestsRaw?.filter((r) => !r.hasAnyRealSchedule),
+    [newRequestsRaw],
   );
   const newRequestLearnerIds = useMemo(
     () =>
@@ -786,29 +798,11 @@ export default function AdminSchedules() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [newRequests, enrollmentTypeMap],
   );
-  // "Learners Needing Schedule" used to lump two very different situations
-  // into one count: a learner with ZERO real classes booked (nobody has
-  // started scheduling them), and a learner mid-course who already has SOME
-  // real classes but not everything this request originally asked for. The
-  // first is the actual backlog; the second is active progress. Split via
-  // hasAnyRealSchedule, tagged server-side by withScheduleProgress (see
-  // src/lib/scheduling-requests.ts) from the same Schedule rows already
-  // fetched to compute this queue -- no extra query.
-  const newUnscheduledRequests = useMemo(
-    () => newRequests?.filter((r) => !r.hasAnyRealSchedule),
-    [newRequests],
-  );
-  const newInProgressRequests = useMemo(
-    () => newRequests?.filter((r) => r.hasAnyRealSchedule),
-    [newRequests],
-  );
   const filteredNewRequests = useMemo(() => {
     if (!newRequests) return newRequests;
     if (newRequestFilter === "course") return newCourseRequests;
     if (newRequestFilter === "demo") return newDemoRequests;
     if (newRequestFilter === "topup") return newTopupRequests;
-    if (newRequestFilter === "unscheduled") return newUnscheduledRequests;
-    if (newRequestFilter === "in_progress") return newInProgressRequests;
     return newRequests;
   }, [
     newRequestFilter,
@@ -816,8 +810,6 @@ export default function AdminSchedules() {
     newCourseRequests,
     newDemoRequests,
     newTopupRequests,
-    newUnscheduledRequests,
-    newInProgressRequests,
   ]);
   const rescheduleRequests = useMemo(
     () =>
@@ -1481,44 +1473,19 @@ export default function AdminSchedules() {
                       </button>
                     ))}
                   </div>
-                  {/* Separate the real backlog (zero classes booked) from
-                      learners already mid-course -- see the memo above for
-                      why "all" alone was misleading. */}
-                  <div className="mt-1 flex flex-wrap gap-1">
-                    {(
-                      [
-                        [
-                          "unscheduled",
-                          "not started",
-                          newUnscheduledRequests?.length ?? 0,
-                        ],
-                        [
-                          "in_progress",
-                          "in progress",
-                          newInProgressRequests?.length ?? 0,
-                        ],
-                      ] as const
-                    ).map(([key, label, count]) => (
-                      <button
-                        key={key}
-                        onClick={() => setNewRequestFilter(key)}
-                        className={`rounded-full px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide transition ${
-                          newRequestFilter === key
-                            ? "bg-primary text-primary-foreground"
-                            : key === "unscheduled"
-                              ? "bg-amber-100 text-amber-800 hover:bg-amber-200"
-                              : "bg-muted text-muted-foreground hover:bg-muted/70"
-                        }`}
-                        title={
-                          key === "unscheduled"
-                            ? "No real classes booked yet"
-                            : "Already has some real classes booked, but not everything requested"
-                        }
-                      >
-                        {label} {count}
-                      </button>
-                    ))}
-                  </div>
+                  {/* Learners who already have some real class booked (slot
+                      already formed) are excluded from newRequests above --
+                      they don't belong in this "hasn't been touched yet"
+                      queue. This is a read-only note, not a filter: nothing
+                      in the database is affected, only what this list shows. */}
+                  {newRequestsRaw &&
+                    newRequests &&
+                    newRequestsRaw.length > newRequests.length && (
+                      <p className="mt-1 text-[10px] text-muted-foreground">
+                        +{newRequestsRaw.length - newRequests.length} already in
+                        progress (some classes booked) — not shown here
+                      </p>
+                    )}
                 </CardHeader>
                 <CardContent className="p-3 pt-0">
                   <ScrollArea className="h-[calc(100vh-280px)]">
