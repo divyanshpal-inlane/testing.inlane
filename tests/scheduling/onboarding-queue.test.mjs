@@ -266,7 +266,7 @@ test("lesson10 queues a request; reschedule does not duplicate its existing requ
   }
 });
 
-const { filterUnfulfilledSchedulingRequests } = load(
+const { filterUnfulfilledSchedulingRequests, withScheduleProgress } = load(
   "src/lib/scheduling-requests.ts",
   {},
 );
@@ -282,7 +282,10 @@ function queries(supabase = {}) {
       useInfiniteQuery: (options) => options,
     },
     "@/lib/supabaseClient": { supabase },
-    "@/lib/scheduling-requests": { filterUnfulfilledSchedulingRequests },
+    "@/lib/scheduling-requests": {
+      filterUnfulfilledSchedulingRequests,
+      withScheduleProgress,
+    },
   });
   const learner = load("src/queries/learner.ts", {
     "@tanstack/react-query": {
@@ -560,14 +563,18 @@ test("regular and infinite admin queries both show unscheduled/cancelled learner
     ],
   );
   const q = queries(db).preferences;
-  assert.deepEqual(await q.useSchedulingRequests().queryFn(), [
-    ready,
-    cancelled,
-  ]);
+  // Neither remaining learner has a qualifying real schedule of their own
+  // (learner-2's is 'cancelled', learner-1 has none at all), so both are
+  // tagged hasAnyRealSchedule: false -- see withScheduleProgress.
+  const expected = [
+    { ...ready, hasAnyRealSchedule: false },
+    { ...cancelled, hasAnyRealSchedule: false },
+  ];
+  assert.deepEqual(await q.useSchedulingRequests().queryFn(), expected);
   const page = await q
     .useInfiniteSchedulingRequests()
     .queryFn({ pageParam: 25 });
-  assert.deepEqual(page.data, [ready, cancelled]);
+  assert.deepEqual(page.data, expected);
   assert.deepEqual(db.ranges, [[25, 49]]);
   assert.deepEqual(db.orders, [
     ["reschedule_requests", "created_at", { ascending: false }],
@@ -599,7 +606,7 @@ test("infinite queue continues loading when a full page contains mostly fulfille
     queueDatabase(requests, schedules),
   ).preferences.useInfiniteSchedulingRequests();
   const page = await query.queryFn({ pageParam: 0 });
-  assert.deepEqual(page.data, [requests[24]]);
+  assert.deepEqual(page.data, [{ ...requests[24], hasAnyRealSchedule: false }]);
   assert.equal(page.hasMoreInDb, true);
   assert.equal(query.getNextPageParam(page, [page]), 25);
 });

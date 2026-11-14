@@ -7,7 +7,10 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 
-import { filterUnfulfilledSchedulingRequests } from "@/lib/scheduling-requests";
+import {
+  filterUnfulfilledSchedulingRequests,
+  withScheduleProgress,
+} from "@/lib/scheduling-requests";
 import { supabase } from "@/lib/supabaseClient";
 import { Database } from "@/types/database.types";
 import { TimeSlot } from "@/types/schedule";
@@ -144,8 +147,8 @@ export function useSchedulingRequests() {
         return learners;
       }
 
-      return filterUnfulfilledSchedulingRequests(
-        learners,
+      return withScheduleProgress(
+        filterUnfulfilledSchedulingRequests(learners, existingSchedules ?? []),
         existingSchedules ?? [],
       );
     },
@@ -209,8 +212,8 @@ export function useInfiniteSchedulingRequests() {
         return { data: learners, hasMoreInDb: rawFetchedCount >= BATCH_SIZE };
       }
 
-      const filteredLearners = filterUnfulfilledSchedulingRequests(
-        learners,
+      const filteredLearners = withScheduleProgress(
+        filterUnfulfilledSchedulingRequests(learners, existingSchedules ?? []),
         existingSchedules ?? [],
       );
 
@@ -257,9 +260,7 @@ export function useEnrollmentTypesByLearner(learnerIds: string[]) {
       for (const e of data || []) {
         if (latestByLearner.has(e.learner_id)) continue;
         const progress = e.progress as
-          | { type?: string; total_hours?: number }
-          | null
-          | undefined;
+          { type?: string; total_hours?: number } | null | undefined;
         latestByLearner.set(e.learner_id, {
           type: progress?.type ?? (e.course_id ? "course" : null),
           hours: progress?.total_hours ?? null,
