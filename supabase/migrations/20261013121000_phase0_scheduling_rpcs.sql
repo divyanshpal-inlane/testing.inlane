@@ -153,8 +153,14 @@ BEGIN
  SELECT value INTO cfg FROM app_settings WHERE key='booking_flow';
  IF cfg IS NULL OR cfg->>'enabled'<>'true' THEN RETURN 'payment_operational_hold'; END IF;
  smin:=extract(epoch FROM p_schedule.start_time)/60; emin:=extract(epoch FROM p_schedule.end_time)/60;
- -- Standard Trainer Reallocation (p_affected set) never blocks a free time on the travel gap.
- gap:=CASE WHEN p_affected.id IS NOT NULL THEN 0 ELSE coalesce((cfg->>'instructor_gap_minutes')::numeric,0) END;
+ -- The travel gap blocks AUTOMATIC flows only. A slot an Ops human explicitly picked
+ -- (standard Trainer Reallocation via p_affected, or any manual change with
+ -- p_automatic=false, e.g. the Reschedule Lesson dialog) never fails on the buffer
+ -- alone: a real overlap still blocks. This matches the client-side pre-check
+ -- (checkScheduleConflict), which flags overlaps and unavailability but no gap -
+ -- before this, moving a class into a genuinely free hour that merely TOUCHED another
+ -- learner's class was rejected with 'no_available_slot' while every pre-check passed.
+ gap:=CASE WHEN p_affected.id IS NOT NULL OR NOT p_automatic THEN 0 ELSE coalesce((cfg->>'instructor_gap_minutes')::numeric,0) END;
  IF smin IS NULL OR emin IS NULL OR smin>=emin OR cfg->>'slot_start' IS NULL OR cfg->>'slot_end' IS NULL
   OR smin<extract(epoch FROM (cfg->>'slot_start')::time)/60 OR emin>extract(epoch FROM (cfg->>'slot_end')::time)/60 THEN RETURN 'no_available_slot'; END IF;
  IF p_automatic THEN
@@ -330,6 +336,49 @@ BEGIN
  PERFORM set_config('phase0.change_context',coalesce(context,''),true);
  RETURN result;
 END $$;
+
+-- Records a class that ALREADY TOOK PLACE (e.g. completed by hand, outside the OTP flow) on the date/time it
+-- really happened, as ONE audited step: move the class to that slot and mark it completed. Ordinary
+-- rescheduling must stay in the future and pass the availability rules; those rules answer "can this class be
+-- booked?", which is the wrong question for something that already happened. What still applies: an unstarted
+-- booked class, not future-dated, same duration, and neither the instructor nor the learner can be in two
+-- classes at once. No OTP timestamps are written, so it stays "Manually Done" and never counts for payout.
+CREATE FUNCTION public.ops_record_manual_completion(p_change jsonb,p_reason_code text,p_responsible_party text DEFAULT 'operations',p_note text DEFAULT NULL)
+RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=public AS $$
+DECLARE old_row "Schedule"; target "Schedule"; context text; operation uuid:=gen_random_uuid(); new_date date; new_start time; new_end time;
+BEGIN
+ IF NOT public.phase0_can_manage() THEN RAISE EXCEPTION 'Scheduling permission required' USING ERRCODE='42501'; END IF;
+ IF NOT EXISTS(SELECT 1 FROM cancel_reasons WHERE code=p_reason_code AND active) THEN RAISE EXCEPTION 'Invalid/inactive change reason'; END IF;
+ IF p_responsible_party NOT IN ('instructor','learner','operations','system','unknown') OR p_responsible_party IS NULL THEN RAISE EXCEPTION 'Invalid responsible party'; END IF;
+ IF jsonb_typeof(p_change) IS DISTINCT FROM 'object' THEN RAISE EXCEPTION 'Supply the class and the date/time it took place'; END IF;
+ PERFORM pg_advisory_xact_lock(730093001); -- Same key/order as every other scheduling writer.
+ SELECT * INTO old_row FROM "Schedule" WHERE id=(p_change->>'id')::bigint FOR UPDATE;
+ IF NOT FOUND THEN RAISE EXCEPTION 'Class not found'; END IF;
+ IF p_change->'expected' IS NULL OR NOT (p_change->'expected' ?& ARRAY['instructor_id','date','start_time','end_time','status']) OR NOT public.phase0_schedule_snapshot(old_row) @> (p_change->'expected') THEN RAISE EXCEPTION 'Class changed. Refresh before retrying' USING ERRCODE='40001'; END IF;
+ IF old_row."isTentative" IS TRUE THEN RAISE EXCEPTION 'Use the tentative schedule workflow'; END IF;
+ IF coalesce(old_row.status,'') NOT IN ('booked','reschedule_requested') OR old_row.started_at IS NOT NULL OR old_row.ended_at IS NOT NULL THEN RAISE EXCEPTION 'Only a booked class that has not started can be recorded as completed'; END IF;
+ new_date:=(p_change->>'date')::date; new_start:=(p_change->>'start_time')::time; new_end:=(p_change->>'end_time')::time;
+ IF new_date IS NULL OR new_start IS NULL OR new_end IS NULL OR new_start>=new_end THEN RAISE EXCEPTION 'Invalid class interval' USING ERRCODE='23514'; END IF;
+ IF new_end-new_start<>old_row.end_time-old_row.start_time THEN RAISE EXCEPTION 'Preserve the class duration'; END IF;
+ IF (new_date+new_start) AT TIME ZONE 'Asia/Kolkata'>now() THEN RAISE EXCEPTION 'This class has not started yet; only a class that already took place can be recorded as completed' USING ERRCODE='23514'; END IF;
+ IF old_row.instructor_id IS NOT NULL AND EXISTS(SELECT 1 FROM "Schedule" s WHERE s.id<>old_row.id AND s.instructor_id=old_row.instructor_id AND s.date=new_date
+   AND public.schedule_blocks_instructor(s.status) AND s.start_time<new_end AND new_start<s.end_time) THEN
+  RAISE EXCEPTION 'The instructor already has another class at that time' USING ERRCODE='23P01'; END IF;
+ IF old_row.learner_id IS NOT NULL AND EXISTS(SELECT 1 FROM "Schedule" s WHERE s.id<>old_row.id AND s.learner_id=old_row.learner_id AND s.date=new_date
+   AND public.schedule_blocks_instructor(s.status) AND s.start_time<new_end AND new_start<s.end_time) THEN
+  RAISE EXCEPTION 'The learner already has another class at that time' USING ERRCODE='23P01'; END IF;
+ context:=current_setting('phase0.change_context',true);
+ PERFORM set_config('phase0.change_context',jsonb_build_object('actor_id',auth.uid(),'initiator','operations','responsible_party',p_responsible_party,
+  'reason_code',p_reason_code,'note',p_note,'operation_id',operation,'source','manual_completion')::text,true);
+ UPDATE "Schedule" SET date=new_date,start_time=new_start,end_time=new_end,status='completed',
+   calendar_sequence=coalesce(calendar_sequence,0)+CASE WHEN ROW(old_row.date,old_row.start_time,old_row.end_time)
+     IS DISTINCT FROM ROW(new_date,new_start,new_end) THEN 1 ELSE 0 END
+   WHERE id=old_row.id RETURNING * INTO target;
+ PERFORM set_config('phase0.change_context',coalesce(context,''),true);
+ RETURN public.phase0_schedule_snapshot(target)||jsonb_build_object('previous_schedule',public.phase0_schedule_snapshot(old_row));
+END $$;
+REVOKE ALL ON FUNCTION public.ops_record_manual_completion(jsonb,text,text,text) FROM PUBLIC,anon,authenticated;
+GRANT EXECUTE ON FUNCTION public.ops_record_manual_completion(jsonb,text,text,text) TO authenticated;
 
 CREATE TABLE public.schedule_request_execution (
  request_id uuid PRIMARY KEY REFERENCES public.reschedule_requests(id),

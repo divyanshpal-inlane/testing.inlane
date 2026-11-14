@@ -1412,6 +1412,15 @@ export type Database = {
         };
         Returns: Json;
       };
+      ops_record_manual_completion: {
+        Args: {
+          p_change: Json;
+          p_reason_code: string;
+          p_responsible_party?: string;
+          p_note?: string;
+        };
+        Returns: Json;
+      };
       ops_fulfill_schedule_request: {
         Args: {
           p_request_id: string;
