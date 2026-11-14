@@ -439,7 +439,16 @@ test("a request with no enrollment_id falls back to matching the learner's sched
   ]);
 });
 
-test("Phase 0 enrollment isolation applies to real and virtual requests", () => {
+// Matching used to additionally require the schedule's enrollment_id to
+// equal the request's. Verified live (2026-11) that this is actively
+// harmful: a real request wanted enrollment_id A, but every one of the
+// learner's 23 real completed classes for those exact lesson_ids was filed
+// under a DIFFERENT enrollment_id B (a second/duplicate enrollment row for
+// the same learner+course) -- a real, non-null enrollment_id on both sides,
+// still a false negative. The exact lesson_id match (or, for virtual
+// lessons, the recent-class count) is what actually proves fulfillment;
+// enrollment_id is no longer consulted at all.
+test("a learner's schedule under ANY enrollment (or none) can fulfill a request, real or virtual", () => {
   for (const lesson_ids of [["lesson-1"], ["virtual-lesson-1"]]) {
     const request = queueRequest({ lesson_ids });
     const lesson_id = lesson_ids[0].startsWith("virtual-") ? null : "lesson-1";
@@ -449,7 +458,7 @@ test("Phase 0 enrollment isolation applies to real and virtual requests", () => 
           [request],
           [scheduled({ lesson_id, enrollment_id })],
         ),
-        [request],
+        [],
       );
     }
   }
@@ -471,11 +480,20 @@ test("missed, tentative and unknown-status schedules cannot hide ready learners"
   }
 });
 
-test("virtual requests only count null-lesson schedules, not unrelated course rows", () => {
+// A virtual-lesson request is fulfilled once the learner has at least as
+// many qualifying recent classes as lessons requested -- a real (non-null)
+// lesson_id counts too, not just a null one. Previously only a null-lesson
+// class counted, which stopped matching the moment a demo/custom
+// enrollment's "new" request was superseded by the learner buying a real
+// predefined course: verified live examples where a request asked for 1-3
+// virtual lessons and the learner already had 11-15 REAL, non-null-lesson
+// classes booked under the new course, yet still showed as needing
+// scheduling.
+test("virtual requests are fulfilled by enough recent classes, real-lesson or null-lesson alike", () => {
   const request = queueRequest({ lesson_ids: ["virtual-lesson-1"] });
   assert.deepEqual(
     filterUnfulfilledSchedulingRequests([request], [scheduled()]),
-    [request],
+    [],
   );
   assert.deepEqual(
     filterUnfulfilledSchedulingRequests(
@@ -484,6 +502,10 @@ test("virtual requests only count null-lesson schedules, not unrelated course ro
     ),
     [],
   );
+  // Still unfulfilled: no qualifying recent class at all.
+  assert.deepEqual(filterUnfulfilledSchedulingRequests([request], []), [
+    request,
+  ]);
 });
 
 function queueDatabase(requests, schedules) {

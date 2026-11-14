@@ -102,11 +102,18 @@ for (const name of ["useSchedulingRequests", "useInfiniteSchedulingRequests"]) {
     });
     return Array.isArray(result) ? result : result.data;
   }
-  test(`${name}: another enrollment cannot hide a paid scheduling request`, async () => {
+  // enrollment_id is no longer consulted at all when checking fulfillment:
+  // verified live (2026-11) that a real request's enrollment_id can itself
+  // be stale (a second/duplicate enrollment row for the same learner+course
+  // existed, and every one of the learner's real classes was filed under
+  // THAT one instead) -- so a schedule under a *different* enrollment_id is
+  // exactly the case that must still count. The exact lesson_id match (or,
+  // for virtual lessons, the recent-class count) is the real guarantee.
+  test(`${name}: a schedule under a different enrollment_id still fulfills the request`, async () => {
     assert.equal(
       (await run(request, [{ ...scheduled, enrollment_id: "other-course" }]))
         .length,
-      1,
+      0,
     );
   });
   test(`${name}: missed/cancelled/tentative classes cannot fulfill the queue`, async () => {
@@ -132,13 +139,16 @@ for (const name of ["useSchedulingRequests", "useInfiniteSchedulingRequests"]) {
       (await run({ ...request, enrollment_id: null }, [scheduled])).length,
       0,
     );
+    // A virtual-lesson request is fulfilled by having enough recent
+    // qualifying classes at all -- a real (non-null) lesson_id counts too,
+    // not just a null one (see the dedicated virtual-fulfillment test below).
     assert.equal(
       (
         await run({ ...request, enrollment_id: null }, [
           { ...scheduled, lesson_id: "unrelated-lesson" },
         ])
       ).length,
-      1,
+      0,
     );
     assert.equal(
       (await run({ ...request, enrollment_id: null }, [])).length,

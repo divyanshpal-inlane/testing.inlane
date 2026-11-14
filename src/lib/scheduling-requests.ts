@@ -56,10 +56,18 @@ export function filterUnfulfilledSchedulingRequests<T extends QueueRequest>(
   requests: T[],
   schedules: ExistingSchedule[],
 ): T[] {
-  const byEnrollment = new Map<string, ExistingSchedule[]>();
-  // Fallback index for requests with no enrollment_id (see below) -- every
-  // qualifying schedule for the learner, regardless of which enrollment it
-  // belongs to.
+  // Keyed by learner_id only. enrollment_id has proven unreliable as a
+  // narrowing key: verified live example (2026-11) -- a request wanted
+  // enrollment_id A, but every one of the learner's 23 real completed
+  // classes for those exact lesson_ids was filed under a DIFFERENT
+  // enrollment_id B (a second/duplicate enrollment row for the same
+  // learner+course). Matching by enrollment therefore produced false
+  // negatives even with a real, non-null enrollment_id on both sides -- not
+  // just the already-fixed null-enrollment_id case. The exact lesson_id
+  // match below is what actually proves fulfillment ("never fulfill ... an
+  // unrelated lesson"); the enrollment key was never the correctness
+  // guarantee, just a first-pass narrowing that turned out to be unsafe to
+  // rely on.
   const byLearner = new Map<string, ExistingSchedule[]>();
   for (const schedule of schedules) {
     if (
@@ -73,11 +81,6 @@ export function filterUnfulfilledSchedulingRequests<T extends QueueRequest>(
     const learnerRows = byLearner.get(schedule.learner_id) ?? [];
     learnerRows.push(schedule);
     byLearner.set(schedule.learner_id, learnerRows);
-    if (!schedule.enrollment_id) continue;
-    const key = `${schedule.learner_id}/${schedule.enrollment_id}`;
-    const rows = byEnrollment.get(key) ?? [];
-    rows.push(schedule);
-    byEnrollment.set(key, rows);
   }
 
   return requests.filter((request) => {
@@ -90,33 +93,25 @@ export function filterUnfulfilledSchedulingRequests<T extends QueueRequest>(
     const requestedAt = Date.parse(request.created_at);
     if (!lessons.length || !Number.isFinite(requestedAt)) return true;
 
-    // A request with no enrollment_id (e.g. the one-time
-    // 20261006000000_recover_missing_new_scheduling_requests.sql backfill,
-    // which never set it) cannot be matched by enrollment -- fall back to
-    // every qualifying schedule the learner has, of any enrollment. This is
-    // still safe: the exact lesson_id match below is what actually proves
-    // fulfillment ("never fulfill ... an unrelated lesson"), the enrollment
-    // key was only ever a first-pass narrowing, not the correctness
-    // guarantee. Without this fallback, every request missing enrollment_id
-    // was unconditionally treated as still pending forever, however many
-    // real classes the learner had already completed.
-    const pool = request.enrollment_id
-      ? (byEnrollment.get(`${request.learner_id}/${request.enrollment_id}`) ??
-        [])
-      : (byLearner.get(request.learner_id) ?? []);
+    const pool = byLearner.get(request.learner_id) ?? [];
     const recent = pool.filter(
       (row) => Date.parse(row.created_at!) >= requestedAt - FULFILL_BACKDATE_MS,
     );
 
-    // Virtual lessons have no Lesson FK yet; only null-lesson classes in the
-    // actual enrollment can fulfill them. Real lesson IDs are matched distinctly
-    // so duplicate schedules for one lesson cannot hide a missing lesson.
+    // Virtual lessons have no Lesson FK yet, so they can't be matched by ID --
+    // any qualifying recent class counts toward the requested count instead.
+    // (Previously only a null-lesson_id class counted, which stopped
+    // matching the moment a demo/custom enrollment's "new" request was
+    // superseded by the learner buying a real predefined course: verified
+    // live examples where a request asked for 1-3 virtual lessons and the
+    // learner already had 11-15 REAL, non-null-lesson_id classes booked
+    // under the new course, yet still showed as needing scheduling.)
     const virtual = lessons.filter((id) => id.startsWith("virtual-lesson-"));
     const real = lessons.filter((id) => !id.startsWith("virtual-lesson-"));
     const scheduledLessons = new Set(recent.map((row) => row.lesson_id));
     const realFulfilled = real.every((id) => scheduledLessons.has(id));
     const virtualFulfilled =
-      recent.filter((row) => row.lesson_id == null).length >= virtual.length;
+      virtual.length === 0 || recent.length >= virtual.length;
     return !(realFulfilled && virtualFulfilled);
   });
 }
