@@ -6,6 +6,8 @@ import {
   ArrowRight,
   CheckCircle2,
   Clock,
+  Download,
+  Loader2,
   Plus,
   Search,
   Undo2,
@@ -62,9 +64,12 @@ import {
   llStageLabel,
 } from "@/constants/llPipeline";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
+import { downloadCSV } from "@/queries/lessonsDashboard";
 import {
+  fetchLLApplicationsForExport,
   LL_PIPELINE_PAGE_SIZE,
   LLApplication,
+  llApplicationsToCSV,
   llDocumentUrl,
   LLPipelineFilters,
   normalizeLLPipelineFilters,
@@ -219,6 +224,7 @@ export default function LLPipeline() {
   const [selectedRoutes, setSelectedRoutes] = useState<string[]>(() =>
     parseRoutesFromSearchParams(searchParams),
   );
+  const [isExporting, setIsExporting] = useState(false);
 
   const updateStatus = useUpdateLLStatus();
   const revertStatus = useRevertLLStatus();
@@ -354,6 +360,36 @@ export default function LLPipeline() {
   const pipeline = useLLApplicationsPage(filters, listPage, !isSearchPending);
   const applications = pipeline.data?.data ?? [];
   const totalRecords = pipeline.data?.total ?? 0;
+  const handleExport = async () => {
+    if (isExporting || isSearchPending || pipeline.isFetching) return;
+
+    setIsExporting(true);
+    try {
+      const exported = await fetchLLApplicationsForExport(filters);
+      if (exported.length === 0) {
+        toast({ title: "No applications to export" });
+        return;
+      }
+
+      const filename = `ll_dl_pipeline_${format(new Date(), "yyyy-MM-dd")}.csv`;
+      downloadCSV(filename, llApplicationsToCSV(exported));
+      toast({
+        title: "Export complete",
+        description: `Exported ${exported.length} applications.`,
+      });
+    } catch (error) {
+      toast({
+        title: "Export failed",
+        description:
+          error instanceof Error
+            ? error.message
+            : "Could not export pipeline applications.",
+        variant: "destructive",
+      });
+    } finally {
+      setIsExporting(false);
+    }
+  };
   const totalPages = Math.max(
     1,
     Math.ceil(totalRecords / LL_PIPELINE_PAGE_SIZE),
@@ -445,6 +481,24 @@ export default function LLPipeline() {
             <h1 className="text-2xl font-bold">LL → DL Pipeline</h1>
           </div>
           <div className="flex items-center gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={handleExport}
+              disabled={
+                isExporting ||
+                pipeline.isFetching ||
+                isSearchPending ||
+                totalRecords === 0
+              }
+            >
+              {isExporting ? (
+                <Loader2 className="mr-1 h-4 w-4 animate-spin" />
+              ) : (
+                <Download className="mr-1 h-4 w-4" />
+              )}
+              {isExporting ? "Exporting…" : "Export CSV"}
+            </Button>
             <Button
               variant="outline"
               size="sm"
