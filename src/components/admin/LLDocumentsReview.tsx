@@ -40,9 +40,13 @@ const MAX_DOCUMENT_SIZE_BYTES = 10 * 1024 * 1024;
 export default function LLDocumentsReview({
   application,
   actorName,
+  actorId,
+  actorPhone,
 }: {
   application: LLApplication;
   actorName: string | null;
+  actorId: string | null;
+  actorPhone: string | null;
 }) {
   const { toast } = useToast();
   const { data: documents, isLoading } = useLLDocuments(application.id);
@@ -83,7 +87,15 @@ export default function LLDocumentsReview({
     rejectionReason?: string,
   ) =>
     review.mutate(
-      { doc, status, rejectionReason, actorName, docLabel: docLabel(doc) },
+      {
+        doc,
+        status,
+        rejectionReason,
+        actorName,
+        actorId,
+        actorPhone,
+        docLabel: docLabel(doc),
+      },
       {
         onSuccess: () => {
           setRejectingId(null);
@@ -140,7 +152,15 @@ export default function LLDocumentsReview({
     }
 
     replace.mutate(
-      { application, doc, file, actorName, docLabel: docLabel(doc) },
+      {
+        application,
+        doc,
+        file,
+        actorName,
+        actorId,
+        actorPhone,
+        docLabel: docLabel(doc),
+      },
       {
         onSuccess: ({ returnedToReview }) =>
           toast({

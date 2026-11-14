@@ -93,6 +93,8 @@ export interface LLPipelineEvent {
   from_status: string | null;
   to_status: string | null;
   actor_name: string | null;
+  actor_id: string | null;
+  actor_phone: string | null;
   note: string | null;
   changes: { field: string; label: string; old: unknown; new: unknown }[];
   created_at: string;
@@ -535,6 +537,8 @@ async function appendEvent(event: {
   from_status?: string | null;
   to_status?: string | null;
   actor_name?: string | null;
+  actor_id?: string | null;
+  actor_phone?: string | null;
   note?: string | null;
   changes?: { field: string; label: string; old: unknown; new: unknown }[];
 }) {
@@ -577,10 +581,14 @@ export function useCreateLLApplication() {
       learnerId,
       services,
       actorName,
+      actorId,
+      actorPhone,
     }: {
       learnerId: string;
       services: string[];
       actorName?: string | null;
+      actorId?: string | null;
+      actorPhone?: string | null;
     }) => {
       const existing = await findActiveLLApplication(learnerId);
       if (existing) return { kind: "existing" as const, application: existing };
@@ -605,6 +613,8 @@ export function useCreateLLApplication() {
         event_type: "status_change",
         to_status: "payment_received",
         actor_name: actorName,
+        actor_id: actorId,
+        actor_phone: actorPhone,
         note: "Application created",
       });
       return { kind: "created" as const, id: data.id as string };
@@ -721,6 +731,7 @@ export function useUpdateLLStatus() {
       note,
       actorName,
       actorId,
+      actorPhone,
       extraFields,
     }: {
       application: LLApplication;
@@ -729,6 +740,7 @@ export function useUpdateLLStatus() {
       actorName?: string | null;
       /** Admin user id — stored on the timeline for stronger audit. */
       actorId?: string | null;
+      actorPhone?: string | null;
       /** Fields to persist together with the transition (e.g. ll_type, escalated). */
       extraFields?: Partial<LLApplication>;
     }) => {
@@ -781,6 +793,8 @@ export function useUpdateLLStatus() {
         from_status: application.status,
         to_status: toStatus,
         actor_name: actorName,
+        actor_id: actorId,
+        actor_phone: actorPhone,
         note: note ?? null,
         changes: actorId
           ? [{ field: "actor_id", label: "Actor ID", old: null, new: actorId }]
@@ -831,12 +845,14 @@ export function useRevertLLStatus() {
       reason,
       actorName,
       actorId,
+      actorPhone,
     }: {
       application: LLApplication;
       toStatus: string;
       reason: string;
       actorName?: string | null;
       actorId?: string | null;
+      actorPhone?: string | null;
     }) => {
       const trimmed = reason.trim();
       if (!trimmed) {
@@ -866,6 +882,8 @@ export function useRevertLLStatus() {
         from_status: application.status,
         to_status: toStatus,
         actor_name: actorName,
+        actor_id: actorId,
+        actor_phone: actorPhone,
         note: trimmed,
         changes: [
           ...(actorId
@@ -952,11 +970,15 @@ export function useUploadLLCard() {
       application,
       file,
       actorName,
+      actorId,
+      actorPhone,
       docType = "ll_card",
     }: {
       application: LLApplication;
       file: File;
       actorName?: string | null;
+      actorId?: string | null;
+      actorPhone?: string | null;
       docType?: "ll_card" | "dl_card";
     }) => {
       const ext = file.name.split(".").pop()?.toLowerCase() || "pdf";
@@ -993,6 +1015,8 @@ export function useUploadLLCard() {
         learner_id: application.learner_id,
         event_type: "note",
         actor_name: actorName,
+        actor_id: actorId,
+        actor_phone: actorPhone,
         note: `${docType === "dl_card" ? "DL" : "LL"} card uploaded — customer can now download it`,
       });
     },
@@ -1015,12 +1039,16 @@ export function useReviewLLDocument() {
       status,
       rejectionReason,
       actorName,
+      actorId,
+      actorPhone,
       docLabel,
     }: {
       doc: LLDocument;
       status: "approved" | "rejected";
       rejectionReason?: string;
       actorName?: string | null;
+      actorId?: string | null;
+      actorPhone?: string | null;
       docLabel: string;
     }) => {
       const { error } = await sb
@@ -1039,6 +1067,8 @@ export function useReviewLLDocument() {
         learner_id: doc.learner_id,
         event_type: "note",
         actor_name: actorName,
+        actor_id: actorId,
+        actor_phone: actorPhone,
         note:
           status === "approved"
             ? `Document approved: ${docLabel}`
@@ -1061,12 +1091,16 @@ export function useAdminReplaceLLDocument() {
       doc,
       file,
       actorName,
+      actorId,
+      actorPhone,
       docLabel,
     }: {
       application: LLApplication;
       doc: LLDocument;
       file: File;
       actorName?: string | null;
+      actorId?: string | null;
+      actorPhone?: string | null;
       docLabel: string;
     }) => {
       if (doc.status !== "rejected") {
@@ -1112,6 +1146,8 @@ export function useAdminReplaceLLDocument() {
         learner_id: application.learner_id,
         event_type: "note",
         actor_name: actorName,
+        actor_id: actorId,
+        actor_phone: actorPhone,
         note: `Document replaced by RTO team: ${docLabel} — ${file.name}`,
       });
 
@@ -1149,6 +1185,8 @@ export function useAdminReplaceLLDocument() {
             from_status: "docs_rejected",
             to_status: "docs_submitted",
             actor_name: actorName,
+            actor_id: actorId,
+            actor_phone: actorPhone,
             note: "All rejected documents were replaced by the RTO team",
           });
 
@@ -1177,6 +1215,8 @@ export function useAdminReplaceLLDocument() {
             from_status: "docs_submitted",
             to_status: "docs_under_review",
             actor_name: actorName,
+            actor_id: actorId,
+            actor_phone: actorPhone,
             note: "RTO team replacement submitted — documents returned to review",
           });
         }
@@ -1202,10 +1242,14 @@ export function useUpdateLLFields() {
       application,
       fields,
       actorName,
+      actorId,
+      actorPhone,
     }: {
       application: LLApplication;
       fields: Partial<LLApplication>;
       actorName?: string | null;
+      actorId?: string | null;
+      actorPhone?: string | null;
     }) => {
       const changes = Object.entries(fields)
         .filter(
@@ -1253,6 +1297,8 @@ export function useUpdateLLFields() {
         learner_id: application.learner_id,
         event_type: "field_update",
         actor_name: actorName,
+        actor_id: actorId,
+        actor_phone: actorPhone,
         changes,
       });
     },

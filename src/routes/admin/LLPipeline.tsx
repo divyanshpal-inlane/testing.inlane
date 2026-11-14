@@ -190,6 +190,7 @@ export default function LLPipeline() {
   const { data: currentUser } = useCurrentUser();
   const actorName = currentUser?.name ?? null;
   const actorId = currentUser?.id ?? null;
+  const actorPhone = currentUser?.phone ?? null;
 
   const [selectedPhases, setSelectedPhases] = useState<LLPhaseKey[]>(() =>
     parsePhasesFromSearchParams(searchParams),
@@ -454,6 +455,8 @@ export default function LLPipeline() {
             </Button>
             <NewApplicationButton
               actorName={actorName}
+              actorId={actorId}
+              actorPhone={actorPhone}
               onOpenApplication={(application) => {
                 // Open an existing journey without inserting it into an
                 // unrelated page or changing the database's list ordering.
@@ -947,6 +950,8 @@ export default function LLPipeline() {
             <ApplicationDetail
               application={selected}
               actorName={actorName}
+              actorId={actorId}
+              actorPhone={actorPhone}
               onTransition={(toStatus, note, extraFields) =>
                 updateStatus.mutate(
                   {
@@ -955,6 +960,7 @@ export default function LLPipeline() {
                     note,
                     actorName,
                     actorId,
+                    actorPhone,
                     extraFields,
                   },
                   {
@@ -980,6 +986,7 @@ export default function LLPipeline() {
                     reason,
                     actorName,
                     actorId,
+                    actorPhone,
                   },
                   {
                     onSuccess: () =>
@@ -998,7 +1005,13 @@ export default function LLPipeline() {
               }
               onSaveFields={(fields) =>
                 updateFields.mutate(
-                  { application: selected, fields, actorName },
+                  {
+                    application: selected,
+                    fields,
+                    actorName,
+                    actorId,
+                    actorPhone,
+                  },
                   {
                     onSuccess: () => toast({ title: "Details saved" }),
                     onError: (e: Error) =>
@@ -1052,6 +1065,8 @@ function StatusBadge({ status }: { status: string }) {
 function ApplicationDetail({
   application,
   actorName,
+  actorId,
+  actorPhone,
   onTransition,
   onRevert,
   onSaveFields,
@@ -1059,6 +1074,8 @@ function ApplicationDetail({
 }: {
   application: LLApplication;
   actorName: string | null;
+  actorId: string | null;
+  actorPhone: string | null;
   onTransition: (
     toStatus: string,
     note?: string,
@@ -1402,17 +1419,26 @@ function ApplicationDetail({
           </Dialog>
 
           {/* Customer's form submission + uploaded documents */}
-          <LLDocumentsReview application={application} actorName={actorName} />
+          <LLDocumentsReview
+            application={application}
+            actorName={actorName}
+            actorId={actorId}
+            actorPhone={actorPhone}
+          />
 
           {/* Issued licence uploads — power the customer's download buttons */}
           <LLCardUpload
             application={application}
             actorName={actorName}
+            actorId={actorId}
+            actorPhone={actorPhone}
             docType="ll_card"
           />
           <LLCardUpload
             application={application}
             actorName={actorName}
+            actorId={actorId}
+            actorPhone={actorPhone}
             docType="dl_card"
           />
 
@@ -1798,7 +1824,11 @@ function ApplicationDetail({
                         </div>
                         <div className="text-xs text-gray-400">
                           {format(new Date(e.created_at), "dd MMM yyyy, HH:mm")}
-                          {e.actor_name ? ` · ${e.actor_name}` : ""}
+                          {e.actor_name
+                            ? ` · ${e.actor_name}`
+                            : " · System / customer"}
+                          {e.actor_phone ? ` · ${e.actor_phone}` : ""}
+                          {e.actor_id ? ` · Account ID: ${e.actor_id}` : ""}
                           {(e.event_type === "status_change" ||
                             e.event_type === "status_reversal") &&
                           e.note
@@ -1826,10 +1856,14 @@ function ApplicationDetail({
 function LLCardUpload({
   application,
   actorName,
+  actorId,
+  actorPhone,
   docType,
 }: {
   application: LLApplication;
   actorName: string | null;
+  actorId: string | null;
+  actorPhone: string | null;
   docType: "ll_card" | "dl_card";
 }) {
   const { toast } = useToast();
@@ -1874,7 +1908,7 @@ function LLCardUpload({
               const file = e.target.files?.[0];
               if (!file) return;
               upload.mutate(
-                { application, file, actorName, docType },
+                { application, file, actorName, actorId, actorPhone, docType },
                 {
                   onSuccess: () => toast({ title: `${label} uploaded` }),
                   onError: (err: Error) =>
@@ -1913,9 +1947,13 @@ function Field({
 
 function NewApplicationButton({
   actorName,
+  actorId,
+  actorPhone,
   onOpenApplication,
 }: {
   actorName: string | null;
+  actorId: string | null;
+  actorPhone: string | null;
   onOpenApplication: (application: LLApplication) => void;
 }) {
   const { toast } = useToast();
@@ -1945,7 +1983,13 @@ function NewApplicationButton({
   const create = () => {
     if (!selectedLearnerId) return;
     createMutation.mutate(
-      { learnerId: selectedLearnerId, services, actorName },
+      {
+        learnerId: selectedLearnerId,
+        services,
+        actorName,
+        actorId,
+        actorPhone,
+      },
       {
         onSuccess: (result) => {
           if (result.kind === "existing") {
