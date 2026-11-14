@@ -1,4 +1,5 @@
 import { AlertCircle, CheckCircle2, Clock, RefreshCw } from "lucide-react";
+import { useEffect } from "react";
 import { useNavigate } from "react-router-dom";
 
 import { Button } from "@/components/ui/button";
@@ -12,9 +13,33 @@ function PaymentStatusCard() {
   const { data: learner, isLoading: learnerLoading } = useLearner();
 
   // Fetch all payments for the learner
-  const { data: payments, isLoading: paymentsLoading } = usePaymentsByLearner(
-    learner?.id,
-  );
+  const {
+    data: payments,
+    isLoading: paymentsLoading,
+    refetch: refetchPayments,
+  } = usePaymentsByLearner(learner?.id);
+
+  // The funnel/payment page is a SEPARATE app/tab. refetchOnWindowFocus is off
+  // app-wide, so switching back to an already-open learner tab after paying
+  // elsewhere never re-checks on its own — this card would keep showing
+  // "Payment Required" even after a successful payment until the page was
+  // manually reloaded. Poll while anything short of a confirmed completed
+  // payment is showing, so the card catches up within a few seconds on its
+  // own; stop once a completed payment is found so this doesn't run forever.
+  const hasCompletedPayment = Array.isArray(payments)
+    ? payments.some(
+        (payment: { payment_type: string; status: string }) =>
+          ["course", "custom", "demo"].includes(payment.payment_type) &&
+          payment.status === "completed",
+      )
+    : false;
+  useEffect(() => {
+    if (!learner?.id || hasCompletedPayment) return;
+    const interval = window.setInterval(() => {
+      void refetchPayments();
+    }, 4000);
+    return () => window.clearInterval(interval);
+  }, [learner?.id, hasCompletedPayment, refetchPayments]);
 
   // Find the latest completed payment (course, custom, or demo)
   const completedPayment = Array.isArray(payments)
@@ -98,13 +123,25 @@ function PaymentStatusCard() {
           <p className="mb-4 text-sm text-gray-500">
             Please complete the payment to access your account.
           </p>
-          <Button
-            onClick={() => navigate(buildPaymentUrl())}
-            className="w-full"
-            disabled={!learner?.phone}
-          >
-            Make Payment
-          </Button>
+          <div className="flex flex-col gap-2">
+            <Button
+              onClick={() => navigate(buildPaymentUrl())}
+              className="w-full"
+              disabled={!learner?.phone}
+            >
+              Make Payment
+            </Button>
+            {/* Already paid on the booking site? This checks again right away
+                instead of making the learner reload the page. */}
+            <Button
+              variant="outline"
+              className="w-full"
+              onClick={() => refetchPayments()}
+            >
+              <RefreshCw className="mr-2 h-4 w-4" /> I&apos;ve already paid —
+              check again
+            </Button>
+          </div>
         </CardContent>
       </Card>
     );
@@ -178,13 +215,23 @@ function PaymentStatusCard() {
           <p className="mb-4 text-sm text-gray-500">
             Please choose a course and complete payment to get started.
           </p>
-          <Button
-            onClick={() => navigate(buildPaymentUrl())}
-            className="w-full"
-            disabled={!learner?.phone}
-          >
-            Choose a Course
-          </Button>
+          <div className="flex flex-col gap-2">
+            <Button
+              onClick={() => navigate(buildPaymentUrl())}
+              className="w-full"
+              disabled={!learner?.phone}
+            >
+              Choose a Course
+            </Button>
+            <Button
+              variant="outline"
+              className="w-full"
+              onClick={() => refetchPayments()}
+            >
+              <RefreshCw className="mr-2 h-4 w-4" /> I&apos;ve already paid —
+              check again
+            </Button>
+          </div>
         </CardContent>
       </Card>
     );

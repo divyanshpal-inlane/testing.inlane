@@ -511,6 +511,8 @@ export type Database = {
           installment1_amount: number | null;
           installment2_amount: number | null;
           learner_id: string;
+          licence_resubmission_reason: string | null;
+          licence_resubmission_requested_at: string | null;
           payment_id: string | null;
           payment_status: string | null;
           progress: Json;
@@ -534,6 +536,8 @@ export type Database = {
           installment1_amount?: number | null;
           installment2_amount?: number | null;
           learner_id: string;
+          licence_resubmission_reason?: string | null;
+          licence_resubmission_requested_at?: string | null;
           payment_id?: string | null;
           payment_status?: string | null;
           progress?: Json;
@@ -557,6 +561,8 @@ export type Database = {
           installment1_amount?: number | null;
           installment2_amount?: number | null;
           learner_id?: string;
+          licence_resubmission_reason?: string | null;
+          licence_resubmission_requested_at?: string | null;
           payment_id?: string | null;
           payment_status?: string | null;
           progress?: Json;
@@ -1343,6 +1349,64 @@ export type Database = {
     Functions: {
       get_admin_analytics: {
         Args: { p_from?: string | null; p_to?: string | null };
+        Returns: Json;
+      };
+      get_ops_queue_options: {
+        Args: Record<PropertyKey, never>;
+        Returns: Json;
+      };
+      ops_assign_owner: {
+        Args: {
+          p_workstream: string;
+          p_queue: string | null;
+          p_ref: string | null;
+          p_note?: string | null;
+        };
+        Returns: Json;
+      };
+      ops_initiate_handover: {
+        Args: {
+          p_workstream: string;
+          p_stage: string;
+          p_to_queue: string | null;
+          p_to_ref: string | null;
+          p_note?: string | null;
+        };
+        Returns: Json;
+      };
+      ops_log_notification: {
+        Args: {
+          p_booking: string;
+          p_workstream: string | null;
+          p_channel: string;
+          p_message_type: string;
+          p_status?: string;
+          p_note?: string | null;
+          p_follow_up?: string | null;
+        };
+        Returns: Json;
+      };
+      ops_resolve_exception: {
+        Args: { p_exception: string; p_note: string };
+        Returns: Json;
+      };
+      ops_respond_handover: {
+        Args: { p_handover: string; p_accept: boolean; p_note?: string | null };
+        Returns: Json;
+      };
+      ops_update_next_action: {
+        Args: {
+          p_workstream: string;
+          p_action: string;
+          p_due?: string | null;
+        };
+        Returns: Json;
+      };      get_funnel_purchases_overview: {
+        Args: Record<PropertyKey, never>;
+        Returns: Json;
+      };
+      get_funnel_ops_requests: {
+        Args: Record<PropertyKey, never>;
         Returns: Json;
       };
       get_payment_tracker_page: {

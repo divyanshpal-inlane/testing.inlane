@@ -4,7 +4,6 @@ export type LearnerServiceCaseType =
   | "lessons_with_rto";
 
 type ServiceEnrollment = {
-  acquired_via_funnel: boolean;
   case_type: string | null;
   created_at: string;
   status: string;

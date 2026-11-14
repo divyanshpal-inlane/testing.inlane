@@ -28,7 +28,10 @@ import {
 } from "react";
 import { useNavigate } from "react-router-dom";
 
-import { FunnelBookingRequests } from "@/components/admin/FunnelBookingRequests";
+import {
+  FunnelBookingRequests,
+  useFunnelBookingRequestsList,
+} from "@/components/admin/FunnelBookingRequests";
 import InstructorAnalytics from "@/components/admin/InstructorAnalytics";
 import {
   LearnerInfo,
@@ -69,9 +72,11 @@ import { COURSES_DATA, demoLessonOffsetFor } from "@/constants/courses";
 import { uniqueAdminLearners } from "@/lib/admin-learner-list";
 import { fetchAdminSchedules } from "@/lib/admin-schedules";
 import { sendMultiEventCalendarInvite } from "@/lib/calendarUtils";
+import { excludeStatusFilter } from "@/lib/schedule-status";
 import { uniqueRescheduleQueueRequests } from "@/lib/scheduling-requests";
 import { supabase } from "@/lib/supabaseClient";
 import { generateRandomOTP } from "@/lib/utils";
+import { useFunnelPurchases } from "@/queries/controlTower";
 import { useMutationCompleteRescheduleRequest } from "@/queries/learner";
 import {
   invalidateSchedulingRequestQueries,
@@ -406,7 +411,7 @@ export default function AdminSchedules() {
   const [selectedSlot, setSelectedSlot] = useState<string | null>(null);
 
   const [newRequestFilter, setNewRequestFilter] = useState<
-    "all" | "course" | "demo" | "topup"
+    "all" | "course" | "demo" | "topup" | "website"
   >("all");
 
   const completeRescheduleRequestMutation =
@@ -477,6 +482,9 @@ export default function AdminSchedules() {
             .eq("instructor_id", instructorId)
             .in("date", Array.from(dates))
             .neq("status", "paused")
+            // Removed lessons don't block a slot (matches the DB exclusion
+            // constraint). See `@/lib/schedule-status`.
+            .not("status", "in", excludeStatusFilter())
             .not("isTentative", "eq", true),
         ),
       );
@@ -922,6 +930,22 @@ export default function AdminSchedules() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [newRequests, enrollmentTypeMap],
   );
+  // Website purchases are ordinary requests in this queue; this only lets Ops
+  // tag and filter them. (The overview RPC is admin-only; on error it is empty.)
+  const { data: funnelPurchases } = useFunnelPurchases();
+  const websiteLearnerIds = useMemo(
+    () =>
+      new Set(
+        (funnelPurchases ?? [])
+          .filter((p) => p.case_type !== "rto_only" && p.learner_id)
+          .map((p) => p.learner_id as string),
+      ),
+    [funnelPurchases],
+  );
+  const newWebsiteRequests = useMemo(
+    () => newRequests?.filter((r) => websiteLearnerIds.has(r.learner_id)),
+    [newRequests, websiteLearnerIds],
+  );
   const newTopupRequests = useMemo(
     () =>
       newRequests?.filter((r) => getEnrollmentType(r.learner_id) === "topup"),
@@ -933,6 +957,7 @@ export default function AdminSchedules() {
     if (newRequestFilter === "course") return newCourseRequests;
     if (newRequestFilter === "demo") return newDemoRequests;
     if (newRequestFilter === "topup") return newTopupRequests;
+    if (newRequestFilter === "website") return newWebsiteRequests;
     return newRequests;
   }, [
     newRequestFilter,
@@ -940,6 +965,7 @@ export default function AdminSchedules() {
     newCourseRequests,
     newDemoRequests,
     newTopupRequests,
+    newWebsiteRequests,
   ]);
   const rescheduleRequests = useMemo(
     () =>
@@ -978,6 +1004,10 @@ export default function AdminSchedules() {
     () => requests?.filter((r) => (r.type as string) === "lesson10"),
     [requests],
   );
+
+  // Same queryKey as the "Website bookings" tab content, so this is a shared
+  // cache read, not a second network call.
+  const { data: funnelBookingRequests } = useFunnelBookingRequestsList();
 
   const [instructorData, setInstructorData] = useState<any[]>([]);
 
@@ -1073,6 +1103,7 @@ export default function AdminSchedules() {
 
         // New field for instructor filtering (RPC returns array instead of schedules)
         instructor_ids: learner.instructor_ids,
+        acquiredViaFunnel: learner.acquired_via_funnel,
       }));
 
       // Get total count from first record (RPC includes this in each row)
@@ -1557,7 +1588,9 @@ export default function AdminSchedules() {
               Completed Learners{" "}
               {activeTab === "completed" ? totalLearnersCount : ""}
             </TabsTrigger>
-            <TabsTrigger value="funnel">Funnel Conversions</TabsTrigger>
+            <TabsTrigger value="funnel">
+              Website bookings {funnelBookingRequests?.length ?? 0}
+            </TabsTrigger>
           </TabsList>
         </div>
 
@@ -1577,6 +1610,7 @@ export default function AdminSchedules() {
                         ["course", newCourseRequests?.length ?? 0],
                         ["demo", newDemoRequests?.length ?? 0],
                         ["topup", newTopupRequests?.length ?? 0],
+                        ["website", newWebsiteRequests?.length ?? 0],
                       ] as const
                     ).map(([key, count]) => (
                       <button
@@ -1604,6 +1638,13 @@ export default function AdminSchedules() {
                       );
                       return (
                         <div key={request.id} className="relative mb-2">
+                          {enrollmentType !== "demo" &&
+                            enrollmentType !== "topup" &&
+                            websiteLearnerIds.has(request.learner_id) && (
+                              <span className="absolute right-2 top-2 z-10 rounded-full bg-sky-100 px-2 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-sky-700">
+                                Website
+                              </span>
+                            )}
                           {(enrollmentType === "demo" ||
                             enrollmentType === "topup") && (
                             <span
@@ -2269,6 +2310,7 @@ export default function AdminSchedules() {
                                       : ""
                                 }
                                 compact={true}
+                                fromWebsite={(learner as any).acquiredViaFunnel}
                                 onClick={() =>
                                   handleActiveLearnerSelect(learner)
                                 }
@@ -3398,6 +3440,9 @@ export const LearnerSchedulesManager = ({
             .eq("instructor_id", instructorId)
             .in("date", Array.from(dates))
             .neq("status", "paused")
+            // Removed lessons don't block a slot (matches the DB exclusion
+            // constraint). See `@/lib/schedule-status`.
+            .not("status", "in", excludeStatusFilter())
             .not("isTentative", "eq", true),
         ),
       );

@@ -269,6 +269,12 @@ export default function LLJourney() {
         >
           Reupload Documents
         </Button>
+        <div className="space-y-2 rounded-md border p-3">
+          <p className="text-sm font-medium">
+            Not sure what needs fixing, or need help re-uploading?
+          </p>
+          <SupportCallButton label="Talk to Lane Team" />
+        </div>
       </JourneyCard>
     );
   }

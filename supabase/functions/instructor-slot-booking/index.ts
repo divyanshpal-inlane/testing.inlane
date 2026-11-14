@@ -689,17 +689,65 @@ function parseSlots(raw: unknown): { slots?: SlotInput[]; error?: string } {
   return { slots };
 }
 
+// The canonical "this lesson is no longer on the calendar" statuses. The Sales
+// Availability Dashboard reads the same list from `app_settings`
+// (`booking_flow.excluded_schedule_statuses`); this fallback must stay in sync
+// with `src/lib/sales-dashboard/config.ts`. The DB exclusion constraint
+// `schedule_no_overlap_new_rows` already ignores these rows, so a timetable
+// read or conflict check that does not is inconsistent with the table itself.
+const FALLBACK_EXCLUDED_STATUSES = ["cancelled", "rejected"];
+
+let excludedStatusesCache: string[] | null = null;
+
+async function excludedScheduleStatuses(): Promise<string[]> {
+  if (excludedStatusesCache) return excludedStatusesCache;
+  try {
+    const { data, error } = await supabase
+      .from("app_settings")
+      .select("value")
+      .eq("key", "booking_flow")
+      .maybeSingle();
+    if (error) throw error;
+    const raw = (data?.value as { excluded_schedule_statuses?: unknown } | null)
+      ?.excluded_schedule_statuses;
+    const list = Array.isArray(raw)
+      ? raw.filter((s): s is string => typeof s === "string" && s !== "")
+      : [];
+    if (list.length > 0) {
+      excludedStatusesCache = list;
+      return list;
+    }
+  } catch (err) {
+    console.error(
+      "[instructor-slot-booking] excluded-schedule-statuses lookup failed:",
+      err,
+    );
+  }
+  return FALLBACK_EXCLUDED_STATUSES;
+}
+
+// A PostgREST `not in` value, e.g. "(cancelled,rejected)". Built in one place
+// so the timetable read and the conflict check can never drift apart.
+function excludeStatusFilter(statuses: string[]) {
+  return `(${statuses.join(",")})`;
+}
+
 async function fetchBlocks(
   instructorId: string,
   minDate: string,
   maxDate: string,
 ) {
+  const excluded = await excludedScheduleStatuses();
   const { data, error } = await supabase
     .from("Schedule")
     .select("id, date, start_time, end_time, tentative_details")
     .gte("date", minDate)
     .lte("date", maxDate)
-    .eq("instructor_id", instructorId);
+    .eq("instructor_id", instructorId)
+    // A removed lesson (cancelled/rejected) is not on the calendar, so it must
+    // not block a new booking — matching the delete dialog's promise that "the
+    // time will be freed". Mirrors the DB exclusion constraint.
+    .not("status", "in", excludeStatusFilter(excluded));
   return { data: (data ?? []) as ExistingBlock[], error };
 }
 
@@ -772,6 +820,31 @@ async function validateSlots(instructorId: string, rawSlots: unknown) {
 // never receives a real number.
 const SCHEDULE_PAGE_SIZE = 1000;
 async function fetchSchedules(instructorId: string, canSeePhones: boolean) {
+  // Self-heal before reading: the Sales Availability Dashboard treats an
+  // expired (but not yet cron-flipped) pending_payment hold as free the
+  // instant it passes hold_minutes, computed client-side. This screen reads
+  // the raw Schedule.status instead, so between a hold genuinely expiring and
+  // the next 5-minute booking-expire-holds cron tick, the two screens could
+  // disagree (Sales Dashboard already free, this page still showing it as
+  // booked) -- exactly the Instructor-Management-vs-Sales-Dashboard mismatch
+  // reported for a funnel/direct-booking hold. Running the same expiry RPC
+  // the cron already runs (idempotent, service-role only) on every load of
+  // this page closes that window down to "however long since this page was
+  // last opened", instead of up to 5 minutes. Best-effort: a failure here
+  // must never block the schedule from loading.
+  try {
+    const { error: expireError } = await supabase.rpc(
+      "_expire_stale_booking_holds",
+      { p_exclude_booking_id: null },
+    );
+    if (expireError) {
+      console.error("[instructor-slot-booking] expire-stale-holds failed:", expireError);
+    }
+  } catch (e) {
+    console.error("[instructor-slot-booking] expire-stale-holds threw:", e);
+  }
+
+  const excluded = await excludedScheduleStatuses();
   const rows: Record<string, unknown>[] = [];
   for (let from = 0; ; from += SCHEDULE_PAGE_SIZE) {
     const { data, error } = await supabase
@@ -784,6 +857,10 @@ async function fetchSchedules(instructorId: string, canSeePhones: boolean) {
         learner:learner_id(id, name, phone, pick_up_location, address_lat, address_lng)`,
       )
       .eq("instructor_id", instructorId)
+      // A removed lesson (cancelled/rejected) must never render on the
+      // Instructor Management timetable. Same list the Sales Availability
+      // Dashboard excludes, so the two dashboards agree on what "deleted" means.
+      .not("status", "in", excludeStatusFilter(excluded))
       .order("date", { ascending: true })
       .order("start_time", { ascending: true })
       .order("id", { ascending: true })

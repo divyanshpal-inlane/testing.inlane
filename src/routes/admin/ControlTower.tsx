@@ -21,7 +21,13 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { llStageLabel } from "@/constants/llPipeline";
 import { useCratioLeadStages } from "@/hooks/useCratioLeadStages";
 import {
+  funnelCounts,
+  funnelPurchaseStage,
+  type FunnelStage,
+} from "@/lib/funnel-purchase";
+import {
   useDailyOps,
+  useFunnelPurchases,
   useOpsExceptions,
   useOpsKpis,
 } from "@/queries/controlTower";
@@ -501,6 +507,139 @@ function ExceptionsTab() {
   );
 }
 
+const humanize = (s: string | null) => (s ? s.replace(/_/g, " ") : "—");
+
+const TONE_CLASS: Record<FunnelStage["tone"], string> = {
+  done: "bg-emerald-100 text-emerald-800 border-emerald-200",
+  wait: "bg-amber-100 text-amber-800 border-amber-200",
+  action: "bg-red-100 text-red-800 border-red-200",
+  info: "bg-blue-100 text-blue-800 border-blue-200",
+};
+
+/**
+ * Website purchases are ordinary requests in the normal Ops screens (New
+ * Schedules, Active Learners, Payment Tracker, LL -> DL Pipeline). This tab is
+ * only a read-only overview for management: how many paid purchases are waiting
+ * on onboarding, on plan approval, etc., and where to act on each.
+ */
+function FunnelRequestsTab() {
+  const { data, isLoading, error } = useFunnelPurchases();
+  if (isLoading)
+    return (
+      <div className="flex justify-center py-16">
+        <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
+      </div>
+    );
+  if (error)
+    return (
+      <Card>
+        <CardContent className="p-4 text-sm text-red-700">
+          Could not load website purchases. This view needs an admin account and
+          the website purchases overview migration.
+        </CardContent>
+      </Card>
+    );
+  const rows = data ?? [];
+  const counts = funnelCounts(rows);
+
+  return (
+    <div className="space-y-4">
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
+        <KpiCard label="Paid website purchases" value={counts.total} />
+        <KpiCard
+          label="Onboarding done"
+          value={counts.onboardingDone}
+          sub="classes customers"
+        />
+        <KpiCard
+          label="Onboarding pending"
+          value={counts.onboardingPending}
+          sub="paid, not onboarded yet"
+        />
+        <KpiCard
+          label="Plan awaiting approval"
+          value={counts.awaitingApproval}
+          to="/admin/schedules"
+        />
+        <KpiCard
+          label="Partial plans"
+          value={counts.partialPlans}
+          sub="needs completion"
+          to="/admin/schedules"
+        />
+      </div>
+
+      <ExceptionSection
+        title="Website purchases"
+        count={rows.length}
+        to="/admin/schedules"
+        toLabel="New Schedules"
+      >
+        <div className="divide-y text-sm">
+          {rows.map((r) => {
+            const stage = funnelPurchaseStage(r, llStageLabel);
+            const isRto = r.case_type === "rto_only";
+            return (
+              <div
+                key={r.booking_id}
+                className="flex flex-wrap items-start gap-3 py-2"
+              >
+                <div className="min-w-[10rem] flex-1">
+                  <div className="font-medium">
+                    {r.learner_name ?? "Unknown customer"}
+                    <span className="ml-2 text-xs text-muted-foreground">
+                      {r.learner_phone}
+                    </span>
+                  </div>
+                  <div className="text-xs text-muted-foreground">
+                    {r.course_name ?? humanize(r.case_type)}
+                    {r.ll_services &&
+                      r.ll_services.length > 0 &&
+                      ` · ${r.ll_services.join(", ")}`}
+                  </div>
+                </div>
+                <Badge
+                  variant="outline"
+                  className={`text-[10px] ${TONE_CLASS[stage.tone]}`}
+                >
+                  {stage.label}
+                </Badge>
+                <div className="min-w-[8rem] text-xs text-muted-foreground">
+                  {!isRto && (
+                    <div>
+                      {r.booked_lessons}/{r.total_lessons ?? "?"} booked ·{" "}
+                      {r.held_lessons} held
+                    </div>
+                  )}
+                  {r.ll_status && <div>LL stage: {humanize(r.ll_status)}</div>}
+                  <div>{format(new Date(r.created_at), "d MMM, HH:mm")}</div>
+                </div>
+                <div className="flex gap-1">
+                  {!isRto && (
+                    <Link to="/admin/schedules">
+                      <Badge variant="outline" className="text-[10px]">
+                        Schedules <ArrowUpRight className="ml-1 h-3 w-3" />
+                      </Badge>
+                    </Link>
+                  )}
+                  {r.ll_status && (
+                    <Link to="/admin/ll-pipeline">
+                      <Badge variant="outline" className="text-[10px]">
+                        LL → DL pipeline{" "}
+                        <ArrowUpRight className="ml-1 h-3 w-3" />
+                      </Badge>
+                    </Link>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </ExceptionSection>
+    </div>
+  );
+}
+
 export default function ControlTower() {
   return (
     <div className="min-h-screen bg-muted/30 p-4 sm:p-6">
@@ -527,6 +666,7 @@ export default function ControlTower() {
             <TabsTrigger value="overview">Overview</TabsTrigger>
             <TabsTrigger value="today">Today's operations</TabsTrigger>
             <TabsTrigger value="exceptions">Exceptions</TabsTrigger>
+            <TabsTrigger value="funnel">Website purchases</TabsTrigger>
           </TabsList>
           <TabsContent value="overview" className="mt-4">
             <OverviewTab />
@@ -536,6 +676,9 @@ export default function ControlTower() {
           </TabsContent>
           <TabsContent value="exceptions" className="mt-4">
             <ExceptionsTab />
+          </TabsContent>
+          <TabsContent value="funnel" className="mt-4">
+            <FunnelRequestsTab />
           </TabsContent>
         </Tabs>
       </div>

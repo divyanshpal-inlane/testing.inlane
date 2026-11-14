@@ -26,6 +26,11 @@ import LL_test_booking_1 from "@/app/LL_test_booking_1";
 import LL_test_booking_2 from "@/app/LL_test_booking_2";
 import LL_test_booking_3 from "@/app/LL_test_booking_3";
 import MainLayout from "@/components/layout/main-layout";
+import {
+  FunnelExcludedRoute,
+  FunnelLearnerGate,
+  FunnelOnboardingGate,
+} from "@/components/learner/FunnelLearnerGate";
 import Plan from "@/components/lesson/plan";
 import RescheduleView from "@/components/lesson/RescheduleView";
 import Lesson10 from "@/components/lesson/signature";
@@ -47,8 +52,8 @@ import ComplianceForms from "@/routes/admin/ComplianceForms";
 import DLTestDates from "@/routes/admin/DLTestDates";
 import DLTestSlots from "@/routes/admin/DLTestSlots";
 import GameAnalytics from "@/routes/admin/GameAnalytics";
-import InstructorOnboardingPage from "@/routes/admin/instructor-onboarding";
 import InstructorApprovalPage from "@/routes/admin/instructor-approval";
+import InstructorOnboardingPage from "@/routes/admin/instructor-onboarding";
 import InstructorEarnings from "@/routes/admin/InstructorEarnings";
 import InstructorMatrix from "@/routes/admin/InstructorMatrix";
 import InstructorsManagement, {
@@ -74,6 +79,9 @@ import AdminLogin from "@/routes/admin-login";
 import ScheduleDetails from "@/routes/createSchedule/details";
 import UploadLL from "@/routes/createSchedule/uploadLL";
 import Fees from "@/routes/fees";
+import FunnelCarCommerce from "@/routes/funnelOnboarding/CarCommerce";
+import FunnelLicenceUpload from "@/routes/funnelOnboarding/LicenceUpload";
+import FunnelSignature from "@/routes/funnelOnboarding/Signature";
 import Home from "@/routes/home";
 import InstructorAuth from "@/routes/InstructorAuth";
 import LoadingAndRedirect from "@/routes/LoadingandRedirect";
@@ -138,7 +146,9 @@ export default function App() {
                   path="/onboard"
                   element={
                     <ProtectedLearnerRoute>
-                      <Outlet />
+                      <FunnelExcludedRoute>
+                        <Outlet />
+                      </FunnelExcludedRoute>
                     </ProtectedLearnerRoute>
                   }
                 >
@@ -148,10 +158,26 @@ export default function App() {
                   <Route path="dl" element={<DLQuestion />} />
                 </Route>
                 <Route
+                  path="/funnel-onboarding"
+                  element={
+                    <ProtectedLearnerRoute>
+                      <FunnelOnboardingGate>
+                        <Outlet />
+                      </FunnelOnboardingGate>
+                    </ProtectedLearnerRoute>
+                  }
+                >
+                  <Route path="car-commerce" element={<FunnelCarCommerce />} />
+                  <Route path="signature" element={<FunnelSignature />} />
+                  <Route path="licence" element={<FunnelLicenceUpload />} />
+                </Route>
+                <Route
                   path="/"
                   element={
                     <ProtectedLearnerRoute>
-                      <MainLayout />
+                      <FunnelLearnerGate>
+                        <MainLayout />
+                      </FunnelLearnerGate>
                     </ProtectedLearnerRoute>
                   }
                 >
@@ -182,7 +208,9 @@ export default function App() {
                   path="createSchedule"
                   element={
                     <ProtectedLearnerRoute>
-                      <Outlet />
+                      <FunnelExcludedRoute>
+                        <Outlet />
+                      </FunnelExcludedRoute>
                     </ProtectedLearnerRoute>
                   }
                 >
@@ -467,7 +495,10 @@ export default function App() {
                     element={<InstructorPerformance />}
                   />
                   <Route path="control-tower" element={<ControlTower />} />
-                  <Route path="lesson-alerts" element={<LessonAlertDashboard />} />
+                  <Route
+                    path="lesson-alerts"
+                    element={<LessonAlertDashboard />}
+                  />
                 </Route>
                 <Route path="/payment" element={<PaymentPage />} />
                 <Route path="/payment/callback" element={<PaymentCallback />} />

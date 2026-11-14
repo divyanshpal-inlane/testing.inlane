@@ -123,6 +123,7 @@ import {
   invalidateDbZoneCache,
   updateZoneById,
 } from "@/lib/sales-dashboard/zones-db";
+import { isTentativeSchedule } from "@/lib/schedule-status";
 import { supabase } from "@/lib/supabaseClient";
 import { cn } from "@/lib/utils";
 import { useCurrentAdmin } from "@/queries/adminPermissions";
@@ -3509,20 +3510,29 @@ function WeeklyScheduleView({
 
   const deleteTentativeMutation = useMutation({
     mutationFn: async (scheduleId: string) => {
-      const { error } = await supabase
+      const { data, error } = await supabase
         .from("Schedule")
         .delete()
-        .eq("id", Number(scheduleId));
+        .eq("id", Number(scheduleId))
+        .select("id");
       if (error) {
         throw new Error(error.message);
       }
+      // PostgREST reports success for a DELETE that matched nothing, so a
+      // stale/wrong id used to toast "deleted" while the row stayed on the
+      // calendar. An empty result means the row is already gone — surface it
+      // instead of pretending the delete worked.
+      if (!data || data.length === 0) {
+        throw new Error(
+          "That tentative schedule no longer exists. It may have already been deleted.",
+        );
+      }
     },
     onSuccess: () => {
-      // This will automatically refetch the schedules list after a successful delete
-      // queryClient.invalidateQueries({
-      //   queryKey: ["Schedule", instructorId],
-      // });
-      // Reqire the following as the above does not refresh the modal
+      // Refresh every view that can show this instructor's lessons. The roster
+      // list and the full-timetable page read different query keys, so
+      // invalidating only ["instructors"] left the other one stale.
+      queryClient.invalidateQueries({ queryKey: ["instructor-full"] });
       queryClient.invalidateQueries({ queryKey: ["instructors"] });
 
       toast({
@@ -3700,16 +3710,13 @@ function WeeklyScheduleView({
               schedule?.learner?.name
                 ?.toLowerCase()
                 .includes(searchQuery.toLowerCase());
-            const phoneMatch =
+            phoneMatch =
               tentativeDetails?.phone
                 ?.toLowerCase()
                 .includes(searchQuery.toLowerCase()) ||
               schedule?.learner?.phone
                 ?.toLowerCase()
                 .includes(searchQuery.toLowerCase());
-            phoneMatch = tentativeDetails?.phone
-              ?.toLowerCase()
-              .includes(searchQuery.toLowerCase());
             const descriptionMatch = tentativeDetails?.description
               ?.toLowerCase()
               .includes(searchQuery.toLowerCase());
@@ -3934,8 +3941,10 @@ function WeeklyScheduleView({
 
                         if (schedule) {
                           divClasses += ` cursor-pointer`;
-                          if (schedule.isTentative) {
-                            // Tentative Schedule (Orange)
+                          if (isTentativeSchedule(schedule)) {
+                            // Tentative Schedule (Orange) — includes funnel
+                            // bookings held as status='tentative' awaiting Ops
+                            // approval, not just Sales Dashboard holds.
                             if (isOverdueOngoing) {
                               divClasses += ` bg-orange-200 text-black`; // Overdue tentative
                             } else {
@@ -4014,7 +4023,7 @@ function WeeklyScheduleView({
                             <div
                               className={`group relative flex h-full w-full flex-col items-center justify-between ${
                                 schedule
-                                  ? schedule.isTentative
+                                  ? isTentativeSchedule(schedule)
                                     ? "bg-orange-300 text-black"
                                     : isOverdueOngoing
                                       ? "bg-yellow-200 text-black"
@@ -6355,6 +6364,7 @@ export const InstructorSchedulePage = () => {
   const navigate = useNavigate();
   const location = useLocation();
   const queryClient = useQueryClient();
+  const { toast } = useToast();
 
   const [selectedSlot, setSelectedSlot] = useState(null);
   const [searchQuery, setSearchQuery] = useState("");
@@ -6429,7 +6439,7 @@ export const InstructorSchedulePage = () => {
   // ended_at present) from manually-marked, matching the convention used in
   // the instructor's own day view.
   const getScheduleColors = (schedule: any) => {
-    if (schedule.isTentative) {
+    if (isTentativeSchedule(schedule)) {
       return {
         block: "border-amber-600 bg-amber-400 text-amber-950",
         card: "border-amber-200 bg-amber-50/30",
@@ -6588,17 +6598,34 @@ export const InstructorSchedulePage = () => {
 
   const deleteMutation = useMutation({
     mutationFn: async (scheduleId) => {
-      const { error } = await supabase
+      const { data, error } = await supabase
         .from("Schedule")
         .delete()
-        .eq("id", scheduleId);
+        .eq("id", scheduleId)
+        .select("id");
       if (error) throw error;
+      // PostgREST reports success for a DELETE that matched nothing. Without
+      // this check a wrong/stale id toasted nothing at all (there was no
+      // onError) and the dialog just closed, so a failed delete was
+      // indistinguishable from a successful one.
+      if (!data || data.length === 0) {
+        throw new Error(
+          "That class no longer exists. It may have already been deleted.",
+        );
+      }
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["instructor-full"] });
       queryClient.invalidateQueries({ queryKey: ["activeLearners-infinite"] });
       queryClient.invalidateQueries({ queryKey: ["learner-schedules-admin"] });
       if (selectedSlot) setSelectedSlot(null);
+    },
+    onError: (error: Error) => {
+      toast({
+        title: "Error",
+        description: error.message,
+        variant: "destructive",
+      });
     },
   });
 
@@ -7045,7 +7072,7 @@ export const InstructorSchedulePage = () => {
                             <Phone className="h-3.5 w-3.5 text-slate-400" />
                             <span className="text-xs font-semibold tracking-tight">
                               {display(
-                                isTentative
+                                isSalesHold
                                   ? details.phone
                                   : schedule.learner?.phone,
                               )}
@@ -7148,7 +7175,7 @@ export const InstructorSchedulePage = () => {
                               masked for viewers without the customer-phone
                               permission, and holds made here often have none,
                               so a missing/masked number is typed in. */}
-                          {isTentative &&
+                          {schedule.isTentative &&
                             (() => {
                               const phoneKey = normalizePhone(details.phone);
                               const nameKey = String(details.name ?? "")
@@ -7566,19 +7593,18 @@ export const InstructorSchedulePage = () => {
                                 }}
                               >
                                 {/* GRID DELETE BUTTON */}
-                                {schedule.isTentative &&
-                                  !schedule.learner_id && (
-                                    <button
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        setDeleteConfirmId(schedule.id);
-                                      }}
-                                      className="absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center rounded-sm bg-black/10 transition-colors hover:bg-black/20"
-                                      title="Delete tentative schedule"
-                                    >
-                                      <Trash2 className="h-2.5 w-2.5 text-amber-950" />
-                                    </button>
-                                  )}
+                                {isTentativeSchedule(schedule) && (
+                                  <button
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setDeleteConfirmId(schedule.id);
+                                    }}
+                                    className="absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center rounded-sm bg-black/10 transition-colors hover:bg-black/20"
+                                    title="Delete tentative schedule"
+                                  >
+                                    <Trash2 className="h-2.5 w-2.5 text-amber-950" />
+                                  </button>
+                                )}
 
                                 <div className="mb-0.5 flex items-center gap-1 truncate pr-4 text-[8px] font-bold leading-none">
                                   <span>

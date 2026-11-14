@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { format, subDays } from "date-fns";
 
 import {
@@ -7,6 +7,7 @@ import {
   LLPhaseKey,
   llStagePhase,
 } from "@/constants/llPipeline";
+import type { FunnelPurchase } from "@/lib/funnel-purchase";
 import { supabase } from "@/lib/supabaseClient";
 
 // Data layer for the Operations Control Tower (WAI-73). Everything is
@@ -479,4 +480,154 @@ export function useOpsExceptions() {
       return { missedClasses, overduePayments, stalledLL, inactiveStudents };
     },
   });
+}
+
+// ---------------------------------------------------------------------------
+// Funnel requests routed to Operations (ops_workstream / ops_exception).
+// Read through the admin-only RPC `get_funnel_ops_requests()` (migration
+// 20261103120000_ops_routing.sql in inlane-web-main) because the tables are
+// service-role only. Progress comes from Schedule / ll_applications, not copies.
+// ---------------------------------------------------------------------------
+
+export interface FunnelOpsException {
+  id: string;
+  code: string;
+  severity: "info" | "warning" | "critical";
+  opened_at: string;
+}
+
+export interface FunnelOpsRequest {
+  id: string;
+  booking_id: string;
+  kind: "class" | "licence" | "migration";
+  status: string;
+  service_codes: string[];
+  total_units: number | null;
+  owner_queue: string | null;
+  owner_ref: string | null;
+  next_action: string | null;
+  next_action_due_at: string | null;
+  created_at: string;
+  booking_status: string;
+  case_type: string | null;
+  course_name: string | null;
+  total_amount: number | null;
+  learner_id: string | null;
+  learner_name: string | null;
+  learner_phone_masked: string | null;
+  scheduled_lessons: number;
+  confirmed_lessons: number;
+  ll_status: string | null;
+  open_exceptions: FunnelOpsException[];
+  pending_handover: FunnelOpsHandover | null;
+  last_contact: FunnelOpsContact | null;
+}
+
+export interface FunnelOpsHandover {
+  id: string;
+  stage: string;
+  to_queue: string | null;
+  to_ref: string | null;
+  from_queue: string | null;
+  from_ref: string | null;
+  requested_by: string;
+  requested_at: string;
+  note: string | null;
+  payload: Record<string, unknown>;
+}
+
+export interface FunnelOpsContact {
+  channel: string;
+  message_type: string;
+  status: string;
+  follow_up_at: string | null;
+  created_at: string;
+  logged_by: string;
+}
+
+export function useFunnelOpsRequests() {
+  return useQuery({
+    queryKey: ["funnel_ops_requests"],
+    refetchInterval: 60_000,
+    queryFn: async (): Promise<FunnelOpsRequest[]> => {
+      const { data, error } = await supabase.rpc("get_funnel_ops_requests");
+      if (error) throw error;
+      return (data ?? []) as unknown as FunnelOpsRequest[];
+    },
+  });
+}
+
+/**
+ * Paid website purchases and where each one is in the NORMAL Ops flow
+ * (read-only RPC, admin-only). Website purchases are not a separate stream; this
+ * only tells Ops how many are waiting on onboarding, on approval, etc.
+ */
+export function useFunnelPurchases() {
+  return useQuery({
+    queryKey: ["funnel-purchases-overview"],
+    refetchInterval: 60_000,
+    queryFn: async (): Promise<FunnelPurchase[]> => {
+      const { data, error } = await supabase.rpc(
+        "get_funnel_purchases_overview",
+      );
+      if (error) throw error;
+      return (data ?? []) as unknown as FunnelPurchase[];
+    },
+  });
+}
+
+export function useOpsQueueOptions() {
+  return useQuery({
+    queryKey: ["ops_queue_options"],
+    staleTime: 5 * 60_000,
+    queryFn: async (): Promise<string[]> => {
+      const { data, error } = await supabase.rpc("get_ops_queue_options");
+      if (error) throw error;
+      return Array.isArray(data) ? (data as string[]) : [];
+    },
+  });
+}
+
+// Admin-only RPC writers. Each one is audited server-side (ops_event) and the
+// list is refetched on success.
+export function useFunnelOpsActions() {
+  const qc = useQueryClient();
+  const done = () =>
+    qc.invalidateQueries({ queryKey: ["funnel_ops_requests"] });
+  const run = (name: string) => async (args: Record<string, unknown>) => {
+    const { data, error } = await (
+      supabase.rpc as unknown as (
+        fn: string,
+        a: Record<string, unknown>,
+      ) => Promise<{ data: unknown; error: { message: string } | null }>
+    )(name, args);
+    if (error) throw new Error(error.message);
+    return data;
+  };
+  return {
+    assignOwner: useMutation({
+      mutationFn: run("ops_assign_owner"),
+      onSuccess: done,
+    }),
+    updateNextAction: useMutation({
+      mutationFn: run("ops_update_next_action"),
+      onSuccess: done,
+    }),
+    resolveException: useMutation({
+      mutationFn: run("ops_resolve_exception"),
+      onSuccess: done,
+    }),
+    initiateHandover: useMutation({
+      mutationFn: run("ops_initiate_handover"),
+      onSuccess: done,
+    }),
+    respondHandover: useMutation({
+      mutationFn: run("ops_respond_handover"),
+      onSuccess: done,
+    }),
+    logNotification: useMutation({
+      mutationFn: run("ops_log_notification"),
+      onSuccess: done,
+    }),
+  };
 }

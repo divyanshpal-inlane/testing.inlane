@@ -1044,6 +1044,20 @@ export function useReviewLLDocument() {
             ? `Document approved: ${docLabel}`
             : `Document rejected: ${docLabel}${rejectionReason ? ` — ${rejectionReason}` : ""}`,
       });
+
+      // A rejected document must not leave live ('booked') funnel lessons on
+      // the roster — push them back to 'tentative' so they leave the live
+      // schedule and re-enter Ops review. Best-effort: the verdict is already
+      // persisted, so a failure here must never fail the review itself.
+      if (status === "rejected" && doc.learner_id) {
+        try {
+          await supabase.functions.invoke("review-booking", {
+            body: { action: "revert", learnerId: doc.learner_id },
+          });
+        } catch (revertError) {
+          console.error("LL document revert failed", revertError);
+        }
+      }
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["ll-documents"] });

@@ -50,6 +50,7 @@ import { demoLessonOffsetFor } from "@/constants/courses";
 import { fetchInstructorDynamicLocation } from "@/hooks/useInstructorLocations";
 import { useTentativeScheduleData } from "@/hooks/useScheduleData";
 import { sendMultiEventCalendarInvite } from "@/lib/calendarUtils";
+import { excludeStatusFilter } from "@/lib/schedule-status";
 import { supabase } from "@/lib/supabaseClient";
 import { generateRandomOTP } from "@/lib/utils";
 import { useCompletedDemoCount } from "@/queries/payment";
@@ -375,6 +376,8 @@ export default function CreateScheduleWithInstructor({
         .eq("isTentative", true)
         .eq("learner_id", learnerId)
         .eq("instructor_id", selectedInstructorId)
+        // Removed lessons never render, so a cancelled hold can't be picked.
+        .not("status", "in", excludeStatusFilter())
         .order("created_at", { ascending: false });
       // Note that there can be multiple tentative schedules for different slots
 
@@ -554,7 +557,8 @@ export default function CreateScheduleWithInstructor({
         .eq("instructor_id", selectedInstructorId)
         .gte("date", start)
         .lte("date", end)
-        .neq("status", "paused");
+        .neq("status", "paused")
+        .not("status", "in", excludeStatusFilter());
 
       if (error) throw error;
       return data;
@@ -1772,7 +1776,8 @@ function CreateSchedule({
         .lte("date", format(prevWindowEnd, "yyyy-MM-dd"))
         .order("date", { ascending: false })
         .order("end_time", { ascending: false })
-        .neq("status", "paused");
+        .neq("status", "paused")
+        .not("status", "in", excludeStatusFilter());
 
       if (error) throw error;
       // console.log("Fetched instructor schedules in time range:", prevWindowStart, prevWindowEnd, data);
@@ -2017,7 +2022,8 @@ function CreateSchedule({
         )
         .gte("date", startDate.toISOString().split("T")[0])
         .lte("date", endDate.toISOString().split("T")[0])
-        .neq("status", "paused");
+        .neq("status", "paused")
+        .not("status", "in", excludeStatusFilter());
 
       if (error) throw error;
       return data;
@@ -2043,7 +2049,7 @@ function CreateSchedule({
         `,
         )
         .eq("learner_id", learnerId)
-        .not("status", "in", '("completed","paused")');
+        .not("status", "in", excludeStatusFilter(["completed", "paused"]));
 
       if (error) throw error;
       console.log(data);

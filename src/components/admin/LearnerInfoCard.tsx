@@ -5,6 +5,7 @@ import {
   Car,
   Clock,
   Edit2,
+  Globe,
   Info,
   Mail,
   MapPin,
@@ -942,10 +943,13 @@ export const LearnerInfoCard = ({
   learner,
   compact = false,
   onClick,
+  fromWebsite = false,
 }: {
   learner: LearnerInfo;
   compact?: boolean;
   onClick?: (learner: LearnerInfo) => void;
+  /** This request/learner originated from the website funnel, not Sales. */
+  fromWebsite?: boolean;
 }) => {
   const getInitials = (name: string) => {
     return name
@@ -973,7 +977,15 @@ export const LearnerInfoCard = ({
           </AvatarFallback>
         </Avatar>
         <div className="min-w-0 flex-1">
-          <div className="truncate font-medium">{learner.name}</div>
+          <div className="flex min-w-0 items-center justify-between gap-1.5">
+            <span className="truncate font-medium">{learner.name}</span>
+            {fromWebsite && (
+              <Badge className="ml-auto shrink-0 gap-1 border-sky-200 bg-sky-50 px-1.5 py-0 text-[10px] font-medium leading-4 text-sky-700 hover:bg-sky-50">
+                <Globe className="h-2.5 w-2.5" />
+                Website
+              </Badge>
+            )}
+          </div>
           <div className="truncate text-sm text-muted-foreground">
             {learner.area}
           </div>

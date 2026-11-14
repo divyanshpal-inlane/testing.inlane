@@ -973,6 +973,12 @@ export const LL_SERVICES: { key: string; label: string }[] = [
   { key: "ll", label: "LL" },
   { key: "classes", label: "Classes" },
   { key: "dl", label: "DL" },
+  // Vehicle-specific ticks (Ops, 2026-11-06): website RTO purchases set these
+  // alongside the generic LL / DL ticks.
+  { key: "ll_2w", label: "2W LL" },
+  { key: "dl_2w", label: "2W DL" },
+  { key: "ll_4w", label: "4W LL" },
+  { key: "dl_4w", label: "4W DL" },
   { key: "dl_renewal", label: "DL Renewal" },
   { key: "address_change_ka", label: "Address change KA to KA" },
   { key: "name_correction", label: "Name Correction" },

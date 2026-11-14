@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { addDays, format, subDays } from "date-fns";
 
+import { excludeStatusFilter } from "@/lib/schedule-status";
 import { supabase } from "@/lib/supabaseClient";
 import { runLLAutoPromoteDL } from "@/queries/llApplications";
 
@@ -166,13 +167,20 @@ export const useInstructorScheduleData = (phone: string) => {
       // schedules (which may lack a learner/lesson/course) are not dropped.
       // Hide pending_payment schedules — admin pre-creates these for demo /
       // topup before payment clears, and they shouldn't show on the
-      // instructor's calendar until the learner pays.
+      // instructor's calendar until the learner pays. Cancelled/rejected rows
+      // are removed lessons too, so they never render here (previously only
+      // paused/pending_payment were dropped, which left deleted classes on the
+      // instructor's calendar).
       const { data: instructorSchedules, error: instructorError } =
         await supabase
           .from("Schedule")
           .select("*, Learner(*), Lesson(*), Courses(total_lessons)")
           .eq("instructor_id", instructorInfo.id_instructor)
-          .not("status", "in", "(paused,pending_payment)")
+          .not(
+            "status",
+            "in",
+            excludeStatusFilter(["paused", "pending_payment"]),
+          )
           .gte("date", startDateStr)
           .lte("date", endDateStr)
           .order("date", { ascending: true })
@@ -635,7 +643,10 @@ export const checkInstructorAvailability = async (
   );
 
   // QUERY FIX: We only fetch schedules for THIS specific instructor
-  // or tentative schedules that might create a global conflict
+  // or tentative schedules that might create a global conflict.
+  // Removed lessons (cancelled/rejected) do not block a slot — the DB
+  // exclusion constraint ignores them too — so they must not be treated as a
+  // conflict here. See `@/lib/schedule-status`.
   const { data: existingSchedules, error } = await supabase
     .from("Schedule")
     .select(
@@ -643,7 +654,8 @@ export const checkInstructorAvailability = async (
     )
     .gte("date", minDate)
     .lte("date", maxDate)
-    .eq("instructor_id", instructorId); // STRICT FILTER BY INSTRUCTOR
+    .eq("instructor_id", instructorId) // STRICT FILTER BY INSTRUCTOR
+    .not("status", "in", excludeStatusFilter());
 
   if (error) {
     console.error("❌ DB Error:", error);

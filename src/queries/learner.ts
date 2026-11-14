@@ -804,9 +804,7 @@ export function useLearnerServiceEnrollment({
 
       const { data, error } = await supabase
         .from("enrollment")
-        .select(
-          "id, learner_id, acquired_via_funnel, case_type, status, created_at",
-        )
+        .select("id, learner_id, case_type, status, created_at")
         .eq("learner_id", learnerId)
         .in("status", ["active", "pending"])
         .not("case_type", "is", null)

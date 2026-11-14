@@ -16,6 +16,7 @@ import {
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { fetchInstructorModuleSchedules } from "@/lib/admin-schedules";
+import { isTentativeSchedule } from "@/lib/schedule-status";
 
 type TentativeDetails = {
   name?: string;
@@ -220,7 +221,7 @@ export const SearchInstructorScheduleInfo: React.FC<
                             {getTimeAgo(schedule.date, schedule.start_time)}
                           </p>
                         </div>
-                        {schedule.isTentative ? (
+                        {isTentativeSchedule(schedule) ? (
                           <Badge
                             variant="outline"
                             className="border-orange-200 bg-orange-50 text-orange-700"
