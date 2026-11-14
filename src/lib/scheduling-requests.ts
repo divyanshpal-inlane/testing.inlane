@@ -57,16 +57,23 @@ export function filterUnfulfilledSchedulingRequests<T extends QueueRequest>(
   schedules: ExistingSchedule[],
 ): T[] {
   const byEnrollment = new Map<string, ExistingSchedule[]>();
+  // Fallback index for requests with no enrollment_id (see below) -- every
+  // qualifying schedule for the learner, regardless of which enrollment it
+  // belongs to.
+  const byLearner = new Map<string, ExistingSchedule[]>();
   for (const schedule of schedules) {
     if (
       !schedule.learner_id ||
-      !schedule.enrollment_id ||
       !schedule.created_at ||
       schedule.isTentative === true ||
       !FULFILLING_STATUSES.has((schedule.status ?? "").toLowerCase())
     ) {
       continue;
     }
+    const learnerRows = byLearner.get(schedule.learner_id) ?? [];
+    learnerRows.push(schedule);
+    byLearner.set(schedule.learner_id, learnerRows);
+    if (!schedule.enrollment_id) continue;
     const key = `${schedule.learner_id}/${schedule.enrollment_id}`;
     const rows = byEnrollment.get(key) ?? [];
     rows.push(schedule);
@@ -76,16 +83,28 @@ export function filterUnfulfilledSchedulingRequests<T extends QueueRequest>(
   return requests.filter((request) => {
     // Reschedules and lesson10 deliberately refer to already scheduled lessons.
     if (request.type !== "new") return true;
-    if (!request.enrollment_id || !request.created_at) return true;
+    if (!request.learner_id || !request.created_at) return true;
     const lessons = Array.isArray(request.lesson_ids)
       ? [...new Set(request.lesson_ids)]
       : [];
     const requestedAt = Date.parse(request.created_at);
     if (!lessons.length || !Number.isFinite(requestedAt)) return true;
 
-    const recent = (
-      byEnrollment.get(`${request.learner_id}/${request.enrollment_id}`) ?? []
-    ).filter(
+    // A request with no enrollment_id (e.g. the one-time
+    // 20261006000000_recover_missing_new_scheduling_requests.sql backfill,
+    // which never set it) cannot be matched by enrollment -- fall back to
+    // every qualifying schedule the learner has, of any enrollment. This is
+    // still safe: the exact lesson_id match below is what actually proves
+    // fulfillment ("never fulfill ... an unrelated lesson"), the enrollment
+    // key was only ever a first-pass narrowing, not the correctness
+    // guarantee. Without this fallback, every request missing enrollment_id
+    // was unconditionally treated as still pending forever, however many
+    // real classes the learner had already completed.
+    const pool = request.enrollment_id
+      ? (byEnrollment.get(`${request.learner_id}/${request.enrollment_id}`) ??
+        [])
+      : (byLearner.get(request.learner_id) ?? []);
+    const recent = pool.filter(
       (row) => Date.parse(row.created_at!) >= requestedAt - FULFILL_BACKDATE_MS,
     );
 
