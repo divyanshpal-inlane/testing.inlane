@@ -1473,19 +1473,6 @@ export default function AdminSchedules() {
                       </button>
                     ))}
                   </div>
-                  {/* Learners who already have some real class booked (slot
-                      already formed) are excluded from newRequests above --
-                      they don't belong in this "hasn't been touched yet"
-                      queue. This is a read-only note, not a filter: nothing
-                      in the database is affected, only what this list shows. */}
-                  {newRequestsRaw &&
-                    newRequests &&
-                    newRequestsRaw.length > newRequests.length && (
-                      <p className="mt-1 text-[10px] text-muted-foreground">
-                        +{newRequestsRaw.length - newRequests.length} already in
-                        progress (some classes booked) — not shown here
-                      </p>
-                    )}
                 </CardHeader>
                 <CardContent className="p-3 pt-0">
                   <ScrollArea className="h-[calc(100vh-280px)]">
