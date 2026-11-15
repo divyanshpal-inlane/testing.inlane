@@ -36,8 +36,9 @@ BEGIN
    IF i.enabled=false OR lower(btrim(coalesce(i.status,'active')))<>'active' THEN RETURN 'trainer_unavailable'; END IF;
   END IF;
   -- Manual operations: NO status checks at all - Operations can assign anyone
- ELSIF NOT public.trainer_available_at_class_time(p_instructor,p_affected.date,p_affected.start_time,p_affected.end_time)
-  OR NOT public.trainer_available_at_class_time(p_instructor,p_schedule.date,p_schedule.start_time,p_schedule.end_time) THEN
+ ELSIF p_automatic AND (NOT public.trainer_available_at_class_time(p_instructor,p_affected.date,p_affected.start_time,p_affected.end_time)
+  OR NOT public.trainer_available_at_class_time(p_instructor,p_schedule.date,p_schedule.start_time,p_schedule.end_time)) THEN
+  -- Only check availability at class time for AUTOMATIC operations
   RETURN 'trainer_unavailable';
  END IF;
  SELECT * INTO l FROM "Learner" WHERE id=p_schedule.learner_id;
@@ -69,13 +70,17 @@ BEGIN
    AND public.schedule_blocks_instructor(s.status) AND (s.start_time IS NULL OR s.end_time IS NULL OR s.start_time>=s.end_time
     OR (extract(epoch FROM s.start_time)/60-CASE WHEN s.learner_id=p_schedule.learner_id OR (p_schedule.booking_id IS NOT NULL AND s.booking_id=p_schedule.booking_id) THEN 0 ELSE gap END<emin
       AND smin<extract(epoch FROM s.end_time)/60+CASE WHEN s.learner_id=p_schedule.learner_id OR (p_schedule.booking_id IS NOT NULL AND s.booking_id=p_schedule.booking_id) THEN 0 ELSE gap END))) THEN RETURN 'no_available_slot'; END IF;
- IF EXISTS(SELECT 1 FROM public.phase0_unavailable_windows(coalesce(i.unavailability,'[]')||coalesce((SELECT jsonb_agg(to_jsonb(u)) FROM "Instructor Unavailability" u WHERE u.instructor_id=i.id_instructor),'[]'),p_schedule.date) w
-    WHERE w.start_min-gap<emin AND smin<w.end_min+gap)
-   OR EXISTS(SELECT 1 FROM instructor_leave_request r WHERE r.instructor_id=i.id_instructor AND r.status='approved' AND p_schedule.date BETWEEN r.from_date AND r.to_date
-    AND (r.all_day OR (extract(epoch FROM r.start_time)/60-gap<emin AND smin<extract(epoch FROM r.end_time)/60+gap))) THEN RETURN 'trainer_unavailable'; END IF;
- IF EXISTS(SELECT 1 FROM jsonb_array_elements(coalesce(i.imported_calendar_events,'[]')) ev WHERE coalesce(ev->>'status','')<>'cancelled'
-   AND coalesce((ev->'start'->>'dateTime')::timestamptz,((ev->'start'->>'date')::date::timestamp AT TIME ZONE 'Asia/Kolkata'))-make_interval(mins=>gap::integer)<(p_schedule.date+p_schedule.end_time) AT TIME ZONE 'Asia/Kolkata'
-   AND (p_schedule.date+p_schedule.start_time) AT TIME ZONE 'Asia/Kolkata'<coalesce((ev->'end'->>'dateTime')::timestamptz,((ev->'end'->>'date')::date::timestamp AT TIME ZONE 'Asia/Kolkata'))+make_interval(mins=>gap::integer)) THEN RETURN 'trainer_unavailable'; END IF;
+ -- CHANGED: Only check unavailability, leave, and calendar for AUTOMATIC operations
+ -- Manual operations can override instructor unavailability/leave/calendar
+ IF p_automatic THEN
+  IF EXISTS(SELECT 1 FROM public.phase0_unavailable_windows(coalesce(i.unavailability,'[]')||coalesce((SELECT jsonb_agg(to_jsonb(u)) FROM "Instructor Unavailability" u WHERE u.instructor_id=i.id_instructor),'[]'),p_schedule.date) w
+     WHERE w.start_min-gap<emin AND smin<w.end_min+gap)
+    OR EXISTS(SELECT 1 FROM instructor_leave_request r WHERE r.instructor_id=i.id_instructor AND r.status='approved' AND p_schedule.date BETWEEN r.from_date AND r.to_date
+     AND (r.all_day OR (extract(epoch FROM r.start_time)/60-gap<emin AND smin<extract(epoch FROM r.end_time)/60+gap))) THEN RETURN 'trainer_unavailable'; END IF;
+  IF EXISTS(SELECT 1 FROM jsonb_array_elements(coalesce(i.imported_calendar_events,'[]')) ev WHERE coalesce(ev->>'status','')<>'cancelled'
+    AND coalesce((ev->'start'->>'dateTime')::timestamptz,((ev->'start'->>'date')::date::timestamp AT TIME ZONE 'Asia/Kolkata'))-make_interval(mins=>gap::integer)<(p_schedule.date+p_schedule.end_time) AT TIME ZONE 'Asia/Kolkata'
+    AND (p_schedule.date+p_schedule.start_time) AT TIME ZONE 'Asia/Kolkata'<coalesce((ev->'end'->>'dateTime')::timestamptz,((ev->'end'->>'date')::date::timestamp AT TIME ZONE 'Asia/Kolkata'))+make_interval(mins=>gap::integer)) THEN RETURN 'trainer_unavailable'; END IF;
+ END IF;
  IF (to_jsonb(i)->>'max_daily_classes') IS NOT NULL AND (SELECT count(*) FROM "Schedule" WHERE id<>p_schedule.id AND instructor_id=i.id_instructor
     AND date=p_schedule.date AND public.schedule_blocks_instructor(status))>=(to_jsonb(i)->>'max_daily_classes')::integer THEN RETURN 'trainer_capacity_full'; END IF;
  
