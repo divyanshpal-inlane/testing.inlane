@@ -697,12 +697,33 @@ export function useLLPipelineSheetMetadata(
       const { data: enrollmentRows, error: enrollmentError } = await sb
         .from("enrollment")
         .select(
-          "learner_id, course_id, progress, completed_count, created_at, Courses(total_lessons, duration)",
+          "learner_id, course_id, progress, created_at, Courses(total_lessons, duration)",
         )
         .in("learner_id", learnerIds)
         .in("status", ["active", "completed"])
         .order("created_at", { ascending: false });
       if (enrollmentError) throw enrollmentError;
+
+      // `completed_count` is returned by learner-list RPCs, not stored on
+      // enrollment. Derive it from the existing Schedule rows instead.
+      const completedCounts = new Map<string, number>();
+      for (let from = 0; ; from += 500) {
+        const { data, error } = await sb
+          .from("Schedule")
+          .select("learner_id")
+          .in("learner_id", learnerIds)
+          .eq("status", "completed")
+          .range(from, from + 499);
+        if (error) throw error;
+        const page = (data ?? []) as { learner_id: string }[];
+        for (const schedule of page) {
+          completedCounts.set(
+            schedule.learner_id,
+            (completedCounts.get(schedule.learner_id) ?? 0) + 1,
+          );
+        }
+        if (page.length < 500) break;
+      }
 
       const result: Record<string, LLPipelineSheetMetadata> = {};
       const eventsByApplication = new Map<string, LLPipelineEvent[]>();
@@ -739,7 +760,7 @@ export function useLLPipelineSheetMetadata(
           continue;
         completionByLearner.set(
           enrollment.learner_id,
-          `${enrollment.completed_count ?? 0}/${total}`,
+          `${completedCounts.get(enrollment.learner_id) ?? 0}/${total}`,
         );
       }
 
