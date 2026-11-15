@@ -64,6 +64,7 @@ import {
   llStageLabel,
 } from "@/constants/llPipeline";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
+import { useCurrentAdmin } from "@/queries/adminPermissions";
 import { downloadCSV } from "@/queries/lessonsDashboard";
 import {
   fetchLLApplicationsForExport,
@@ -192,10 +193,14 @@ export default function LLPipeline() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { toast } = useToast();
+  const { data: currentAdmin } = useCurrentAdmin();
   const { data: currentUser } = useCurrentUser();
-  const actorName = currentUser?.name ?? null;
-  const actorId = currentUser?.id ?? null;
-  const actorPhone = currentUser?.phone ?? null;
+  // Go-authenticated admins can have a session that `useCurrentUser()`'s
+  // getUser() lookup cannot resolve. Prefer the Admin row, whose hook reads
+  // the session directly, and fall back to a team-member User row.
+  const actorName = currentAdmin?.name ?? currentUser?.name ?? null;
+  const actorId = currentAdmin?.id ?? currentUser?.id ?? null;
+  const actorPhone = currentAdmin?.phone ?? currentUser?.phone ?? null;
 
   const [selectedPhases, setSelectedPhases] = useState<LLPhaseKey[]>(() =>
     parsePhasesFromSearchParams(searchParams),
