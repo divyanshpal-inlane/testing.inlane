@@ -17,6 +17,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 
 import LLDocumentsReview from "@/components/admin/LLDocumentsReview";
+import LLPipelineRTODataView from "@/components/admin/LLPipelineRTODataView";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -231,6 +232,7 @@ export default function LLPipeline() {
     parseRoutesFromSearchParams(searchParams),
   );
   const [isExporting, setIsExporting] = useState(false);
+  const [viewMode, setViewMode] = useState<"pipeline" | "rto-data">("pipeline");
 
   const updateStatus = useUpdateLLStatus();
   const revertStatus = useRevertLLStatus();
@@ -535,6 +537,33 @@ export default function LLPipeline() {
             />
           </div>
         </div>
+      </div>
+
+      <div
+        className="flex gap-1 border-b bg-white px-4 py-2"
+        role="tablist"
+        aria-label="LL to DL pipeline views"
+      >
+        <Button
+          type="button"
+          role="tab"
+          aria-selected={viewMode === "pipeline"}
+          variant={viewMode === "pipeline" ? "default" : "ghost"}
+          size="sm"
+          onClick={() => setViewMode("pipeline")}
+        >
+          Pipeline
+        </Button>
+        <Button
+          type="button"
+          role="tab"
+          aria-selected={viewMode === "rto-data"}
+          variant={viewMode === "rto-data" ? "default" : "ghost"}
+          size="sm"
+          onClick={() => setViewMode("rto-data")}
+        >
+          RTO Data
+        </Button>
       </div>
 
       {/* Phase queue (multi-select) */}
@@ -843,7 +872,36 @@ export default function LLPipeline() {
         </div>
       </div>
 
-      <div className="grid flex-1 grid-cols-1 gap-2 p-4 md:grid-cols-3">
+      {viewMode === "rto-data" && (
+        <div className="flex flex-1 flex-col p-4">
+          <LLPipelineRTODataView
+            applications={applications}
+            loading={pipeline.isLoading || isSearchPending}
+            errorMessage={pipeline.isError ? pipeline.error.message : undefined}
+            searchTerm={searchTerm}
+            onSearchChange={(value) => {
+              setSearchTerm(value);
+              resetListPage();
+            }}
+            onOpenApplication={(applicationId) => {
+              setSelectedId(applicationId);
+              setViewMode("pipeline");
+            }}
+            page={listPage}
+            totalPages={totalPages}
+            totalRecords={totalRecords}
+            onPageChange={setListPage}
+            pagingDisabled={
+              pipeline.isFetching || pipeline.isError || isSearchPending
+            }
+          />
+        </div>
+      )}
+      <div
+        className={`${
+          viewMode === "pipeline" ? "grid" : "hidden"
+        } flex-1 grid-cols-1 gap-2 p-4 md:grid-cols-3`}
+      >
         {/* Application list */}
         <Card className="md:col-span-1">
           <CardHeader className="p-3 pb-2">
