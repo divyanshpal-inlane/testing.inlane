@@ -1941,16 +1941,14 @@ function ApplicationDetail({
                         </div>
                         <div className="text-xs text-gray-400">
                           {format(new Date(e.created_at), "dd MMM yyyy, HH:mm")}
-                          {e.actor_name
-                            ? ` · ${e.actor_name}`
-                            : " · System / customer"}
-                          {e.actor_phone ? ` · ${e.actor_phone}` : ""}
-                          {e.actor_id ? ` · Account ID: ${e.actor_id}` : ""}
-                          {(e.event_type === "status_change" ||
-                            e.event_type === "status_reversal") &&
-                          e.note
-                            ? ` · ${e.note}`
-                            : ""}
+                          {` · ${e.actor_name || "System / customer"} has done the `}
+                          {e.event_type === "field_update"
+                            ? e.changes.map((change) => change.label).join(", ")
+                            : e.event_type === "status_change" ||
+                                e.event_type === "status_reversal"
+                              ? "stage status"
+                              : e.note || "pipeline"}
+                          {" changes"}
                         </div>
                       </div>
                     </li>
