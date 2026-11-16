@@ -306,12 +306,26 @@ export async function deleteLearnerCascade(
     throw new Error("Failed to delete the enrollment record.");
   }
 
+  // reschedule_requests references both learner_id and payment_id with no
+  // delete action, so it must go before payment (and before Learner).
+  const { error: rescheduleDeleteError } = await supabase
+    .from("reschedule_requests")
+    .delete()
+    .eq("learner_id", learnerId);
+  if (rescheduleDeleteError) {
+    throw new Error(
+      `Failed to delete reschedule requests: ${rescheduleDeleteError.message}`,
+    );
+  }
+
   const { error: paymentDeleteerror } = await supabase
     .from("payment")
     .delete()
     .eq("learner_id", learnerId);
   if (paymentDeleteerror) {
-    throw new Error("Failed to delete the payment record.");
+    throw new Error(
+      `Failed to delete the payment record: ${paymentDeleteerror.message}`,
+    );
   }
 
   const { error: learnerDeleteError } = await supabase
@@ -319,7 +333,9 @@ export async function deleteLearnerCascade(
     .delete()
     .eq("id", learnerId);
   if (learnerDeleteError) {
-    throw new Error("Failed to delete the learner record.");
+    throw new Error(
+      `Failed to delete the learner record: ${learnerDeleteError.message}`,
+    );
   }
 
   // Optional: remove from Admin, should not be required if learner does not

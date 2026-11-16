@@ -1927,12 +1927,7 @@ table.grid tr.instr-group > td {
   background: var(--gc-green-fill, #d3ebd9);
 }
 
-.loc-tag-nearby {
-  color: var(--gc-blue, #1d4ed8);
-  background: var(--gc-blue-bg, #dbeafe);
-}
-
-/* Centre the Area/Nearby chip on the whole nameplate (the plate spans the full
+/* Centre the Area chip on the whole nameplate (the plate spans the full
    timetable width), independent of the name and the × on either side. */
 .instr-plate .loc-tag {
   position: absolute;

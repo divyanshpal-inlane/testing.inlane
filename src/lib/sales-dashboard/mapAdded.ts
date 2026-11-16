@@ -14,27 +14,6 @@
  *  - Colours continue after the matches' colours so a pinned area never shares a
  *    colour with a match.
  */
-/** Sorts after every Area (-1) and Nearby (km) instructor. */
-export const FROM_MAP_RANK = 1e9;
-
-/**
- * Position of an instructor in the "distance" order of a location search:
- * Area instructors first (-1), then Nearby instructors by distance (km), then
- * instructors that were only added from the map (FROM_MAP_RANK) -- they are not
- * near the searched address, so they must never be mixed in with the matches.
- * With no search active every instructor ranks the same (-1), so the order falls
- * through to the usual status / free-slots / name tie-breakers.
- */
-export function locationRank(args: {
-  searching: boolean;
-  isMatch: boolean;
-  nearbyKm: number | undefined;
-}): number {
-  if (!args.searching) return -1;
-  if (!args.isMatch) return FROM_MAP_RANK;
-  return args.nearbyKm ?? -1;
-}
-
 export interface PinnedZone {
   name: string;
   color: string;

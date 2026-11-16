@@ -59,8 +59,7 @@ type RoadState =
  * search/drop pin, so the existing address search and a draggable pin both work
  * as ways to set it). This component adds the map click and coordinate input,
  * draws the line + ring + distance label, and shows two figures:
- *   - straight-line: instant, always available (the same kind of distance the
- *     "Nearby instructor" radius uses);
+ *   - straight-line: instant, always available (great-circle distance);
  *   - by road: driving distance and time from Google, shown a moment later and
  *     replaced by a note if it cannot be had. No live traffic.
  */

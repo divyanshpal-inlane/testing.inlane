@@ -68,12 +68,7 @@ import {
 } from "@/lib/sales-dashboard/conflict";
 import { isActiveInstructor } from "@/lib/sales-dashboard/instructorStatus";
 import { pointInPolygon } from "@/lib/sales-dashboard/kml";
-import { deriveMapAdded, locationRank } from "@/lib/sales-dashboard/mapAdded";
-import {
-  DEFAULT_NEARBY_MAX_RESULTS,
-  DEFAULT_NEARBY_RADIUS_KM,
-  distanceToPolygonKm,
-} from "@/lib/sales-dashboard/nearby";
+import { deriveMapAdded } from "@/lib/sales-dashboard/mapAdded";
 import {
   dateRangeOf,
   moreAllowed,
@@ -228,7 +223,7 @@ interface SlotInfo {
   batchId?: string;
 }
 
-type SortKey = "distance" | "freeDesc" | "freeAsc" | "alpha";
+type SortKey = "freeDesc" | "freeAsc" | "alpha";
 
 const LOCATION_COLORS = [
   "#1a73e8",
@@ -426,7 +421,7 @@ interface GridProps {
   pendingExpandId: string | null;
   selectedRows: Set<string>;
   rowColors: ReadonlyMap<string, string>;
-  rowTags: ReadonlyMap<string, { label: string; nearby: boolean }>;
+  rowTags: ReadonlyMap<string, { label: string }>;
   loadingRows: LightInstructor[];
   // Instructors whose schedule fetch failed, shown as in-grid rows with a
   // Retry so a load failure is visible instead of being swallowed into the
@@ -871,7 +866,7 @@ interface InstructorRowGroupProps {
   isExpandPending: boolean;
   isSelected: boolean;
   rowColor: string | undefined;
-  locTag: { label: string; nearby: boolean } | undefined;
+  locTag: { label: string } | undefined;
   dates: string[];
   selectedDate: string;
   weekDates: string[];
@@ -997,15 +992,7 @@ function InstructorRowGroupInner(props: InstructorRowGroupProps) {
                     <span className="break-badge">{statusNote(instr)}</span>
                   )}
                 </button>
-                {locTag && (
-                  <span
-                    className={
-                      locTag.nearby ? "loc-tag loc-tag-nearby" : "loc-tag"
-                    }
-                  >
-                    {locTag.label}
-                  </span>
-                )}
+                {locTag && <span className="loc-tag">{locTag.label}</span>}
                 {onRemove && (
                   <button
                     type="button"
@@ -1306,9 +1293,8 @@ export default function SalesDashboard() {
   // Instructors added from a map polygon popup. During a location search the
   // grid shows the matches; these are shown alongside them.
   const [mapAddedIds, setMapAddedIds] = useState<Set<string>>(new Set());
-  // Default: with a location search, Area instructors first, then Nearby by
-  // distance; with no search it behaves like "most free slots".
-  const [sort, setSort] = useState<SortKey>("distance");
+  // Default: most free slots.
+  const [sort, setSort] = useState<SortKey>("freeDesc");
   // Expanded Schedule panel is an independent rolling 7-day window over the
   // full loaded range (past + future), navigated like Instructor Management's
   // "View Schedule". This holds its anchor day (empty = today).
@@ -2087,10 +2073,6 @@ export default function SalesDashboard() {
     zones: string[];
     via: "polygon" | "none";
     zoneIds: Map<string, string>;
-    // instructorId -> km from the pin to the edge of their polygon, for the
-    // instructors who are NOT inside it but within the nearby radius. These
-    // are appended after the inside matches in `ids`/`zones`/`zoneIds`.
-    nearbyKm: Map<string, number>;
   } | null>(() => {
     if (!locSearch || !dbZones) return null;
     // Polygon-only by design: an instructor matches when the searched point
@@ -2119,30 +2101,15 @@ export default function SalesDashboard() {
     // applied, and any zone whose Instructor.name changed. `z.name` is the
     // authoritative `Instructor.name` (see zones-db.ts), not the KML spelling.
     //
-    // Nearby: an instructor whose polygon does NOT contain the pin but whose
-    // nearest edge is within `nearby_radius_km` (app_settings booking_flow)
-    // is listed after the inside matches, closest first. Same eligibility
-    // rules as above (no rough polygons, no company instructors).
     const pin = { lat: locSearch.lat, lng: locSearch.lng };
-    const radiusKm = config?.nearby_radius_km ?? DEFAULT_NEARBY_RADIUS_KM;
     const eligible = dbZones.filter(
       (z) =>
         !isCompanyInstructorId(z.instructorId, companyIds) &&
         !isCompanyInstructor(z.name),
     );
-    const insideNames = eligible
+    const names = eligible
       .filter((z) => pointInPolygon(pin, z.coords))
       .map((z) => z.name);
-    const insideSet = new Set(insideNames);
-    const nearbyZones = eligible
-      .filter((z) => !insideSet.has(z.name))
-      .map((z) => ({ z, km: distanceToPolygonKm(pin, z.coords) }))
-      .filter(({ km }) => km <= radiusKm)
-      .sort((a, b) => a.km - b.km)
-      .slice(0, config?.nearby_max_results ?? DEFAULT_NEARBY_MAX_RESULTS);
-    const names = [...insideNames, ...nearbyZones.map(({ z }) => z.name)];
-    const nearbyKm = new Map<string, number>();
-    for (const { z, km } of nearbyZones) nearbyKm.set(z.instructorId, km);
     const ids: string[] = [];
     const zoneIds = new Map<string, string>();
     for (const name of names) {
@@ -2156,30 +2123,13 @@ export default function SalesDashboard() {
       zones: names,
       via: names.length ? "polygon" : "none",
       zoneIds,
-      nearbyKm,
     };
-  }, [locSearch, dbZones, companyIds, zoneIdByName, config]);
+  }, [locSearch, dbZones, companyIds, zoneIdByName]);
 
-  // Staged load: Area instructors first, so the most relevant rows appear as
-  // soon as possible; the (capped) Nearby instructors are fetched only after
-  // the area batch has settled, instead of one large simultaneous request.
-  const areaIdsKey = locMatch
-    ? locMatch.ids.filter((id) => !locMatch.nearbyKm.has(id)).join(",")
-    : "";
-  const nearbyIdsKey = locMatch
-    ? locMatch.ids.filter((id) => locMatch.nearbyKm.has(id)).join(",")
-    : "";
+  const areaIdsKey = locMatch ? locMatch.ids.join(",") : "";
   useEffect(() => {
     if (areaIdsKey) loadInstructors(areaIdsKey.split(","));
   }, [areaIdsKey, loadInstructors]);
-  const areaBatchSettled = !(data?.loading ?? []).some((li) =>
-    areaIdsKey.split(",").includes(li.id),
-  );
-  useEffect(() => {
-    if (nearbyIdsKey && areaBatchSettled) {
-      loadInstructors(nearbyIdsKey.split(","));
-    }
-  }, [nearbyIdsKey, areaBatchSettled, loadInstructors]);
 
   const locResult = useMemo(() => {
     if (!locMatch || !dbZones) return null;
@@ -2212,7 +2162,6 @@ export default function SalesDashboard() {
       instrs,
       zones: locMatch.zones,
       via: locMatch.via,
-      nearbyKm: locMatch.nearbyKm,
       instrColors,
       zoneInfo,
     };
@@ -2247,27 +2196,16 @@ export default function SalesDashboard() {
     return m;
   }, [locResult, locSearch, mapAdded]);
 
-  // Nameplate tag for a location search: inside the instructor's polygon
-  // ("Area instructor") or just outside it within the radius ("Nearby
-  // instructor", with the distance to their nearest edge).
+  // Nameplate tag for instructors added from the map ("Added from map").
   const rowTags = useMemo(() => {
-    const map = new Map<string, { label: string; nearby: boolean }>();
-    for (const i of locResult?.instrs ?? []) {
-      const km = locResult?.nearbyKm.get(i.id);
-      map.set(
-        i.id,
-        km === undefined
-          ? { label: "Area instructor", nearby: false }
-          : { label: `Nearby instructor · ${km.toFixed(1)} km`, nearby: true },
-      );
-    }
+    const map = new Map<string, { label: string }>();
     if (locSearch) {
       for (const i of mapAdded.instrs) {
-        map.set(i.id, { label: "Added from map", nearby: false });
+        map.set(i.id, { label: "Added from map" });
       }
     }
     return map;
-  }, [locResult, locSearch, mapAdded]);
+  }, [locSearch, mapAdded]);
 
   // Stable identity: a fresh object per render made the map rebuild every
   // overlay (and re-fit the view) on every dashboard re-render.
@@ -2318,7 +2256,7 @@ export default function SalesDashboard() {
     setCollapsed(new Set());
     setCompareIds([]);
     setMapAddedIds(new Set());
-    setSort("distance");
+    setSort("freeDesc");
     setSelectedRows(new Set());
     setBookingIntent(null);
     clearLocation();
@@ -2450,28 +2388,6 @@ export default function SalesDashboard() {
       const byStatus = (a: InstructorRow, b: InstructorRow) =>
         instructorDisplayRank(a) - instructorDisplayRank(b);
       switch (sort) {
-        case "distance": {
-          // Area instructors (no entry in nearbyKm) first, then Nearby by
-          // distance, then instructors added from the map (not near the
-          // address, so always last); ties fall back to the usual
-          // status/free/name order.
-          const matchedIds = new Set(
-            (locResult?.instrs ?? []).map((i) => i.id),
-          );
-          const km = (i: InstructorRow) =>
-            locationRank({
-              searching: Boolean(locSearch),
-              isMatch: matchedIds.has(i.id),
-              nearbyKm: locResult?.nearbyKm.get(i.id),
-            });
-          return [...list].sort(
-            (a, b) =>
-              km(a) - km(b) ||
-              byStatus(a, b) ||
-              freeCount(b) - freeCount(a) ||
-              a.name.localeCompare(b.name),
-          );
-        }
         case "alpha":
           return [...list].sort(
             (a, b) => byStatus(a, b) || a.name.localeCompare(b.name),
@@ -2492,7 +2408,7 @@ export default function SalesDashboard() {
           );
       }
     },
-    [sort, sortBookableCounts, locResult, locSearch],
+    [sort, sortBookableCounts],
   );
 
   const rows = useMemo(() => {
@@ -4278,9 +4194,6 @@ export default function SalesDashboard() {
                   }}
                   aria-label="Sort instructors"
                 >
-                  <option value="distance">
-                    Filter (Area → Nearby by distance)
-                  </option>
                   <option value="freeDesc">Filter (Most free slots)</option>
                   <option value="freeAsc">Filter (Least free slots)</option>
                   <option value="alpha">Filter (A → Z)</option>
@@ -4967,11 +4880,9 @@ export default function SalesDashboard() {
                         remains available for typed addresses.
                       </li>
                       <li>
-                        The grid narrows to instructors who work in that
-                        location, tagged <strong>Area instructor</strong>, plus
-                        the closest <strong>Nearby instructors</strong> just
-                        outside their area (with the distance). Click a name
-                        chip to pin instructor(s) for comparison.
+                        The grid narrows to instructors whose service area
+                        covers that location. Click a name chip to pin
+                        instructor(s) for comparison.
                       </li>
                       <li>
                         Clear location or ↺ Reset to go back to the full roster.
