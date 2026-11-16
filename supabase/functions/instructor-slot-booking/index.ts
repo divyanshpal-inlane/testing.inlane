@@ -569,7 +569,62 @@ type ExistingBlock = {
   start_time: string;
   end_time: string;
   tentative_details?: { name?: string } | null;
+  status?: string | null;
+  booking_id?: string | null;
+  booking?:
+    { created_at?: string | null } | { created_at?: string | null }[] | null;
 };
+
+// `app_settings.booking_flow.hold_minutes` -- the SAME config key the Sales
+// Dashboard reads client-side (src/lib/sales-dashboard/config.ts) and the
+// "booking-expire-holds" pg_cron job (every 5 minutes) reads to flip a stale
+// pending_payment hold's Schedule.status to 'cancelled'. Defaulting to 30
+// matches that cron function's own fallback.
+async function getHoldMinutes(): Promise<number> {
+  try {
+    const { data } = await supabase
+      .from("app_settings")
+      .select("value")
+      .eq("key", "booking_flow")
+      .maybeSingle();
+    const raw = (data?.value as Record<string, unknown> | null)?.hold_minutes;
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : 30;
+  } catch {
+    return 30;
+  }
+}
+
+// A pending_payment hold whose BOOKING (not the Schedule row itself) is older
+// than hold_minutes is already dead in every sense that matters -- the Sales
+// Dashboard already shows it as a free, bookable slot the instant this is
+// true (isExpiredHold in src/lib/sales-dashboard/availability.ts), computed
+// live in the browser. Until now, Instructor Management (this file) only ever
+// saw the raw DB status, which does not flip to 'cancelled' until the
+// "booking-expire-holds" cron next runs (up to 5 minutes later) -- so the two
+// screens disagreed about the same slot for up to 5 minutes. Computing the
+// same "is this stale" truth here, live, on every read, closes that gap
+// without having to wait for or depend on the cron.
+function isStaleBookingHold(
+  status: string | null | undefined,
+  bookingCreatedAt: string | null | undefined,
+  holdMinutes: number,
+): boolean {
+  if (status !== "pending_payment" || !bookingCreatedAt) return false;
+  const createdMs = new Date(bookingCreatedAt).getTime();
+  if (!Number.isFinite(createdMs)) return false;
+  return Date.now() - createdMs > holdMinutes * 60 * 1000;
+}
+
+function bookingCreatedAt(block: {
+  booking?:
+    { created_at?: string | null } | { created_at?: string | null }[] | null;
+}): string | null {
+  const b = block.booking;
+  if (!b) return null;
+  const row = Array.isArray(b) ? b[0] : b;
+  return row?.created_at ?? null;
+}
 
 function toMinutes(t: string): number {
   const [h, m] = t.split(":").map(Number);
@@ -610,14 +665,32 @@ async function fetchBlocks(
   instructorId: string,
   minDate: string,
   maxDate: string,
+  holdMinutes: number,
 ) {
   const { data, error } = await supabase
     .from("Schedule")
-    .select("id, date, start_time, end_time, tentative_details")
+    .select(
+      "id, date, start_time, end_time, tentative_details, status, booking_id, booking:booking_id(created_at)",
+    )
     .gte("date", minDate)
     .lte("date", maxDate)
     .eq("instructor_id", instructorId);
-  return { data: (data ?? []) as ExistingBlock[], error };
+  if (error) return { data: [] as ExistingBlock[], error };
+  const rows = (data ?? []) as ExistingBlock[];
+  // Same "does this block actually occupy the slot" rule the Sales Dashboard
+  // applies client-side (blockCoversCandidate in availability.ts): a
+  // cancelled/rejected row never blocks (the DB's own exclusion constraint
+  // already agrees -- it excludes those statuses too), and neither does a
+  // pending_payment hold whose booking has gone stale, instead of waiting for
+  // the 5-minute cron to catch up.
+  const live = rows.filter((row) => {
+    if (row.status === "cancelled" || row.status === "rejected") return false;
+    if (isStaleBookingHold(row.status, bookingCreatedAt(row), holdMinutes)) {
+      return false;
+    }
+    return true;
+  });
+  return { data: live, error: null };
 }
 
 function conflictFor(slot: SlotInput, blocks: ExistingBlock[]) {
@@ -658,10 +731,12 @@ async function validateSlots(instructorId: string, rawSlots: unknown) {
   const minDate = dates.reduce((a, b) => (a < b ? a : b));
   const maxDate = dates.reduce((a, b) => (a > b ? a : b));
 
+  const holdMinutes = await getHoldMinutes();
   const { data: blocks, error } = await fetchBlocks(
     instructorId,
     minDate,
     maxDate,
+    holdMinutes,
   );
   if (error) {
     console.error(
@@ -698,6 +773,7 @@ async function fetchSchedules(instructorId: string, canSeePhones: boolean) {
         Lesson(id, number),
         Instructor(id_instructor, name),
         Courses(id, name, total_lessons),
+        booking:booking_id(created_at),
         learner:learner_id(id, name, phone, pick_up_location, address_lat, address_lng)`,
       )
       .eq("instructor_id", instructorId)
@@ -715,8 +791,32 @@ async function fetchSchedules(instructorId: string, canSeePhones: boolean) {
     if (page.length < SCHEDULE_PAGE_SIZE) break;
   }
 
+  // Report the same LIVE truth the Sales Dashboard already computes
+  // client-side (isExpiredHold): a pending_payment hold whose booking is
+  // older than hold_minutes is reported as cancelled here too, instead of
+  // the raw DB status, which only catches up once the "booking-expire-holds"
+  // cron next runs (every 5 minutes). This is a reporting override only --
+  // the DB row itself is untouched; the cron remains the row's eventual,
+  // authoritative write.
+  const holdMinutes = await getHoldMinutes();
+
   const sanitized = rows.map((row) => {
-    const { tentative_details: details, learner, ...rest } = row;
+    const {
+      tentative_details: details,
+      learner,
+      booking,
+      ...rest
+    } = row as {
+      tentative_details?: unknown;
+      learner?: unknown;
+      booking?:
+        | { created_at?: string | null }
+        | { created_at?: string | null }[]
+        | null;
+      status?: string | null;
+      booking_id?: string | null;
+      [key: string]: unknown;
+    };
     let safeDetails = details;
     if (!canSeePhones && details && typeof details === "object") {
       const d = details as Record<string, unknown>;
@@ -727,7 +827,19 @@ async function fetchSchedules(instructorId: string, canSeePhones: boolean) {
       const l = learner as Record<string, unknown>;
       safeLearner = l.phone ? { ...l, phone: maskPhone(l.phone) } : l;
     }
-    return { ...rest, learner: safeLearner, tentative_details: safeDetails };
+    const status = isStaleBookingHold(
+      rest.status as string | null | undefined,
+      bookingCreatedAt({ booking }),
+      holdMinutes,
+    )
+      ? "cancelled"
+      : rest.status;
+    return {
+      ...rest,
+      status,
+      learner: safeLearner,
+      tentative_details: safeDetails,
+    };
   });
 
   return { rows: sanitized };
@@ -807,10 +919,12 @@ async function createTentativeSchedules(body: {
 
   // Pre-flight overlap check gives a named conflict and avoids a partial
   // multi-row insert. The DB exclusion constraint remains the source of truth.
+  const holdMinutes = await getHoldMinutes();
   const { data: blocks, error: blockError } = await fetchBlocks(
     instructorId,
     minDate,
     maxDate,
+    holdMinutes,
   );
   if (blockError) {
     console.error(
@@ -897,10 +1011,12 @@ async function updateTentativeSchedule(body: {
   if (!existing) return { error: "Schedule not found", code: "NOT_FOUND" };
 
   const instructorId = (existing as { instructor_id: string }).instructor_id;
+  const holdMinutes = await getHoldMinutes();
   const { data: blocks, error: blockError } = await fetchBlocks(
     instructorId,
     slot.date,
     slot.date,
+    holdMinutes,
   );
   if (blockError) {
     console.error(

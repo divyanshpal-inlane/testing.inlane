@@ -3685,10 +3685,21 @@ function WeeklyScheduleView({
     );
   }, [tentativeScheduleCopy]);
 
+  // A cancelled/rejected row never occupies a slot -- the same rule the
+  // Sales Dashboard already applies (blockCoversCandidate in
+  // availability.ts), and the DB's own overlap constraint agrees (it
+  // excludes those statuses too). The instructor-slot-booking edge function
+  // also now reports a stale pending_payment hold AS cancelled here (live,
+  // ahead of the 5-minute cron), so this one check covers both cases.
+  const occupyingSchedules = schedules.filter(
+    (schedule) =>
+      schedule.status !== "cancelled" && schedule.status !== "rejected",
+  );
+
   const filteredSchedules =
     searchQuery === ""
-      ? schedules
-      : schedules.filter((schedule) => {
+      ? occupyingSchedules
+      : occupyingSchedules.filter((schedule) => {
           // console.log("Filtering schedule:", schedule, "with searchQuery:", searchQuery);
           let nameMatch = false;
           let phoneMatch = false;
@@ -6599,6 +6610,13 @@ export const InstructorSchedulePage = () => {
     if (!instructor?.schedules) return [];
     const q = searchQuery.toLowerCase();
     return instructor.schedules.filter((s) => {
+      // A cancelled/rejected row never occupies a slot -- same rule the
+      // Sales Dashboard already applies (blockCoversCandidate in
+      // availability.ts). The edge function also now reports a stale
+      // pending_payment hold as cancelled here (live, ahead of the
+      // 5-minute "booking-expire-holds" cron), so this one check covers
+      // both cases and keeps the two screens' slot states in sync.
+      if (s.status === "cancelled" || s.status === "rejected") return false;
       const name =
         (s.isTentative ? s.tentative_details?.name : s.learner?.name) || "";
       const phone =
