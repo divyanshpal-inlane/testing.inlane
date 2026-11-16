@@ -41,7 +41,8 @@ BEGIN
   actor:=coalesce(auth.uid(),(ctx->>'actor_id')::uuid);
   IF NEW."isTentative" IS DISTINCT FROM true THEN
    -- CHANGED: Blacklist only completed/ongoing; allows booked, paused, missed, cancelled, etc.
-   IF OLD.started_at IS NOT NULL OR OLD.ended_at IS NOT NULL OR (coalesce(OLD.status,'') IN ('completed', 'ongoing') AND OLD."isTentative" IS DISTINCT FROM true AND NOT (ctx->>'source'='existing_reallocation' AND OLD.status='cancelled'
+   -- CHANGED 2: Remove started_at/ended_at checks - Operations can reschedule past classes to fix data
+   IF (coalesce(OLD.status,'') IN ('completed', 'ongoing') AND OLD."isTentative" IS DISTINCT FROM true AND NOT (ctx->>'source'='existing_reallocation' AND OLD.status='cancelled'
       AND EXISTS(SELECT 1 FROM trainer_reallocation WHERE schedule_id=OLD.id AND status IN ('rejected','expired')))) THEN
     RAISE EXCEPTION 'Started or final-outcome classes cannot be reassigned/rescheduled' USING ERRCODE='23514'; END IF;
    -- A class that ALREADY TOOK PLACE can be recorded as manually completed on the date/time it really
