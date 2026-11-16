@@ -36,7 +36,8 @@ BEGIN
   SELECT * INTO STRICT old_row FROM "Schedule" WHERE id=(item->>'id')::bigint FOR UPDATE;
   IF item->'expected' IS NULL OR NOT (item->'expected' ?& ARRAY['instructor_id','date','start_time','end_time','status']) OR NOT public.phase0_schedule_snapshot(old_row) @> (item->'expected') THEN RAISE EXCEPTION 'Class changed. Refresh before retrying' USING ERRCODE='40001'; END IF;
   IF old_row."isTentative" IS TRUE THEN RAISE EXCEPTION 'Use the tentative schedule workflow'; END IF;
-  IF coalesce(old_row.status,'') IN ('completed', 'ongoing') OR old_row.started_at IS NOT NULL OR old_row.ended_at IS NOT NULL THEN RAISE EXCEPTION 'Class has already started or has a final outcome'; END IF;
+  -- CHANGED: Remove started_at/ended_at checks - Operations can reschedule past classes to fix data
+  IF coalesce(old_row.status,'') IN ('completed', 'ongoing') THEN RAISE EXCEPTION 'Class has already started or has a final outcome'; END IF;
   IF EXISTS(SELECT 1 FROM trainer_reallocation WHERE schedule_id=old_row.id AND status='awaiting_acceptance') THEN RAISE EXCEPTION 'Existing assignment is awaiting trainer acceptance'; END IF;
   IF EXISTS(SELECT 1 FROM trainer_reallocation_decision d WHERE d.learner_id=old_row.learner_id AND d.instructor_id=old_row.instructor_id AND d.closed_at IS NULL
     AND old_row.id=ANY(d.affected_schedule_ids) AND d.state<>'NEW_INSTRUCTOR') AND (item->>'instructor_id')::uuid IS DISTINCT FROM old_row.instructor_id THEN
