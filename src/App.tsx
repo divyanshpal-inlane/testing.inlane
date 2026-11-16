@@ -1,5 +1,10 @@
 import { GoogleOAuthProvider } from "@react-oauth/google";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  MutationCache,
+  QueryCache,
+  QueryClient,
+  QueryClientProvider,
+} from "@tanstack/react-query";
 import { APIProvider } from "@vis.gl/react-google-maps";
 import React, { Suspense } from "react";
 import {
@@ -41,14 +46,15 @@ import {
   ProtectedLearnerRoute,
 } from "@/context/auth-context";
 import { PhoneVisibilityProvider } from "@/context/phone-visibility-context";
+import { handlePossibleSessionExpiry } from "@/lib/sessionExpiry";
 import AdminHome from "@/routes/admin/AdminHome";
 import AdminManagement from "@/routes/admin/AdminManagement";
 import ComplianceForms from "@/routes/admin/ComplianceForms";
 import DLTestDates from "@/routes/admin/DLTestDates";
 import DLTestSlots from "@/routes/admin/DLTestSlots";
 import GameAnalytics from "@/routes/admin/GameAnalytics";
-import InstructorOnboardingPage from "@/routes/admin/instructor-onboarding";
 import InstructorApprovalPage from "@/routes/admin/instructor-approval";
+import InstructorOnboardingPage from "@/routes/admin/instructor-onboarding";
 import InstructorEarnings from "@/routes/admin/InstructorEarnings";
 import InstructorMatrix from "@/routes/admin/InstructorMatrix";
 import InstructorsManagement, {
@@ -112,6 +118,14 @@ const queryClient = new QueryClient({
       refetchOnWindowFocus: false,
     },
   },
+  // Surfaces a single "Session expired" toast for ANY query/mutation that
+  // fails with an auth-shaped error, app-wide -- see src/lib/sessionExpiry.ts.
+  queryCache: new QueryCache({
+    onError: handlePossibleSessionExpiry,
+  }),
+  mutationCache: new MutationCache({
+    onError: handlePossibleSessionExpiry,
+  }),
 });
 
 const Schedule = React.lazy(() => import("@/routes/schedule"));
