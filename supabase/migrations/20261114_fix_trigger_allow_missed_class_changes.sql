@@ -58,8 +58,13 @@ BEGIN
     -- 2. Correcting past class time (e.g., class happened at 6 AM instead of 10 AM)
     -- The old check blocked all past dates, preventing legitimate corrections
     -- IF (NEW.date+NEW.start_time) AT TIME ZONE 'Asia/Kolkata'<=now() THEN RAISE EXCEPTION 'Replacement slot must be in the future' USING ERRCODE='23514'; END IF;
+    
+    -- CHANGED 2: Skip payment check for manual Operations changes
+    -- Manual operations: ctx->>'source' IN ('ops_direct', 'ops_request_fulfillment')
+    -- Automatic operations: ctx->>'source' = 'leave_replacement'
     IF NOT coalesce(ctx->>'source'='booking_slot_change' AND OLD.status='pending_payment' AND OLD.booking_id IS NOT NULL
-      AND OLD.booking_id=NEW.booking_id AND OLD.booking_id=(ctx->>'booking_id')::uuid AND NOT reassigned,false) THEN
+      AND OLD.booking_id=NEW.booking_id AND OLD.booking_id=(ctx->>'booking_id')::uuid AND NOT reassigned,false)
+      AND ctx->>'source' NOT IN ('ops_direct', 'ops_request_fulfillment') THEN
      PERFORM public.phase0_require_payment(NEW);
     END IF;
    END IF;
