@@ -16,7 +16,6 @@
 CREATE OR REPLACE FUNCTION public.ops_apply_schedule_changes(p_changes jsonb,p_reason_code text,p_responsible_party text DEFAULT 'unknown',p_note text DEFAULT NULL,p_automatic boolean DEFAULT false)
 RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path=public AS $$
 DECLARE item jsonb; old_row "Schedule"; target "Schedule"; why text; result jsonb:='[]'; context text; req reschedule_requests; request_context text; operation uuid:=gen_random_uuid();
- instructor_only_change boolean;
 BEGIN
  IF NOT public.phase0_can_manage() THEN RAISE EXCEPTION 'Scheduling permission required' USING ERRCODE='42501'; END IF;
  IF NOT EXISTS(SELECT 1 FROM cancel_reasons WHERE code=p_reason_code AND active) THEN RAISE EXCEPTION 'Invalid/inactive change reason'; END IF;
@@ -48,17 +47,13 @@ BEGIN
   target.end_time:=coalesce((item->>'end_time')::time,old_row.end_time);
   IF target.end_time-target.start_time<>old_row.end_time-old_row.start_time THEN RAISE EXCEPTION 'Preserve the class duration'; END IF;
   
-  -- CHANGED: Only check payment if this is NOT just an instructor change on existing schedule
-  -- Instructor-only change = instructor changed, but date/time unchanged, and it's a manual operation
-  instructor_only_change := NOT p_automatic 
-    AND target.instructor_id IS DISTINCT FROM old_row.instructor_id
-    AND target.date = old_row.date 
-    AND target.start_time = old_row.start_time 
-    AND target.end_time = old_row.end_time;
-  
-  IF NOT instructor_only_change THEN
+  -- CHANGED: Skip payment check for ALL manual Operations changes
+  -- Operations knows the payment context and can reschedule/reassign freely
+  -- Only automatic scheduling needs to validate payment
+  IF p_automatic THEN
    PERFORM public.phase0_require_payment(target);
   END IF;
+  -- Manual operations: NO payment checks - Operations can reschedule regardless of payment status
   
   -- Transmission matching must compare against the OLD instructor, not target.
   target.instructor_id:=old_row.instructor_id;
