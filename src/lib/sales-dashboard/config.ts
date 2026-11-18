@@ -6,6 +6,16 @@
 // treated as NOT configured (enabled:false) so booking fails closed instead of
 // silently running on a value that doesn't exist in the DB.
 
+/**
+ * The Sales Dashboard grid covers the whole day. booking_flow's
+ * slot_start / slot_end are NOT a booking rule here: the only things that make a
+ * slot unbookable are another booking, its travel-gap buffer, and the
+ * instructor's own unavailability. (slot_start / slot_end still apply to the
+ * learner-facing booking flow.)
+ */
+export const SALES_GRID_START = "00:00";
+export const SALES_GRID_END = "24:00";
+
 export interface BookingFlowConfig {
   enabled: boolean;
   gateway: string;
