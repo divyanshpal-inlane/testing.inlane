@@ -62,6 +62,7 @@ import {
   isCompanyInstructor,
   isCompanyInstructorId,
 } from "@/lib/sales-dashboard/company-instructors";
+import { SALES_GRID_END, SALES_GRID_START } from "@/lib/sales-dashboard/config";
 import {
   bufferWaivedForCustomer,
   classifySlotConflict,
@@ -931,7 +932,7 @@ function InstructorRowGroupInner(props: InstructorRowGroupProps) {
 
   return (
     <Fragment>
-      <tr className="instr-group">
+      <tr className="instr-group" data-instr-id={instr.id}>
         <td>
           <div
             className={
@@ -1845,7 +1846,24 @@ export default function SalesDashboard() {
       0,
       document.documentElement.scrollHeight - window.innerHeight,
     );
-    const target = Math.min(captured, maxScroll);
+    let target = Math.min(captured, maxScroll);
+    // Opening a booking removes every OTHER instructor's row, so the old offset
+    // can now point past the one row left and the instructor just clicked ends
+    // up off-screen. Keep that instructor's row in view instead.
+    if (lockedInstructorId) {
+      const row = rootRef.current?.querySelector<HTMLElement>(
+        `tr.instr-group[data-instr-id="${lockedInstructorId}"]`,
+      );
+      if (row) {
+        const topbar =
+          rootRef.current?.querySelector<HTMLElement>("header.topbar");
+        const rowTop = row.getBoundingClientRect().top + window.scrollY;
+        target = Math.min(
+          maxScroll,
+          Math.max(0, rowTop - (topbar?.offsetHeight ?? 0) - 8),
+        );
+      }
+    }
     if (window.scrollY !== target) window.scrollTo(0, target);
   });
 
@@ -3918,9 +3936,9 @@ export default function SalesDashboard() {
       // would run into the next booking, its travel-gap buffer, or the
       // instructor's own unavailability. That is still a buffer / unavailability
       // reason, so it is grey and says so -- white means free, nothing else.
-      if (config?.slotStart && config?.slotEnd) {
-        const openMin = timeToMinutes(config.slotStart);
-        const closeMin = timeToMinutes(config.slotEnd);
+      if (config) {
+        const openMin = timeToMinutes(SALES_GRID_START);
+        const closeMin = timeToMinutes(SALES_GRID_END);
         const classMin = config.slotDurationMinutes ?? 60;
         if (minute >= openMin && minute + classMin <= closeMin) {
           const conflict = classifySlotConflict(

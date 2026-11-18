@@ -13,6 +13,8 @@ import {
 import {
   type BookingFlowConfig,
   readBookingFlowConfig,
+  SALES_GRID_END,
+  SALES_GRID_START,
 } from "@/lib/sales-dashboard/config";
 import { isActiveInstructor } from "@/lib/sales-dashboard/instructorStatus";
 import {
@@ -678,8 +680,8 @@ export function useSalesData() {
         );
 
         const slotConfig = {
-          slotStart: cfg.slotStart,
-          slotEnd: cfg.slotEnd,
+          slotStart: SALES_GRID_START,
+          slotEnd: SALES_GRID_END,
           gridMinutes: cfg.gridMinutes,
           slotDurationMinutes: cfg.slotDurationMinutes,
         };
@@ -903,8 +905,8 @@ export function useSalesData() {
     // Instructor.unavailability data plus real Schedule rows via
     // buildFreeGrid, not a separate business-hours boundary.
     timeStartsRef.current = candidateStartMinutes({
-      slotStart: config.slotStart,
-      slotEnd: config.slotEnd,
+      slotStart: SALES_GRID_START,
+      slotEnd: SALES_GRID_END,
       gridMinutes: config.gridMinutes,
       slotDurationMinutes: config.slotDurationMinutes,
     });
