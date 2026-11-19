@@ -251,7 +251,7 @@ export default function LessonAlertDashboard() {
           <div>
             <div className="text-sm font-semibold">Test recipient</div>
             <div className="text-sm text-muted-foreground">
-              ankit.soni@inlane.in
+              Laneschool@inlane.in
             </div>
           </div>
           <Badge

@@ -1,7 +1,7 @@
 # Lesson email alerts
 
 The `lesson-alerts` Edge Function checks lessons every minute and sends
-operational alerts to `ankit.soni@inlane.in`:
+operational alerts to `Laneschool@inlane.in`:
 
 1. About 15 minutes before start: reminder, when an instructor is assigned.
 2. 15 minutes before start: missing instructor assignment, email, or phone.

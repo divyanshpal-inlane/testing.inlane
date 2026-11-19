@@ -2,7 +2,7 @@ import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { SMTPClient } from "https://deno.land/x/denomailer@1.6.0/mod.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 
-const RECIPIENT = "ankit.soni@inlane.in";
+const RECIPIENT = "Laneschool@inlane.in";
 const INDIA_OFFSET_MS = 330 * 60 * 1000;
 const DEFAULT_LOCATION_RADIUS_METERS = 500;
 const CORS_HEADERS = {
