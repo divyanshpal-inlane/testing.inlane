@@ -631,7 +631,8 @@ serve(async (request) => {
         DEFAULT_LOCATION_RADIUS_METERS,
       fixture.previousDetails,
     );
-    const subject = `[TEST] InLane lesson alert: ${alert.subject}`;
+    const subject =
+      `[TEST: ${scenario}] InLane lesson alert: ${alert.subject}`;
     const html = `<div style="padding:12px;background:#fff7d6;border:1px solid #eab308;margin-bottom:16px"><strong>TEST EMAIL</strong> — simulated scenario; no real lesson was changed.</div>${alert.html}`;
     const retrySimulation = scenario === "email_delivery_retry_test";
     let attempts = 0;
@@ -1040,10 +1041,17 @@ serve(async (request) => {
           item.previousDetails,
         );
       try {
+        const lessonDateTime = `${item.schedule.date} ${formatTime(
+          item.schedule.start_time,
+        )}`;
         await smtp.send({
           from: smtpFrom,
           to: RECIPIENT,
-          subject: `InLane lesson alert: ${content.subject}`,
+          subject: [
+            `InLane lesson alert: ${content.subject}`,
+            `Lesson #${item.schedule.id}`,
+            lessonDateTime,
+          ].join(" | "),
           html: content.html,
         });
         await supabase.rpc("finish_lesson_alert", {
