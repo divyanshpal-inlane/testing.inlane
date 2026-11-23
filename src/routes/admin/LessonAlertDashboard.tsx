@@ -20,6 +20,7 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
 import { useToast } from "@/components/ui/use-toast";
 import { supabase } from "@/lib/supabaseClient";
 import { useCurrentAdmin } from "@/queries/adminPermissions";
@@ -44,6 +45,11 @@ const ALERT_SCENARIOS = [
     id: "lesson_start_missing_5m",
     title: "Start OTP missing at 5 minutes",
     description: "Escalated late-start notification.",
+  },
+  {
+    id: "lesson_start_missing_15m",
+    title: "Start OTP missing at 15 minutes",
+    description: "Booked lesson still has no start OTP 15 minutes after start.",
   },
   {
     id: "lesson_start_escalation_10m",
@@ -108,6 +114,14 @@ const ALERT_SCENARIOS = [
 ] as const;
 
 type ScenarioId = (typeof ALERT_SCENARIOS)[number]["id"];
+type LiveAlertType = Exclude<ScenarioId, "email_delivery_retry_test">;
+
+const DEFAULT_ENABLED_ALERT_TYPES: LiveAlertType[] = [
+  "lesson_start_missing_15m",
+  "lesson_ended_early",
+  "lesson_completed_without_otp",
+  "lesson_changed_after_reminder",
+];
 
 interface AlertTestRun {
   id: string;
@@ -126,6 +140,47 @@ export default function LessonAlertDashboard() {
   const { data: admin, isLoading: adminLoading } = useCurrentAdmin();
   const queryClient = useQueryClient();
   const { toast } = useToast();
+
+  const alertSettingsQuery = useQuery({
+    queryKey: ["lesson-alert-settings"],
+    enabled: Boolean(admin?.is_admin || admin?.is_super_admin),
+    queryFn: async (): Promise<LiveAlertType[]> => {
+      const { data, error } = await supabase.functions.invoke("lesson-alerts", {
+        body: { action: "get_settings" },
+      });
+      if (error) throw error;
+      if (data?.error) throw new Error(data.error);
+      return (data?.enabledAlertTypes ??
+        DEFAULT_ENABLED_ALERT_TYPES) as LiveAlertType[];
+    },
+  });
+
+  const updateAlertSettingsMutation = useMutation({
+    mutationFn: async (enabledAlertTypes: LiveAlertType[]) => {
+      const { data, error } = await supabase.functions.invoke("lesson-alerts", {
+        body: { action: "update_settings", enabledAlertTypes },
+      });
+      if (error) throw error;
+      if (data?.error) throw new Error(data.error);
+      return data.enabledAlertTypes as LiveAlertType[];
+    },
+    onSuccess: (enabledAlertTypes) => {
+      queryClient.setQueryData(["lesson-alert-settings"], enabledAlertTypes);
+      toast({
+        title: "Alert settings saved",
+        description: "The new selection applies to the next alert run.",
+      });
+    },
+    onError: (error) => {
+      toast({
+        title: "Could not save alert settings",
+        description:
+          error instanceof Error ? error.message : "Please try again.",
+        variant: "destructive",
+      });
+      queryClient.invalidateQueries({ queryKey: ["lesson-alert-settings"] });
+    },
+  });
 
   const historyQuery = useQuery({
     queryKey: ["lesson-alert-test-history"],
@@ -209,6 +264,8 @@ export default function LessonAlertDashboard() {
     if (!latestByScenario.has(run.scenario))
       latestByScenario.set(run.scenario, run);
   }
+  const enabledAlertTypes =
+    alertSettingsQuery.data ?? DEFAULT_ENABLED_ALERT_TYPES;
 
   return (
     <div className="mx-auto max-w-7xl space-y-6 p-4 md:p-6">
@@ -266,6 +323,65 @@ export default function LessonAlertDashboard() {
           and instructor data are synthetic; no real schedule is changed. The
           retry test simulates two failed attempts and then sends one email on
           attempt three.
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Live alert email settings</CardTitle>
+          <CardDescription>
+            Select which operational alerts are emailed. Changes save
+            automatically and apply on the next scheduled alert run.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          {alertSettingsQuery.error && (
+            <p className="text-sm text-red-700">
+              Could not load alert settings: {alertSettingsQuery.error.message}
+            </p>
+          )}
+          <div className="grid gap-3 sm:grid-cols-2">
+            {ALERT_SCENARIOS.filter(
+              (scenario) => scenario.id !== "email_delivery_retry_test",
+            ).map((scenario) => {
+              const alertType = scenario.id as LiveAlertType;
+              return (
+                <div
+                  key={scenario.id}
+                  className="flex cursor-pointer items-start gap-3 rounded-md border p-3"
+                >
+                  <Checkbox
+                    id={`alert-setting-${scenario.id}`}
+                    aria-label={scenario.title}
+                    checked={enabledAlertTypes.includes(alertType)}
+                    disabled={
+                      alertSettingsQuery.isLoading ||
+                      Boolean(alertSettingsQuery.error) ||
+                      updateAlertSettingsMutation.isPending
+                    }
+                    onCheckedChange={(checked) => {
+                      const next = new Set(enabledAlertTypes);
+                      if (checked) next.add(alertType);
+                      else next.delete(alertType);
+                      updateAlertSettingsMutation.mutate([...next]);
+                    }}
+                  />
+                  <span>
+                    <span className="block text-sm font-medium">
+                      {scenario.title}
+                    </span>
+                    <span className="mt-1 block text-xs text-muted-foreground">
+                      {scenario.description}
+                    </span>
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+          <p className="text-xs text-muted-foreground">
+            Manual test emails below are sent only when you click a test button;
+            they do not change the live alert selection.
+          </p>
         </CardContent>
       </Card>
 

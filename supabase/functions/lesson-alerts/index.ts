@@ -17,6 +17,7 @@ const TEST_SCENARIOS = [
   "lesson_assignment_issue_15m",
   "lesson_start_missing_3m",
   "lesson_start_missing_5m",
+  "lesson_start_missing_15m",
   "lesson_start_escalation_10m",
   "lesson_start_location_missing_10m",
   "lesson_location_missing_10m",
@@ -38,6 +39,7 @@ type AlertType =
   | "lesson_assignment_issue_15m"
   | "lesson_start_missing_3m"
   | "lesson_start_missing_5m"
+  | "lesson_start_missing_15m"
   | "lesson_start_escalation_10m"
   | "lesson_start_location_missing_10m"
   | "lesson_start_late_5m"
@@ -49,6 +51,40 @@ type AlertType =
   | "lesson_completed_without_otp"
   | "lesson_still_not_started_end"
   | "lesson_changed_after_reminder";
+
+const LIVE_ALERT_TYPES: AlertType[] = [
+  "lesson_reminder_15m",
+  "lesson_assignment_issue_15m",
+  "lesson_start_missing_3m",
+  "lesson_start_missing_5m",
+  "lesson_start_missing_15m",
+  "lesson_start_escalation_10m",
+  "lesson_start_location_missing_10m",
+  "lesson_start_late_5m",
+  "lesson_location_missing_10m",
+  "lesson_location_far_10m",
+  "lesson_tracking_stalled_5m",
+  "lesson_end_missing_5m",
+  "lesson_ended_early",
+  "lesson_completed_without_otp",
+  "lesson_still_not_started_end",
+  "lesson_changed_after_reminder",
+];
+
+const DEFAULT_ENABLED_ALERT_TYPES: AlertType[] = [
+  "lesson_start_missing_15m",
+  "lesson_ended_early",
+  "lesson_completed_without_otp",
+  "lesson_changed_after_reminder",
+];
+
+function normalizeEnabledAlertTypes(value: unknown): AlertType[] {
+  if (!Array.isArray(value)) return [...DEFAULT_ENABLED_ALERT_TYPES];
+  return [...new Set(value)].filter(
+    (type): type is AlertType =>
+      typeof type === "string" && LIVE_ALERT_TYPES.includes(type as AlertType),
+  );
+}
 
 interface ScheduleRow {
   id: number;
@@ -63,6 +99,7 @@ interface ScheduleRow {
   instructor_id: string | null;
   Learner: {
     name: string | null;
+    phone: string | null;
     address_lat: number | null;
     address_lng: number | null;
     pick_up_location: string | null;
@@ -191,6 +228,7 @@ function alertContent(
     year: "numeric",
   });
   const learner = schedule.Learner?.name || "Learner not found";
+  const learnerPhone = schedule.Learner?.phone || "Not available";
   const instructor = schedule.Instructor?.name || "Instructor not found";
   const pickup = schedule.Learner?.pick_up_location || "Not available";
   let subject = "";
@@ -203,9 +241,15 @@ function alertContent(
     detail = "The lesson is scheduled to start in approximately 15 minutes.";
   } else if (
     type === "lesson_start_missing_3m" ||
-    type === "lesson_start_missing_5m"
+    type === "lesson_start_missing_5m" ||
+    type === "lesson_start_missing_15m"
   ) {
-    const minutes = type === "lesson_start_missing_3m" ? 3 : 5;
+    const minutes =
+      type === "lesson_start_missing_3m"
+        ? 3
+        : type === "lesson_start_missing_5m"
+          ? 5
+          : 15;
     subject = `Lesson has not started (${minutes} minutes late)`;
     headline = "Start OTP not recorded";
     detail = `The lesson is still booked and no start OTP has been recorded ${minutes} minutes after its scheduled start.`;
@@ -357,6 +401,7 @@ function alertContent(
       <p>${escapeHtml(detail)}</p>
       <dl>
         <dt><strong>Learner</strong></dt><dd>${escapeHtml(learner)}</dd>
+        <dt><strong>Customer phone</strong></dt><dd>${escapeHtml(learnerPhone)}</dd>
         <dt><strong>Instructor</strong></dt><dd>${escapeHtml(instructor)}</dd>
         <dt><strong>Lesson</strong></dt><dd>${escapeHtml(date)} at ${escapeHtml(formatTime(schedule.start_time))}</dd>
         <dt><strong>Pickup</strong></dt><dd>${escapeHtml(pickup)}</dd>
@@ -434,26 +479,28 @@ function testFixture(scenario: TestScenario) {
   const startMs =
     scenario === "lesson_start_late_5m"
       ? now - 10 * 60_000
-      : scenario === "lesson_start_missing_3m"
-        ? now - 4 * 60_000
-        : scenario === "lesson_start_missing_5m"
-          ? now - 7 * 60_000
-          : [
-                "lesson_end_missing_5m",
-                "lesson_ended_early",
-                "lesson_completed_without_otp",
-                "lesson_still_not_started_end",
-              ].includes(scenario)
-            ? now - 65 * 60_000
+      : scenario === "lesson_start_missing_15m"
+        ? now - 17 * 60_000
+        : scenario === "lesson_start_missing_3m"
+          ? now - 4 * 60_000
+          : scenario === "lesson_start_missing_5m"
+            ? now - 7 * 60_000
             : [
-                  "lesson_start_escalation_10m",
-                  "lesson_start_location_missing_10m",
-                  "lesson_location_missing_10m",
-                  "lesson_location_far_10m",
-                  "lesson_tracking_stalled_5m",
+                  "lesson_end_missing_5m",
+                  "lesson_ended_early",
+                  "lesson_completed_without_otp",
+                  "lesson_still_not_started_end",
                 ].includes(scenario)
-              ? now - 12 * 60_000
-              : now + 20 * 60_000;
+              ? now - 65 * 60_000
+              : [
+                    "lesson_start_escalation_10m",
+                    "lesson_start_location_missing_10m",
+                    "lesson_location_missing_10m",
+                    "lesson_location_far_10m",
+                    "lesson_tracking_stalled_5m",
+                  ].includes(scenario)
+                ? now - 12 * 60_000
+                : now + 20 * 60_000;
   const start = indiaParts(startMs);
   const end = indiaParts(startMs + 60 * 60_000);
   const status =
@@ -498,6 +545,7 @@ function testFixture(scenario: TestScenario) {
     instructor_id: noInstructor ? null : "test-instructor",
     Learner: {
       name: "Test Learner",
+      phone: "+919888888888",
       address_lat: 12.9716,
       address_lng: 77.5946,
       pick_up_location: "Test pickup location, Bengaluru",
@@ -557,7 +605,11 @@ serve(async (request) => {
     return jsonResponse({ error: "Method not allowed" }, 405);
   }
 
-  let requestBody: { action?: string; scenario?: string } = {};
+  let requestBody: {
+    action?: string;
+    scenario?: string;
+    enabledAlertTypes?: unknown;
+  } = {};
   try {
     requestBody = await request.json();
   } catch {
@@ -571,7 +623,12 @@ serve(async (request) => {
   }
   const supabase = createClient(supabaseUrl, serviceRoleKey);
 
-  if (requestBody.action === "history" || requestBody.action === "test") {
+  if (
+    requestBody.action === "history" ||
+    requestBody.action === "test" ||
+    requestBody.action === "get_settings" ||
+    requestBody.action === "update_settings"
+  ) {
     const admin = await authenticateAdmin(request, supabaseUrl, serviceRoleKey);
     if (!admin) {
       return jsonResponse({ error: "Admin authentication required" }, 401);
@@ -590,6 +647,50 @@ serve(async (request) => {
         return jsonResponse({ error: "Failed to load test history" }, 500);
       }
       return jsonResponse({ runs: data ?? [] });
+    }
+
+    if (requestBody.action === "get_settings") {
+      const { data, error } = await supabase
+        .from("app_settings")
+        .select("value")
+        .eq("key", "lesson_alerts_enabled")
+        .maybeSingle();
+      if (error) {
+        console.error("Failed to load lesson alert settings", error);
+        return jsonResponse({ error: "Failed to load alert settings" }, 500);
+      }
+      return jsonResponse({
+        enabledAlertTypes: normalizeEnabledAlertTypes(data?.value),
+      });
+    }
+
+    if (requestBody.action === "update_settings") {
+      const requestedTypes = requestBody.enabledAlertTypes;
+      if (
+        !Array.isArray(requestedTypes) ||
+        requestedTypes.some(
+          (type) =>
+            typeof type !== "string" ||
+            !LIVE_ALERT_TYPES.includes(type as AlertType),
+        )
+      ) {
+        return jsonResponse({ error: "Invalid enabled alert types" }, 400);
+      }
+      const enabledAlertTypes = normalizeEnabledAlertTypes(requestedTypes);
+      const { error } = await supabase.from("app_settings").upsert(
+        {
+          key: "lesson_alerts_enabled",
+          value: enabledAlertTypes,
+          description: "Alert types enabled for operational lesson emails",
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: "key" },
+      );
+      if (error) {
+        console.error("Failed to update lesson alert settings", error);
+        return jsonResponse({ error: "Failed to save alert settings" }, 500);
+      }
+      return jsonResponse({ enabledAlertTypes });
     }
 
     const scenario = requestBody.scenario;
@@ -631,8 +732,7 @@ serve(async (request) => {
         DEFAULT_LOCATION_RADIUS_METERS,
       fixture.previousDetails,
     );
-    const subject =
-      `[TEST: ${scenario}] InLane lesson alert: ${alert.subject}`;
+    const subject = `[TEST: ${scenario}] InLane lesson alert: ${alert.subject}`;
     const html = `<div style="padding:12px;background:#fff7d6;border:1px solid #eab308;margin-bottom:16px"><strong>TEST EMAIL</strong> — simulated scenario; no real lesson was changed.</div>${alert.html}`;
     const retrySimulation = scenario === "email_delivery_retry_test";
     let attempts = 0;
@@ -709,6 +809,19 @@ serve(async (request) => {
     return jsonResponse({ error: "Unauthorized" }, 401);
   }
 
+  const { data: alertSettings, error: alertSettingsError } = await supabase
+    .from("app_settings")
+    .select("value")
+    .eq("key", "lesson_alerts_enabled")
+    .maybeSingle();
+  if (alertSettingsError) {
+    console.error("Failed to load lesson alert settings", alertSettingsError);
+    return jsonResponse({ error: "Failed to load alert settings" }, 500);
+  }
+  const enabledAlertTypes = new Set(
+    normalizeEnabledAlertTypes(alertSettings?.value),
+  );
+
   const smtpUsername = Deno.env.get("SMTP_USERNAME");
   const smtpPassword = Deno.env.get("SMTP_PASSWORD");
   const smtpFrom = Deno.env.get("SMTP_FROM");
@@ -717,6 +830,19 @@ serve(async (request) => {
   }
 
   const now = new Date();
+  const { error: snapshotCleanupError } = await supabase
+    .from("lesson_alert_snapshots")
+    .delete()
+    .lt(
+      "captured_at",
+      new Date(now.getTime() - 48 * 60 * 60 * 1000).toISOString(),
+    );
+  if (snapshotCleanupError) {
+    console.error(
+      "Failed to clean up lesson alert snapshots",
+      snapshotCleanupError,
+    );
+  }
   const todayIndia = indiaDateString(indiaNow());
   const yesterdayIndia = indiaDateString(
     new Date(Date.now() + INDIA_OFFSET_MS - 24 * 60 * 60 * 1000),
@@ -731,7 +857,7 @@ serve(async (request) => {
   const { data, error } = await supabase
     .from("Schedule")
     .select(
-      "id, date, start_time, end_time, status, started_at, ended_at, isTentative, learner_id, instructor_id, Learner(name, address_lat, address_lng, pick_up_location), Instructor(name, email, phone)",
+      "id, date, start_time, end_time, status, started_at, ended_at, isTentative, learner_id, instructor_id, Learner(name, phone, address_lat, address_lng, pick_up_location), Instructor(name, email, phone)",
     )
     .gte("date", yesterdayIndia)
     .lte("date", tomorrowIndia)
@@ -744,6 +870,39 @@ serve(async (request) => {
 
   const schedules = (data ?? []) as unknown as ScheduleRow[];
   const due: DueAlert[] = [];
+  if (enabledAlertTypes.has("lesson_changed_after_reminder")) {
+    const snapshotRows = schedules
+      .filter((schedule) => {
+        const minutesUntilStart =
+          (scheduleStartMs(schedule) - now.getTime()) / 60_000;
+        return (
+          schedule.status === "booked" &&
+          minutesUntilStart > 0 &&
+          minutesUntilStart <= 15
+        );
+      })
+      .map((schedule) => ({
+        event_key: `${schedule.id}:lesson_reminder_15m:${schedule.date}T${schedule.start_time}`,
+        schedule_id: schedule.id,
+        details: scheduleSnapshot(schedule),
+        captured_at: now.toISOString(),
+      }));
+    if (snapshotRows.length > 0) {
+      const { error: snapshotInsertError } = await supabase
+        .from("lesson_alert_snapshots")
+        .upsert(snapshotRows, {
+          onConflict: "event_key",
+          ignoreDuplicates: true,
+        });
+      if (snapshotInsertError) {
+        console.error(
+          "Failed to save lesson alert snapshots",
+          snapshotInsertError,
+        );
+      }
+    }
+  }
+
   for (const schedule of schedules) {
     const minutesUntilStart =
       (scheduleStartMs(schedule) - now.getTime()) / 60_000;
@@ -775,6 +934,9 @@ serve(async (request) => {
     }
     if (isBooked && minutesUntilStart <= -5 && minutesUntilStart > -10) {
       due.push({ schedule, type: "lesson_start_missing_5m" });
+    }
+    if (isBooked && !schedule.started_at && minutesUntilStart <= -15) {
+      due.push({ schedule, type: "lesson_start_missing_15m" });
     }
     if (minutesUntilStart <= -10 && (isBooked || isOngoing)) {
       const { data: points, error: trackingError } = await supabase
@@ -879,8 +1041,8 @@ serve(async (request) => {
     }
   }
 
-  // A reminder snapshot lets us detect cancellations and schedule/instructor
-  // changes that happen after the original reminder was delivered.
+  // Delivered reminders and silent snapshots let us detect changes after the
+  // 15-minute reminder point even when reminder emails are disabled.
   const { data: reminderLogs, error: reminderLogError } = await supabase
     .from("lesson_alert_log")
     .select("event_key, schedule_id, alert_type, details, sent_at")
@@ -892,15 +1054,49 @@ serve(async (request) => {
     );
   if (reminderLogError) {
     console.error("Failed to load sent lesson reminders", reminderLogError);
-  } else if (reminderLogs?.length) {
+  }
+  const { data: snapshots, error: snapshotsError } = await supabase
+    .from("lesson_alert_snapshots")
+    .select("event_key, schedule_id, details")
+    .gte(
+      "captured_at",
+      new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString(),
+    );
+  if (snapshotsError) {
+    console.error("Failed to load lesson alert snapshots", snapshotsError);
+  }
+  const baselines = new Map<
+    string,
+    { event_key: string; schedule_id: number; details: Record<string, unknown> }
+  >();
+  for (const log of (reminderLogs ?? []) as unknown as AlertLogRow[]) {
+    if (log.details) {
+      baselines.set(log.event_key, {
+        event_key: log.event_key,
+        schedule_id: log.schedule_id,
+        details: log.details,
+      });
+    }
+  }
+  for (const snapshot of snapshots ?? []) {
+    if (snapshot.details && !baselines.has(snapshot.event_key)) {
+      baselines.set(snapshot.event_key, {
+        event_key: snapshot.event_key,
+        schedule_id: snapshot.schedule_id,
+        details: snapshot.details as Record<string, unknown>,
+      });
+    }
+  }
+  const baselineRows = [...baselines.values()];
+  if (baselineRows.length) {
     const reminderIds = [
-      ...new Set(reminderLogs.map((log) => log.schedule_id)),
+      ...new Set(baselineRows.map((row) => row.schedule_id)),
     ];
     const { data: changedSchedules, error: changedSchedulesError } =
       await supabase
         .from("Schedule")
         .select(
-          "id, date, start_time, end_time, status, started_at, ended_at, isTentative, learner_id, instructor_id, Learner(name, address_lat, address_lng, pick_up_location), Instructor(name, email, phone)",
+          "id, date, start_time, end_time, status, started_at, ended_at, isTentative, learner_id, instructor_id, Learner(name, phone, address_lat, address_lng, pick_up_location), Instructor(name, email, phone)",
         )
         .in("id", reminderIds);
     if (changedSchedulesError) {
@@ -914,10 +1110,10 @@ serve(async (request) => {
           (schedule) => [schedule.id, schedule],
         ),
       );
-      for (const log of reminderLogs as unknown as AlertLogRow[]) {
-        const schedule = scheduleById.get(log.schedule_id);
+      for (const baseline of baselineRows) {
+        const schedule = scheduleById.get(baseline.schedule_id);
         if (!schedule) continue;
-        const previous = log.details ?? {};
+        const previous = baseline.details;
         if (!previous.date || !previous.start_time) continue;
         const status = String(schedule.status ?? "").toLowerCase();
         const cancelled = ["cancelled", "canceled", "paused"].includes(status);
@@ -931,7 +1127,7 @@ serve(async (request) => {
             schedule,
             type: "lesson_changed_after_reminder",
             previousDetails: previous,
-            eventKey: `${schedule.id}:lesson_changed_after_reminder:${log.event_key}`,
+            eventKey: `${schedule.id}:lesson_changed_after_reminder:${baseline.event_key}`,
           });
         }
       }
@@ -961,7 +1157,7 @@ serve(async (request) => {
     const { data: retrySchedules, error: retrySchedulesError } = await supabase
       .from("Schedule")
       .select(
-        "id, date, start_time, end_time, status, started_at, ended_at, isTentative, learner_id, instructor_id, Learner(name, address_lat, address_lng, pick_up_location), Instructor(name, email, phone)",
+        "id, date, start_time, end_time, status, started_at, ended_at, isTentative, learner_id, instructor_id, Learner(name, phone, address_lat, address_lng, pick_up_location), Instructor(name, email, phone)",
       )
       .in("id", retryIds);
     if (retrySchedulesError) {
@@ -998,6 +1194,7 @@ serve(async (request) => {
     }
   }
 
+  const enabledDue = due.filter((item) => enabledAlertTypes.has(item.type));
   const smtp = new SMTPClient({
     connection: {
       hostname: "smtp.gmail.com",
@@ -1007,9 +1204,9 @@ serve(async (request) => {
     },
   });
 
-  const results = { due: due.length, sent: 0, skipped: 0, failed: 0 };
+  const results = { due: enabledDue.length, sent: 0, skipped: 0, failed: 0 };
   try {
-    for (const item of due) {
+    for (const item of enabledDue) {
       const eventKey =
         item.eventKey ??
         `${item.schedule.id}:${item.type}:${item.schedule.date}T${item.schedule.start_time}`;
@@ -1040,6 +1237,12 @@ serve(async (request) => {
           radiusMeters,
           item.previousDetails,
         );
+      if (item.retryContent) {
+        content.html = content.html.replace(
+          "</dl>",
+          `<dt><strong>Customer phone</strong></dt><dd>${escapeHtml(item.schedule.Learner?.phone || "Not available")}</dd></dl>`,
+        );
+      }
       try {
         const lessonDateTime = `${item.schedule.date} ${formatTime(
           item.schedule.start_time,
