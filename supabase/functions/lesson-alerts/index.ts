@@ -99,6 +99,7 @@ interface ScheduleRow {
   instructor_id: string | null;
   Learner: {
     name: string | null;
+    phone: string | null;
     address_lat: number | null;
     address_lng: number | null;
     pick_up_location: string | null;
@@ -227,6 +228,7 @@ function alertContent(
     year: "numeric",
   });
   const learner = schedule.Learner?.name || "Learner not found";
+  const learnerPhone = schedule.Learner?.phone || "Not available";
   const instructor = schedule.Instructor?.name || "Instructor not found";
   const pickup = schedule.Learner?.pick_up_location || "Not available";
   let subject = "";
@@ -399,6 +401,7 @@ function alertContent(
       <p>${escapeHtml(detail)}</p>
       <dl>
         <dt><strong>Learner</strong></dt><dd>${escapeHtml(learner)}</dd>
+        <dt><strong>Customer phone</strong></dt><dd>${escapeHtml(learnerPhone)}</dd>
         <dt><strong>Instructor</strong></dt><dd>${escapeHtml(instructor)}</dd>
         <dt><strong>Lesson</strong></dt><dd>${escapeHtml(date)} at ${escapeHtml(formatTime(schedule.start_time))}</dd>
         <dt><strong>Pickup</strong></dt><dd>${escapeHtml(pickup)}</dd>
@@ -542,6 +545,7 @@ function testFixture(scenario: TestScenario) {
     instructor_id: noInstructor ? null : "test-instructor",
     Learner: {
       name: "Test Learner",
+      phone: "+919888888888",
       address_lat: 12.9716,
       address_lng: 77.5946,
       pick_up_location: "Test pickup location, Bengaluru",
@@ -853,7 +857,7 @@ serve(async (request) => {
   const { data, error } = await supabase
     .from("Schedule")
     .select(
-      "id, date, start_time, end_time, status, started_at, ended_at, isTentative, learner_id, instructor_id, Learner(name, address_lat, address_lng, pick_up_location), Instructor(name, email, phone)",
+      "id, date, start_time, end_time, status, started_at, ended_at, isTentative, learner_id, instructor_id, Learner(name, phone, address_lat, address_lng, pick_up_location), Instructor(name, email, phone)",
     )
     .gte("date", yesterdayIndia)
     .lte("date", tomorrowIndia)
@@ -1092,7 +1096,7 @@ serve(async (request) => {
       await supabase
         .from("Schedule")
         .select(
-          "id, date, start_time, end_time, status, started_at, ended_at, isTentative, learner_id, instructor_id, Learner(name, address_lat, address_lng, pick_up_location), Instructor(name, email, phone)",
+          "id, date, start_time, end_time, status, started_at, ended_at, isTentative, learner_id, instructor_id, Learner(name, phone, address_lat, address_lng, pick_up_location), Instructor(name, email, phone)",
         )
         .in("id", reminderIds);
     if (changedSchedulesError) {
@@ -1153,7 +1157,7 @@ serve(async (request) => {
     const { data: retrySchedules, error: retrySchedulesError } = await supabase
       .from("Schedule")
       .select(
-        "id, date, start_time, end_time, status, started_at, ended_at, isTentative, learner_id, instructor_id, Learner(name, address_lat, address_lng, pick_up_location), Instructor(name, email, phone)",
+        "id, date, start_time, end_time, status, started_at, ended_at, isTentative, learner_id, instructor_id, Learner(name, phone, address_lat, address_lng, pick_up_location), Instructor(name, email, phone)",
       )
       .in("id", retryIds);
     if (retrySchedulesError) {
@@ -1233,6 +1237,12 @@ serve(async (request) => {
           radiusMeters,
           item.previousDetails,
         );
+      if (item.retryContent) {
+        content.html = content.html.replace(
+          "</dl>",
+          `<dt><strong>Customer phone</strong></dt><dd>${escapeHtml(item.schedule.Learner?.phone || "Not available")}</dd></dl>`,
+        );
+      }
       try {
         const lessonDateTime = `${item.schedule.date} ${formatTime(
           item.schedule.start_time,
