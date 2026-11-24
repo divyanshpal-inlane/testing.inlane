@@ -1334,3 +1334,112 @@ export function useCreateEnrollmentPlanAudit() {
     },
   });
 }
+
+// ============================================================================
+// Onboarding-flow correction (Learner Issue Fixer): Classes Only <-> RTO + Classes
+// Written by the change_enrollment_flow() database function (staff only, atomic,
+// append-only history in enrollment_flow_changes). Neither is in the generated
+// database.types.ts yet, so the client is cast for these calls only.
+// ============================================================================
+
+export interface EnrollmentFlowState {
+  case_type: string | null;
+  two_wheeler_requirement: string | null;
+  four_wheeler_requirement: string | null;
+  rto_address_change_required: boolean | null;
+}
+
+export interface EnrollmentFlowChangeRow {
+  id: string;
+  enrollment_id: string;
+  learner_id: string | null;
+  from_case_type: string;
+  to_case_type: string;
+  before_state: EnrollmentFlowState;
+  after_state: EnrollmentFlowState;
+  reason: string | null;
+  changed_by_name: string | null;
+  changed_by_phone: string | null;
+  created_at: string;
+}
+
+export interface ChangeEnrollmentFlowArgs {
+  enrollmentId: string;
+  /** The flow the screen last saw; the database refuses a stale change. */
+  expectedCaseType: string;
+  newCaseType: "classes_only" | "lessons_with_rto";
+  twoWheelerRequirement?: string | null;
+  fourWheelerRequirement?: string | null;
+  rtoAddressChange?: boolean | null;
+  reason?: string | null;
+  changedByName?: string | null;
+}
+
+export interface ChangeEnrollmentFlowResult {
+  changed: boolean;
+  already_applied: boolean;
+  case_type: string;
+  history_id?: string;
+}
+
+// History for every enrollment of one learner, newest first.
+export function useEnrollmentFlowHistory(learnerId?: string) {
+  return useQuery({
+    queryKey: ["enrollment-flow-history", learnerId],
+    queryFn: async () => {
+      if (!learnerId) return [] as EnrollmentFlowChangeRow[];
+      const { data, error } = await (supabase as any)
+        .from("enrollment_flow_changes")
+        .select("*")
+        .eq("learner_id", learnerId)
+        .order("created_at", { ascending: false });
+      if (error) throw error;
+      return (data || []) as EnrollmentFlowChangeRow[];
+    },
+    enabled: !!learnerId,
+  });
+}
+
+// Does this learner already have an LL application? (Used only for a warning.)
+export function useLearnerHasLLApplication(learnerId?: string) {
+  return useQuery({
+    queryKey: ["learner-has-ll-application", learnerId],
+    queryFn: async () => {
+      if (!learnerId) return false;
+      const { count, error } = await (supabase as any)
+        .from("ll_applications")
+        .select("id", { count: "exact", head: true })
+        .eq("learner_id", learnerId);
+      if (error) return false;
+      return (count ?? 0) > 0;
+    },
+    enabled: !!learnerId,
+  });
+}
+
+export function useChangeEnrollmentFlow() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (args: ChangeEnrollmentFlowArgs) => {
+      const { data, error } = await (supabase as any).rpc(
+        "change_enrollment_flow",
+        {
+          p_enrollment_id: args.enrollmentId,
+          p_expected_case_type: args.expectedCaseType,
+          p_new_case_type: args.newCaseType,
+          p_two_wheeler_requirement: args.twoWheelerRequirement ?? null,
+          p_four_wheeler_requirement: args.fourWheelerRequirement ?? null,
+          p_rto_address_change: args.rtoAddressChange ?? null,
+          p_reason: args.reason ?? null,
+          p_changed_by_name: args.changedByName ?? null,
+        },
+      );
+      if (error) throw error;
+      return data as ChangeEnrollmentFlowResult;
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["learners-with-issues"] });
+      queryClient.invalidateQueries({ queryKey: ["enrollment-flow-history"] });
+    },
+  });
+}

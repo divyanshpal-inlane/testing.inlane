@@ -22,6 +22,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 
 import Form14Generator from "@/components/admin/Form14Generator";
+import { OnboardingFlowEditor } from "@/components/admin/learner/OnboardingFlowEditor";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -618,6 +619,9 @@ function DataEditor({
           <TabsTrigger value="enrollment" className="text-xs">
             Enrollment
           </TabsTrigger>
+          <TabsTrigger value="flow" className="text-xs">
+            Flow
+          </TabsTrigger>
           <TabsTrigger value="plan" className="text-xs">
             Plan &amp; Link
           </TabsTrigger>
@@ -640,6 +644,13 @@ function DataEditor({
 
         <TabsContent value="enrollment" className="m-0 p-3">
           <EnrollmentEditor enrollments={enrollments} learnerId={learner.id} />
+        </TabsContent>
+
+        <TabsContent value="flow" className="m-0 p-3">
+          <OnboardingFlowEditor
+            learner={learner}
+            enrollments={enrollments as never}
+          />
         </TabsContent>
 
         <TabsContent value="plan" className="m-0 p-3">
