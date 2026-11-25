@@ -5,6 +5,7 @@ import {
   Check,
   ChevronLeft,
   Download,
+  History,
   Layers,
   Loader2,
   MapPin,
@@ -45,6 +46,8 @@ import {
   openRing,
   useZoneHistory,
 } from "@/components/instructor-zones/useZoneHistory";
+import { ZoneHistoryPanel } from "@/components/instructor-zones/ZoneHistoryPanel";
+import { ZoneHistoryTimeline } from "@/components/instructor-zones/ZoneHistoryTimeline";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -67,6 +70,10 @@ import { useAuth } from "@/context/auth-context";
 import { isCompanyInstructor } from "@/lib/sales-dashboard/company-instructors";
 import { pointInPolygon } from "@/lib/sales-dashboard/kml";
 import {
+  fetchZoneHistory,
+  type ZoneActor,
+} from "@/lib/sales-dashboard/zone-history";
+import {
   deleteZoneById,
   fetchDbZones,
   fetchServiceAreaLayer,
@@ -76,6 +83,8 @@ import {
 } from "@/lib/sales-dashboard/zones-db";
 import { matchesTrainerQuery } from "@/lib/trainer-reallocation/queue";
 import { cn } from "@/lib/utils";
+import { useCurrentAdmin } from "@/queries/adminPermissions";
+import { useCurrentUser } from "@/queries/userManagement";
 import { googleMapsLoader } from "@/utils/googleMaps";
 
 // Suspended/Offboarded instructors are managed in Schedule Management's
@@ -471,6 +480,30 @@ export default function InstructorZoneMap() {
 
   const zonesQueryKey = ["instructor-zones"] as const;
 
+  // ------------------------------------------------------------- identity ----
+  // The audit trail records WHO changed a polygon. Resolved once here and passed
+  // into every zone write, so a save never waits on a session lookup inside the
+  // history helper.
+  const { data: currentAdmin } = useCurrentAdmin();
+  const { data: currentUser } = useCurrentUser();
+  const zoneActor = useMemo<ZoneActor>(() => {
+    if (currentAdmin?.id) {
+      return {
+        id: `admin:${currentAdmin.id}`,
+        name: currentAdmin.name || "Admin",
+        role: "admin",
+      };
+    }
+    if (currentUser?.id) {
+      return {
+        id: `user:${currentUser.id}`,
+        name: currentUser.name || "Team member",
+        role: "user",
+      };
+    }
+    return { id: null, name: "Unknown user", role: "unknown" };
+  }, [currentAdmin, currentUser]);
+
   const saveZone = useMutation({
     mutationFn: async (payload: {
       zoneId: string | null;
@@ -501,6 +534,7 @@ export default function InstructorZoneMap() {
           coordinates: closeRing(payload.ring),
           rawName: payload.name,
           isRough: payload.isRough,
+          actor: zoneActor,
         });
       }
       return insertZone({
@@ -508,6 +542,7 @@ export default function InstructorZoneMap() {
         coordinates: closeRing(payload.ring),
         rawName: payload.name,
         isRough: payload.isRough,
+        actor: zoneActor,
       });
     },
     onSuccess: (saved) => {
@@ -537,16 +572,18 @@ export default function InstructorZoneMap() {
         return next;
       });
       void queryClient.invalidateQueries({ queryKey: ["instructor-zones"] });
+      void queryClient.invalidateQueries({ queryKey: ["zone-history"] });
     },
   });
 
   const deleteZone = useMutation({
     mutationFn: async (zoneId: string) => {
-      await deleteZoneById(zoneId);
+      await deleteZoneById(zoneId, { actor: zoneActor });
     },
     onSuccess: () => {
       invalidateDbZoneCache();
       void queryClient.invalidateQueries({ queryKey: zonesQueryKey });
+      void queryClient.invalidateQueries({ queryKey: ["zone-history"] });
     },
   });
 
@@ -576,6 +613,7 @@ export default function InstructorZoneMap() {
       const saved = await updateZoneById({
         zoneId: params.zoneId,
         isRough: false,
+        actor: zoneActor,
       });
       return saved;
     },
@@ -593,6 +631,7 @@ export default function InstructorZoneMap() {
         return next[at].isRough || showRoughPolygons ? next : list;
       });
       void queryClient.invalidateQueries({ queryKey: zonesQueryKey });
+      void queryClient.invalidateQueries({ queryKey: ["zone-history"] });
       toast({
         title: "Polygon promoted",
         description: `${saved.name} is now a verified service area.`,
@@ -620,6 +659,7 @@ export default function InstructorZoneMap() {
       const saved = await updateZoneById({
         zoneId: params.zoneId,
         isRough: true,
+        actor: zoneActor,
       });
       return saved;
     },
@@ -637,6 +677,7 @@ export default function InstructorZoneMap() {
         return next[at].isRough && showRoughPolygons ? next : list;
       });
       void queryClient.invalidateQueries({ queryKey: zonesQueryKey });
+      void queryClient.invalidateQueries({ queryKey: ["zone-history"] });
       toast({
         title: "Polygon demoted",
         description: `${saved.name} is now a rough boundary.`,
@@ -662,6 +703,10 @@ export default function InstructorZoneMap() {
   const [showPolygons, setShowPolygons] = useState(true);
   const [showMarkers, setShowMarkers] = useState(true);
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  /** Page-level view: the map, or the combined change-history tab. */
+  const [viewMode, setViewMode] = useState<"map" | "history">("map");
+  /** Which panel the selected-instructor card shows. */
+  const [cardTab, setCardTab] = useState<"details" | "history">("details");
 
   /**
    * Whether "Instructor markers" draws the real `Instructor.latitude/longitude`
@@ -2124,6 +2169,16 @@ export default function InstructorZoneMap() {
     };
   }, [selectedId, zoneByInstructor, instructors, statusById]);
 
+  // Per-instructor audit trail for the info card's History tab. Lazily loaded:
+  // nothing is fetched until the admin opens the tab, and only the latest 50
+  // entries are shown here (the combined tab paginates the full log).
+  const selectedHistory = useQuery({
+    queryKey: ["zone-history", "instructor", selectedId],
+    queryFn: () => fetchZoneHistory(selectedId as string, 50),
+    enabled: Boolean(selectedId) && cardTab === "history",
+    staleTime: 15_000,
+  });
+
   const selectZone = (id: string, fit = true) => {
     setSelectedId(id);
     if (fit) fitZone(id);
@@ -2198,6 +2253,12 @@ export default function InstructorZoneMap() {
     });
   }, [selectedId]);
 
+  // A new selection always opens on Details, never on the previous instructor's
+  // history.
+  useEffect(() => {
+    setCardTab("details");
+  }, [selectedId]);
+
   return (
     <div className="flex h-full w-full flex-col overflow-hidden">
       {/* Header bar. Uses the app's own theme tokens rather than the Google
@@ -2230,7 +2291,46 @@ export default function InstructorZoneMap() {
         </Button>
         <h1 className="shrink-0 text-lg font-bold">Instructor Service Zones</h1>
 
-        <div className="relative ml-1 flex min-w-0 max-w-xl flex-1 items-center max-sm:order-last max-sm:basis-full">
+        {/* Page tabs. The map stays mounted underneath the history tab (it is
+            hidden with an overlay, not unmounted) so returning to it does not
+            re-initialise Google Maps or drop the current selection. */}
+        <div
+          className="ml-1 flex shrink-0 rounded-md border p-0.5 text-xs"
+          role="tablist"
+          aria-label="Instructor Service Zones view"
+        >
+          {(["map", "history"] as const).map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              role="tab"
+              aria-selected={viewMode === mode}
+              data-testid={`zone-view-${mode}`}
+              onClick={() => setViewMode(mode)}
+              className={cn(
+                "flex items-center gap-1 rounded px-2.5 py-1 font-medium capitalize transition-colors",
+                viewMode === mode
+                  ? "bg-primary text-primary-foreground"
+                  : "hover:bg-accent",
+              )}
+            >
+              {mode === "history" ? <History className="h-3.5 w-3.5" /> : null}
+              {mode === "map" ? "Map" : "History"}
+            </button>
+          ))}
+        </div>
+
+        {/* Always mounted, even on the History tab. Hiding it with `invisible`
+            keeps the header's DOM and exact height identical, so switching tabs
+            can never resize the bar. It also removes the input from the tab
+            order and the accessibility tree. */}
+        <div
+          className={cn(
+            "relative ml-1 flex min-w-0 max-w-xl flex-1 items-center max-sm:order-last max-sm:basis-full",
+            viewMode === "history" && "invisible",
+          )}
+          aria-hidden={viewMode === "history"}
+        >
           <Search className="pointer-events-none absolute left-2 h-4 w-4 shrink-0 text-muted-foreground" />
           <Input
             ref={setSearchInputEl}
@@ -2302,7 +2402,7 @@ export default function InstructorZoneMap() {
         </DropdownMenu>
       </header>
 
-      <div className="flex min-h-0 flex-1 overflow-hidden">
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
         {/* ---------------------------------------------------------- sidebar */}
         {/*
         Collapsed renders nothing at all rather than `w-0 overflow-hidden`.
@@ -3108,7 +3208,7 @@ export default function InstructorZoneMap() {
 
           {selectedCard ? (
             <div
-              className="absolute bottom-6 left-3 z-10 w-72 rounded-md border bg-background p-3 shadow-md"
+              className="absolute bottom-6 left-3 z-10 w-80 rounded-md border bg-background p-3 shadow-md"
               data-testid="info-card"
             >
               <div className="flex items-start justify-between gap-2">
@@ -3156,25 +3256,70 @@ export default function InstructorZoneMap() {
                   <X className="h-3.5 w-3.5" />
                 </Button>
               </div>
-              <dl className="mt-2 space-y-0.5 text-xs">
-                <div className="flex justify-between gap-2">
-                  <dt className="text-muted-foreground">Registered address</dt>
-                  <dd className="text-right">
-                    {selectedCard.rosterLabel ?? "Not on file"}
-                  </dd>
-                </div>
-                {selectedCard.description ? (
+              <div
+                className="mt-2 flex rounded-md border p-0.5 text-[11px]"
+                role="tablist"
+                aria-label="Instructor details or change history"
+              >
+                {(["details", "history"] as const).map((tab) => (
+                  <button
+                    key={tab}
+                    type="button"
+                    role="tab"
+                    aria-selected={cardTab === tab}
+                    data-testid={`info-card-tab-${tab}`}
+                    onClick={() => setCardTab(tab)}
+                    className={cn(
+                      "flex-1 rounded px-2 py-1 font-medium capitalize transition-colors",
+                      cardTab === tab
+                        ? "bg-primary text-primary-foreground"
+                        : "hover:bg-accent",
+                    )}
+                  >
+                    {tab === "details"
+                      ? "Details"
+                      : selectedHistory.data?.entries.length
+                        ? `History (${selectedHistory.data.entries.length})`
+                        : "History"}
+                  </button>
+                ))}
+              </div>
+              {cardTab === "details" ? (
+                <dl className="mt-2 space-y-0.5 text-xs">
                   <div className="flex justify-between gap-2">
-                    <dt className="shrink-0 text-muted-foreground">Notes</dt>
-                    <dd
-                      className="truncate text-right"
-                      title={selectedCard.description}
-                    >
-                      {selectedCard.description}
+                    <dt className="text-muted-foreground">
+                      Registered address
+                    </dt>
+                    <dd className="text-right">
+                      {selectedCard.rosterLabel ?? "Not on file"}
                     </dd>
                   </div>
-                ) : null}
-              </dl>
+                  {selectedCard.description ? (
+                    <div className="flex justify-between gap-2">
+                      <dt className="shrink-0 text-muted-foreground">Notes</dt>
+                      <dd
+                        className="truncate text-right"
+                        title={selectedCard.description}
+                      >
+                        {selectedCard.description}
+                      </dd>
+                    </div>
+                  ) : null}
+                </dl>
+              ) : (
+                <div className="mt-2" data-testid="info-card-history">
+                  <ZoneHistoryTimeline
+                    entries={selectedHistory.data?.entries ?? []}
+                    isLoading={selectedHistory.isLoading}
+                    available={selectedHistory.data?.available ?? true}
+                    emptyHint={
+                      selectedCard.hasZone
+                        ? "No changes recorded for this instructor yet."
+                        : "This instructor has no service area yet."
+                    }
+                  />
+                </div>
+              )}
               <div className="mt-2 flex gap-2">
                 {/* One action, not two. There is no "Redraw" for an existing
                     area: an Ops-drawn boundary is reshaped in place, and offering
@@ -3372,6 +3517,26 @@ export default function InstructorZoneMap() {
             </div>
           ) : null}
         </div>
+
+        {/* Combined, all-instructor audit trail. Rendered as an overlay so the
+            map/list below stay mounted (see the header tab comment). */}
+        {viewMode === "history" ? (
+          <div
+            className="absolute inset-0 z-40 overflow-hidden bg-background"
+            data-testid="zone-history-panel"
+          >
+            <ZoneHistoryPanel
+              instructors={instructors.map((i) => ({
+                id: i.id,
+                name: i.name,
+              }))}
+              onOpenInstructor={(id) => {
+                setViewMode("map");
+                selectZone(id);
+              }}
+            />
+          </div>
+        ) : null}
       </div>
     </div>
   );

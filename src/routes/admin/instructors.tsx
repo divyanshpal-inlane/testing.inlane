@@ -1377,16 +1377,59 @@ export default function InstructorsManagement() {
               zoneId: data.serviceZoneId,
               coordinates: zone,
               isRough: data.serviceZoneIsRough,
+              actor: currentAdmin
+                ? {
+                    id: `admin:${currentAdmin.id}`,
+                    name: currentAdmin.name || "Admin",
+                    role: "admin",
+                  }
+                : currentUser
+                  ? {
+                      id: `user:${currentUser.id}`,
+                      name: currentUser.name || "Team member",
+                      role: "user",
+                    }
+                  : undefined,
+              source: "Instructor edit dialog",
             });
           } else {
             await insertZone({
               instructorId: data.id_instructor,
               coordinates: zone,
               isRough: data.serviceZoneIsRough,
+              actor: currentAdmin
+                ? {
+                    id: `admin:${currentAdmin.id}`,
+                    name: currentAdmin.name || "Admin",
+                    role: "admin",
+                  }
+                : currentUser
+                  ? {
+                      id: `user:${currentUser.id}`,
+                      name: currentUser.name || "Team member",
+                      role: "user",
+                    }
+                  : undefined,
+              source: "Instructor edit dialog",
             });
           }
         } else if (data.serviceZoneId) {
-          await deleteZoneById(data.serviceZoneId);
+          await deleteZoneById(data.serviceZoneId, {
+            actor: currentAdmin
+              ? {
+                  id: `admin:${currentAdmin.id}`,
+                  name: currentAdmin.name || "Admin",
+                  role: "admin",
+                }
+              : currentUser
+                ? {
+                    id: `user:${currentUser.id}`,
+                    name: currentUser.name || "Team member",
+                    role: "user",
+                  }
+                : undefined,
+            source: "Instructor edit dialog",
+          });
         }
 
         return updatedInstructor;

@@ -5,6 +5,7 @@ import {
   isCompanyInstructorId,
 } from "./company-instructors";
 import type { GeoPoint, KmlZone } from "./kml";
+import { recordZoneHistory, type ZoneActor } from "./zone-history";
 
 /**
  * A service area as stored in `instructor_service_zones`.
@@ -506,6 +507,10 @@ export async function insertZone(params: {
   description?: string | null;
   /** Mark this boundary as rough/provisional (default false). */
   isRough?: boolean;
+  /** Who to credit in the audit log. Omitted -> resolved from the session. */
+  actor?: ZoneActor;
+  /** Screen that performed the write ("Zone Map", "Onboarding", ...). */
+  source?: string;
 }): Promise<DbZone> {
   const row = {
     instructor_id: params.instructorId,
@@ -542,6 +547,17 @@ export async function insertZone(params: {
   const zone = toDbZone(res.data as unknown as ZoneRow);
   if (!zone) throw new Error("Saved zone came back malformed.");
   invalidateDbZoneCache();
+  // Best effort: never blocks or fails the save when the audit table has not
+  // been migrated yet (see zone-history.ts).
+  await recordZoneHistory({
+    zoneId: zone.id,
+    instructorId: zone.instructorId,
+    action: "created",
+    source: params.source ?? "Zone Map",
+    actor: params.actor,
+    coordinates: zone.coords,
+    isRough: zone.isRough,
+  });
   return zone;
 }
 
@@ -563,7 +579,19 @@ export async function updateZoneById(params: {
    * screen polygon back to provisional.
    */
   isRough?: boolean;
+  /** Who to credit in the audit log. Omitted -> resolved from the session. */
+  actor?: ZoneActor;
+  /** Screen that performed the write ("Zone Map", "Instructor edit dialog", ...). */
+  source?: string;
 }): Promise<DbZone> {
+  // Snapshot the row BEFORE the write so the audit entry can say what changed
+  // ("6 → 8 vertices", "Rough → Verified"). Only geometry/flag are needed.
+  const { data: previousRow } = await supabase
+    .from("instructor_service_zones")
+    .select("instructor_id,coordinates,is_rough")
+    .eq("id", params.zoneId)
+    .maybeSingle();
+
   const patch: {
     /**
      * `never` rather than `GeoPoint[]`: PostgREST's generated type widens
@@ -613,6 +641,32 @@ export async function updateZoneById(params: {
   const zone = toDbZone(res.data as unknown as ZoneRow);
   if (!zone) throw new Error("Updated zone came back malformed.");
   invalidateDbZoneCache();
+
+  const previousCoords = Array.isArray(previousRow?.coordinates)
+    ? (previousRow.coordinates as unknown as GeoPoint[])
+    : null;
+  const previousIsRough = previousRow?.is_rough === true;
+  // A flag flip is a promotion/demotion, not a reshape. Only the rough flag
+  // decides this — a caller that changes geometry AND the flag is still
+  // recorded as whichever transition the flag represents.
+  const action =
+    previousIsRough && !zone.isRough
+      ? "promoted"
+      : !previousIsRough && zone.isRough
+        ? "demoted"
+        : "updated";
+
+  await recordZoneHistory({
+    zoneId: zone.id,
+    instructorId: zone.instructorId,
+    action,
+    source: params.source ?? "Zone Map",
+    actor: params.actor,
+    coordinates: zone.coords,
+    previousCoordinates: previousCoords,
+    isRough: zone.isRough,
+    previousIsRough,
+  });
   return zone;
 }
 
@@ -621,13 +675,39 @@ export async function updateZoneById(params: {
  * `id` rather than `instructor_id` guarantees the delete touches exactly the row
  * the admin selected, even if the invariant were ever relaxed.
  */
-export async function deleteZoneById(zoneId: string): Promise<void> {
+export async function deleteZoneById(
+  zoneId: string,
+  meta: { actor?: ZoneActor; source?: string } = {},
+): Promise<void> {
+  // Read before deleting: the audit row must outlive the zone it describes.
+  const { data: previousRow } = await supabase
+    .from("instructor_service_zones")
+    .select("instructor_id,coordinates,is_rough")
+    .eq("id", zoneId)
+    .maybeSingle();
+
   const { error } = await supabase
     .from("instructor_service_zones")
     .delete()
     .eq("id", zoneId);
   if (error) throw error;
   invalidateDbZoneCache();
+
+  if (previousRow?.instructor_id) {
+    await recordZoneHistory({
+      zoneId,
+      instructorId: previousRow.instructor_id,
+      action: "deleted",
+      source: meta.source ?? "Zone Map",
+      actor: meta.actor,
+      coordinates: null,
+      previousCoordinates: Array.isArray(previousRow.coordinates)
+        ? (previousRow.coordinates as unknown as GeoPoint[])
+        : null,
+      isRough: null,
+      previousIsRough: previousRow.is_rough === true,
+    });
+  }
 }
 
 /**
