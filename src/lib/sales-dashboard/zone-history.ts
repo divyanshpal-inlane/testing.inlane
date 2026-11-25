@@ -3,8 +3,10 @@ import type { Database } from "@/types/database.types";
 
 import type { GeoPoint } from "./kml";
 import {
+  isZoneEntityType,
   isZoneHistoryAction,
   type ZoneActor,
+  type ZoneEntityType,
   type ZoneHistoryAction,
   type ZoneHistoryEntry,
 } from "./zone-history-format";
@@ -13,6 +15,7 @@ import {
 // from one place. The types themselves live in the pure format module.
 export type {
   ZoneActor,
+  ZoneEntityType,
   ZoneHistoryAction,
   ZoneHistoryEntry,
 } from "./zone-history-format";
@@ -143,6 +146,12 @@ function toEntry(row: HistoryRow): ZoneHistoryEntry | null {
     id: row.id,
     zoneId: row.zone_id,
     instructorId: row.instructor_id,
+    entityType: isZoneEntityType(row.entity_type)
+      ? row.entity_type
+      : "instructor_polygon",
+    serviceAreaId: row.service_area_id,
+    serviceAreaName: row.service_area_name,
+    serviceAreaKind: row.service_area_kind,
     action: row.action,
     actorId: row.actor_id,
     actorName: row.actor_name || "Unknown user",
@@ -160,8 +169,12 @@ function toEntry(row: HistoryRow): ZoneHistoryEntry | null {
 }
 
 export interface ZoneHistoryWrite {
-  zoneId: string | null;
-  instructorId: string;
+  zoneId?: string | null;
+  entityType?: ZoneEntityType;
+  instructorId?: string | null;
+  serviceAreaId?: string | null;
+  serviceAreaName?: string | null;
+  serviceAreaKind?: string | null;
   action: ZoneHistoryAction;
   source?: string;
   actor?: ZoneActor;
@@ -186,8 +199,12 @@ export async function recordZoneHistory(
     const actor =
       write.actor && write.actor.name ? write.actor : await actorIdentity();
     const { error } = await supabase.from(TABLE).insert({
-      zone_id: write.zoneId,
-      instructor_id: write.instructorId,
+      zone_id: write.zoneId ?? null,
+      entity_type: write.entityType ?? "instructor_polygon",
+      instructor_id: write.instructorId ?? null,
+      service_area_id: write.serviceAreaId ?? null,
+      service_area_name: write.serviceAreaName ?? null,
+      service_area_kind: write.serviceAreaKind ?? null,
       action: write.action,
       actor_id: actor.id,
       actor_name: actor.name || "Unknown user",
@@ -231,6 +248,7 @@ export async function fetchZoneHistory(
   const { data, error } = await supabase
     .from(TABLE)
     .select("*")
+    .eq("entity_type", "instructor_polygon")
     .eq("instructor_id", instructorId)
     .order("changed_at", { ascending: false })
     .limit(limit);
@@ -246,6 +264,7 @@ export async function fetchZoneHistory(
 
 export interface ZoneHistoryFilters {
   instructorId?: string | null;
+  entityType?: ZoneEntityType | null;
   action?: ZoneHistoryAction | null;
   /** ISO timestamp lower bound (inclusive). */
   from?: string | null;
@@ -270,6 +289,7 @@ export async function fetchZoneHistoryPage(
 
   if (filters.instructorId)
     query = query.eq("instructor_id", filters.instructorId);
+  if (filters.entityType) query = query.eq("entity_type", filters.entityType);
   if (filters.action) query = query.eq("action", filters.action);
   if (filters.from) query = query.gte("changed_at", filters.from);
   if (filters.to) query = query.lte("changed_at", filters.to);

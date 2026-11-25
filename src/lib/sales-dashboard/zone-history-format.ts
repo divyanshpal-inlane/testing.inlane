@@ -25,6 +25,35 @@ export const HISTORY_ACTIONS: readonly ZoneHistoryAction[] = [
 
 export type ZoneActorRole = "admin" | "user" | "system" | "unknown";
 
+/**
+ * What the audit row is about:
+ *  - instructor_polygon: `instructor_service_zones` (per-instructor coverage)
+ *  - service_area: `service_area_zones` (the company white/grey layer)
+ */
+export type ZoneEntityType = "instructor_polygon" | "service_area";
+
+export const ZONE_ENTITY_TYPES: readonly ZoneEntityType[] = [
+  "instructor_polygon",
+  "service_area",
+];
+
+export const ZONE_ENTITY_LABEL: Record<ZoneEntityType, string> = {
+  instructor_polygon: "Instructor area",
+  service_area: "Service area",
+};
+
+export function isZoneEntityType(value: unknown): value is ZoneEntityType {
+  return (
+    typeof value === "string" &&
+    (ZONE_ENTITY_TYPES as readonly string[]).includes(value)
+  );
+}
+
+/** Never trust the column when rendering an older row. */
+export function entityTypeLabel(value: string): string {
+  return value === "service_area" ? "Service area" : "Instructor area";
+}
+
 export interface ZoneActor {
   /** `admin:<uuid>` / `user:<uuid>` / null when it could not be resolved. */
   id: string | null;
@@ -35,7 +64,11 @@ export interface ZoneActor {
 export interface ZoneHistoryEntry {
   id: string;
   zoneId: string | null;
-  instructorId: string;
+  instructorId: string | null;
+  entityType: ZoneEntityType;
+  serviceAreaId: string | null;
+  serviceAreaName: string | null;
+  serviceAreaKind: string | null;
   action: ZoneHistoryAction;
   actorId: string | null;
   actorName: string;
@@ -131,7 +164,7 @@ export function describeHistoryEntry(entry: ZoneHistoryEntry): string {
   if (vertex !== "—") parts.push(vertex);
   const rough = formatRoughChange(entry);
   if (rough) parts.push(rough);
-  if (entry.source) parts.push(entry.source);
+  parts.push(entityTypeLabel(entry.entityType));
   return parts.length ? parts.join(" · ") : "—";
 }
 

@@ -356,18 +356,32 @@ export async function insertServiceAreaZone(params: {
   kind: ServiceAreaKind;
   name: string;
   ring: GeoPoint[];
+  /** Who to credit in the audit log. Omitted -> resolved from the session. */
+  actor?: ZoneActor;
+  source?: string;
 }): Promise<string> {
+  const coordinates = closedCoordinates(params.ring);
   const { data, error } = await supabase
     .from("service_area_zones")
     .insert({
       kind: params.kind,
       name: params.name.trim(),
-      coordinates: closedCoordinates(params.ring),
+      coordinates,
       source: "Zone Map editor",
     })
     .select("id")
     .single();
   if (error) throw error;
+  await recordZoneHistory({
+    entityType: "service_area",
+    serviceAreaId: data.id,
+    serviceAreaName: params.name.trim(),
+    serviceAreaKind: params.kind,
+    action: "created",
+    source: params.source ?? "Service area editor",
+    actor: params.actor,
+    coordinates,
+  });
   return data.id;
 }
 
@@ -376,7 +390,17 @@ export async function updateServiceAreaZone(params: {
   id: string;
   name?: string;
   ring?: GeoPoint[];
+  /** Who to credit in the audit log. Omitted -> resolved from the session. */
+  actor?: ZoneActor;
+  source?: string;
 }): Promise<void> {
+  // Snapshot the previous name/geometry for the audit entry.
+  const { data: previous } = await supabase
+    .from("service_area_zones")
+    .select("name,kind,coordinates")
+    .eq("id", params.id)
+    .maybeSingle();
+
   const patch: {
     name?: string;
     coordinates?: ReturnType<typeof closedCoordinates>;
@@ -388,14 +412,53 @@ export async function updateServiceAreaZone(params: {
     .update(patch)
     .eq("id", params.id);
   if (error) throw error;
+
+  const previousCoords = Array.isArray(previous?.coordinates)
+    ? (previous.coordinates as unknown as GeoPoint[])
+    : null;
+  await recordZoneHistory({
+    entityType: "service_area",
+    serviceAreaId: params.id,
+    serviceAreaName: params.name?.trim() ?? previous?.name ?? null,
+    serviceAreaKind: previous?.kind ?? null,
+    action: "updated",
+    source: params.source ?? "Service area editor",
+    actor: params.actor,
+    coordinates: params.ring ? closedCoordinates(params.ring) : previousCoords,
+    previousCoordinates: previousCoords,
+  });
 }
 
-export async function deleteServiceAreaZone(id: string): Promise<void> {
+export async function deleteServiceAreaZone(
+  id: string,
+  meta: { actor?: ZoneActor; source?: string } = {},
+): Promise<void> {
+  // Read before deleting: the audit row must outlive the area it describes.
+  const { data: previous } = await supabase
+    .from("service_area_zones")
+    .select("name,kind,coordinates")
+    .eq("id", id)
+    .maybeSingle();
+
   const { error } = await supabase
     .from("service_area_zones")
     .delete()
     .eq("id", id);
   if (error) throw error;
+
+  await recordZoneHistory({
+    entityType: "service_area",
+    serviceAreaId: id,
+    serviceAreaName: previous?.name ?? null,
+    serviceAreaKind: previous?.kind ?? null,
+    action: "deleted",
+    source: meta.source ?? "Service area editor",
+    actor: meta.actor,
+    coordinates: null,
+    previousCoordinates: Array.isArray(previous?.coordinates)
+      ? (previous.coordinates as unknown as GeoPoint[])
+      : null,
+  });
 }
 
 /** Call after saving/deleting a zone so the next fetch sees the change. */

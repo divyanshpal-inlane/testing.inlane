@@ -18,11 +18,15 @@ import {
 } from "@/lib/sales-dashboard/zone-history";
 import {
   actorRoleLabel,
+  entityTypeLabel,
   formatRoughChange,
   formatVertexChange,
   HISTORY_ACTION_BADGE,
   HISTORY_ACTION_LABEL,
   HISTORY_ACTIONS,
+  ZONE_ENTITY_LABEL,
+  ZONE_ENTITY_TYPES,
+  type ZoneEntityType,
   type ZoneHistoryAction,
 } from "@/lib/sales-dashboard/zone-history-format";
 import { cn } from "@/lib/utils";
@@ -53,12 +57,14 @@ function endOfDay(date: string): string {
 export function ZoneHistoryPanel({ instructors, onOpenInstructor }: Props) {
   const [page, setPage] = useState(0);
   const [instructorId, setInstructorId] = useState("");
+  const [entityType, setEntityType] = useState<"" | ZoneEntityType>("");
   const [action, setAction] = useState<"" | ZoneHistoryAction>("");
   const [from, setFrom] = useState("");
   const [to, setTo] = useState("");
 
   const filters: ZoneHistoryFilters = {
     instructorId: instructorId || null,
+    entityType: entityType || null,
     action: action || null,
     from: from ? startOfDay(from) : null,
     to: to ? endOfDay(to) : null,
@@ -70,6 +76,7 @@ export function ZoneHistoryPanel({ instructors, onOpenInstructor }: Props) {
       "page",
       page,
       filters.instructorId,
+      filters.entityType,
       filters.action,
       filters.from,
       filters.to,
@@ -99,8 +106,8 @@ export function ZoneHistoryPanel({ instructors, onOpenInstructor }: Props) {
             Service-area change history
           </h2>
           <p className="text-xs text-muted-foreground">
-            Every create, reshape, promotion, demotion and delete of an
-            instructor&apos;s service area, newest first.{" "}
+            Every change to instructor areas and company service areas, newest
+            first.{" "}
             {available
               ? `${total.toLocaleString()} recorded change${total === 1 ? "" : "s"}.`
               : ""}
@@ -135,6 +142,26 @@ export function ZoneHistoryPanel({ instructors, onOpenInstructor }: Props) {
             {instructors.map((i) => (
               <option key={i.id} value={i.id}>
                 {i.name}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <label className="flex flex-col gap-1 text-[11px] font-medium text-muted-foreground">
+          Type
+          <select
+            value={entityType}
+            onChange={(e) => {
+              setEntityType(e.target.value as "" | ZoneEntityType);
+              resetPage();
+            }}
+            className="h-8 rounded-md border bg-background px-2 text-xs text-foreground"
+            aria-label="Filter history by area type"
+          >
+            <option value="">All types</option>
+            {ZONE_ENTITY_TYPES.map((t) => (
+              <option key={t} value={t}>
+                {ZONE_ENTITY_LABEL[t]}
               </option>
             ))}
           </select>
@@ -198,12 +225,13 @@ export function ZoneHistoryPanel({ instructors, onOpenInstructor }: Props) {
           />
         </label>
 
-        {instructorId || action || from || to ? (
+        {instructorId || entityType || action || from || to ? (
           <Button
             variant="ghost"
             size="sm"
             onClick={() => {
               setInstructorId("");
+              setEntityType("");
               setAction("");
               setFrom("");
               setTo("");
@@ -242,12 +270,12 @@ export function ZoneHistoryPanel({ instructors, onOpenInstructor }: Props) {
             <thead className="sticky top-0 z-10 bg-background">
               <tr className="border-b text-[10px] uppercase tracking-wide text-muted-foreground">
                 <th className="px-4 py-2 font-medium">When</th>
-                <th className="px-3 py-2 font-medium">Instructor</th>
+                <th className="px-3 py-2 font-medium">Area</th>
                 <th className="px-3 py-2 font-medium">Change</th>
                 <th className="px-3 py-2 font-medium">By</th>
                 <th className="px-3 py-2 font-medium">Vertices</th>
-                <th className="px-3 py-2 font-medium">Area</th>
-                <th className="px-3 py-2 font-medium">Source</th>
+                <th className="px-3 py-2 font-medium">Rough</th>
+                <th className="px-3 py-2 font-medium">Type</th>
               </tr>
             </thead>
             <tbody>
@@ -266,15 +294,33 @@ export function ZoneHistoryPanel({ instructors, onOpenInstructor }: Props) {
                       {format(new Date(entry.changedAt), "dd MMM yyyy, HH:mm")}
                     </div>
                   </td>
-                  <td className="max-w-[14rem] px-3 py-2">
-                    <button
-                      type="button"
-                      onClick={() => onOpenInstructor(entry.instructorId)}
-                      className="truncate text-left font-medium text-primary hover:underline"
-                      title="Show this instructor on the map"
-                    >
-                      {nameById.get(entry.instructorId) ?? "Unknown instructor"}
-                    </button>
+                  <td className="max-w-[16rem] px-3 py-2">
+                    {entry.entityType === "service_area" ? (
+                      <>
+                        <div className="truncate font-medium">
+                          {entry.serviceAreaName ?? "Service area"}
+                        </div>
+                        <div className="text-[11px] text-muted-foreground">
+                          {entry.serviceAreaKind === "excluded"
+                            ? "Excluded pocket"
+                            : "Serviceable area"}
+                        </div>
+                      </>
+                    ) : entry.instructorId ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onOpenInstructor(entry.instructorId as string)
+                        }
+                        className="truncate text-left font-medium text-primary hover:underline"
+                        title="Show this instructor on the map"
+                      >
+                        {nameById.get(entry.instructorId) ??
+                          "Unknown instructor"}
+                      </button>
+                    ) : (
+                      <span className="text-muted-foreground">—</span>
+                    )}
                   </td>
                   <td className="px-3 py-2">
                     <span
@@ -312,7 +358,7 @@ export function ZoneHistoryPanel({ instructors, onOpenInstructor }: Props) {
                     {formatRoughChange(entry) || "—"}
                   </td>
                   <td className="px-3 py-2 text-muted-foreground">
-                    {entry.source}
+                    {entityTypeLabel(entry.entityType)}
                   </td>
                 </tr>
               ))}

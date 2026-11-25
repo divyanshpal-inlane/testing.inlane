@@ -19,6 +19,7 @@ const {
   HISTORY_ACTION_LABEL,
   actorRoleLabel,
   describeHistoryEntry,
+  entityTypeLabel,
   formatPoint,
   formatRoughChange,
   formatVertexChange,
@@ -29,6 +30,10 @@ const entry = (over = {}) => ({
   id: "h1",
   zoneId: "z1",
   instructorId: "i1",
+  entityType: "instructor_polygon",
+  serviceAreaId: null,
+  serviceAreaName: null,
+  serviceAreaKind: null,
   action: "updated",
   actorId: "admin:a1",
   actorName: "Ravi",
@@ -79,10 +84,16 @@ test("actor roles are human-readable", () => {
   assert.equal(actorRoleLabel("something-else"), "Unknown");
 });
 
+test("entity type labels distinguish instructor areas from service areas", () => {
+  assert.equal(entityTypeLabel("instructor_polygon"), "Instructor area");
+  assert.equal(entityTypeLabel("service_area"), "Service area");
+  assert.equal(entityTypeLabel("legacy-unknown"), "Instructor area");
+});
+
 test("describeHistoryEntry joins only meaningful parts", () => {
   assert.equal(
     describeHistoryEntry(entry({ previousVertexCount: 6, vertexCount: 8 })),
-    "6 → 8 vertices · Zone Map",
+    "6 → 8 vertices · Instructor area",
   );
   assert.equal(
     describeHistoryEntry(
@@ -94,9 +105,23 @@ test("describeHistoryEntry joins only meaningful parts", () => {
         isRough: false,
       }),
     ),
-    "6 vertices · Rough → Verified · Zone Map",
+    "6 vertices · Rough → Verified · Instructor area",
   );
-  assert.equal(describeHistoryEntry(entry({ source: "" })), "—");
+  assert.equal(describeHistoryEntry(entry({})), "Instructor area");
+  assert.equal(
+    describeHistoryEntry(
+      entry({
+        entityType: "service_area",
+        instructorId: null,
+        serviceAreaId: "sa1",
+        serviceAreaName: "Bengaluru",
+        serviceAreaKind: "serviceable",
+        previousVertexCount: 285,
+        vertexCount: 300,
+      }),
+    ),
+    "285 → 300 vertices · Service area",
+  );
 });
 
 test("coordinates are formatted to 4 decimals", () => {
