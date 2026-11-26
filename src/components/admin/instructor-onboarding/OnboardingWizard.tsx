@@ -531,6 +531,7 @@ export function OnboardingWizard() {
             // the flag here is what keeps that approximation out of live
             // customer matching from the moment the row exists.
             isRough: data.serviceZoneIsRough === true,
+            source: "Onboarding",
           });
           // The sales dashboard caches instructor_service_zones at module
           // scope, so drop it or the new zone goes unseen for the rest of

@@ -5,6 +5,7 @@ import {
   isCompanyInstructorId,
 } from "./company-instructors";
 import type { GeoPoint, KmlZone } from "./kml";
+import { recordZoneHistory, type ZoneActor } from "./zone-history";
 
 /**
  * A service area as stored in `instructor_service_zones`.
@@ -355,18 +356,32 @@ export async function insertServiceAreaZone(params: {
   kind: ServiceAreaKind;
   name: string;
   ring: GeoPoint[];
+  /** Who to credit in the audit log. Omitted -> resolved from the session. */
+  actor?: ZoneActor;
+  source?: string;
 }): Promise<string> {
+  const coordinates = closedCoordinates(params.ring);
   const { data, error } = await supabase
     .from("service_area_zones")
     .insert({
       kind: params.kind,
       name: params.name.trim(),
-      coordinates: closedCoordinates(params.ring),
+      coordinates,
       source: "Zone Map editor",
     })
     .select("id")
     .single();
   if (error) throw error;
+  await recordZoneHistory({
+    entityType: "service_area",
+    serviceAreaId: data.id,
+    serviceAreaName: params.name.trim(),
+    serviceAreaKind: params.kind,
+    action: "created",
+    source: params.source ?? "Service area editor",
+    actor: params.actor,
+    coordinates,
+  });
   return data.id;
 }
 
@@ -375,7 +390,17 @@ export async function updateServiceAreaZone(params: {
   id: string;
   name?: string;
   ring?: GeoPoint[];
+  /** Who to credit in the audit log. Omitted -> resolved from the session. */
+  actor?: ZoneActor;
+  source?: string;
 }): Promise<void> {
+  // Snapshot the previous name/geometry for the audit entry.
+  const { data: previous } = await supabase
+    .from("service_area_zones")
+    .select("name,kind,coordinates")
+    .eq("id", params.id)
+    .maybeSingle();
+
   const patch: {
     name?: string;
     coordinates?: ReturnType<typeof closedCoordinates>;
@@ -387,14 +412,53 @@ export async function updateServiceAreaZone(params: {
     .update(patch)
     .eq("id", params.id);
   if (error) throw error;
+
+  const previousCoords = Array.isArray(previous?.coordinates)
+    ? (previous.coordinates as unknown as GeoPoint[])
+    : null;
+  await recordZoneHistory({
+    entityType: "service_area",
+    serviceAreaId: params.id,
+    serviceAreaName: params.name?.trim() ?? previous?.name ?? null,
+    serviceAreaKind: previous?.kind ?? null,
+    action: "updated",
+    source: params.source ?? "Service area editor",
+    actor: params.actor,
+    coordinates: params.ring ? closedCoordinates(params.ring) : previousCoords,
+    previousCoordinates: previousCoords,
+  });
 }
 
-export async function deleteServiceAreaZone(id: string): Promise<void> {
+export async function deleteServiceAreaZone(
+  id: string,
+  meta: { actor?: ZoneActor; source?: string } = {},
+): Promise<void> {
+  // Read before deleting: the audit row must outlive the area it describes.
+  const { data: previous } = await supabase
+    .from("service_area_zones")
+    .select("name,kind,coordinates")
+    .eq("id", id)
+    .maybeSingle();
+
   const { error } = await supabase
     .from("service_area_zones")
     .delete()
     .eq("id", id);
   if (error) throw error;
+
+  await recordZoneHistory({
+    entityType: "service_area",
+    serviceAreaId: id,
+    serviceAreaName: previous?.name ?? null,
+    serviceAreaKind: previous?.kind ?? null,
+    action: "deleted",
+    source: meta.source ?? "Service area editor",
+    actor: meta.actor,
+    coordinates: null,
+    previousCoordinates: Array.isArray(previous?.coordinates)
+      ? (previous.coordinates as unknown as GeoPoint[])
+      : null,
+  });
 }
 
 /** Call after saving/deleting a zone so the next fetch sees the change. */
@@ -506,6 +570,10 @@ export async function insertZone(params: {
   description?: string | null;
   /** Mark this boundary as rough/provisional (default false). */
   isRough?: boolean;
+  /** Who to credit in the audit log. Omitted -> resolved from the session. */
+  actor?: ZoneActor;
+  /** Screen that performed the write ("Zone Map", "Onboarding", ...). */
+  source?: string;
 }): Promise<DbZone> {
   const row = {
     instructor_id: params.instructorId,
@@ -542,6 +610,17 @@ export async function insertZone(params: {
   const zone = toDbZone(res.data as unknown as ZoneRow);
   if (!zone) throw new Error("Saved zone came back malformed.");
   invalidateDbZoneCache();
+  // Best effort: never blocks or fails the save when the audit table has not
+  // been migrated yet (see zone-history.ts).
+  await recordZoneHistory({
+    zoneId: zone.id,
+    instructorId: zone.instructorId,
+    action: "created",
+    source: params.source ?? "Zone Map",
+    actor: params.actor,
+    coordinates: zone.coords,
+    isRough: zone.isRough,
+  });
   return zone;
 }
 
@@ -563,7 +642,19 @@ export async function updateZoneById(params: {
    * screen polygon back to provisional.
    */
   isRough?: boolean;
+  /** Who to credit in the audit log. Omitted -> resolved from the session. */
+  actor?: ZoneActor;
+  /** Screen that performed the write ("Zone Map", "Instructor edit dialog", ...). */
+  source?: string;
 }): Promise<DbZone> {
+  // Snapshot the row BEFORE the write so the audit entry can say what changed
+  // ("6 → 8 vertices", "Rough → Verified"). Only geometry/flag are needed.
+  const { data: previousRow } = await supabase
+    .from("instructor_service_zones")
+    .select("instructor_id,coordinates,is_rough")
+    .eq("id", params.zoneId)
+    .maybeSingle();
+
   const patch: {
     /**
      * `never` rather than `GeoPoint[]`: PostgREST's generated type widens
@@ -613,6 +704,32 @@ export async function updateZoneById(params: {
   const zone = toDbZone(res.data as unknown as ZoneRow);
   if (!zone) throw new Error("Updated zone came back malformed.");
   invalidateDbZoneCache();
+
+  const previousCoords = Array.isArray(previousRow?.coordinates)
+    ? (previousRow.coordinates as unknown as GeoPoint[])
+    : null;
+  const previousIsRough = previousRow?.is_rough === true;
+  // A flag flip is a promotion/demotion, not a reshape. Only the rough flag
+  // decides this — a caller that changes geometry AND the flag is still
+  // recorded as whichever transition the flag represents.
+  const action =
+    previousIsRough && !zone.isRough
+      ? "promoted"
+      : !previousIsRough && zone.isRough
+        ? "demoted"
+        : "updated";
+
+  await recordZoneHistory({
+    zoneId: zone.id,
+    instructorId: zone.instructorId,
+    action,
+    source: params.source ?? "Zone Map",
+    actor: params.actor,
+    coordinates: zone.coords,
+    previousCoordinates: previousCoords,
+    isRough: zone.isRough,
+    previousIsRough,
+  });
   return zone;
 }
 
@@ -621,13 +738,39 @@ export async function updateZoneById(params: {
  * `id` rather than `instructor_id` guarantees the delete touches exactly the row
  * the admin selected, even if the invariant were ever relaxed.
  */
-export async function deleteZoneById(zoneId: string): Promise<void> {
+export async function deleteZoneById(
+  zoneId: string,
+  meta: { actor?: ZoneActor; source?: string } = {},
+): Promise<void> {
+  // Read before deleting: the audit row must outlive the zone it describes.
+  const { data: previousRow } = await supabase
+    .from("instructor_service_zones")
+    .select("instructor_id,coordinates,is_rough")
+    .eq("id", zoneId)
+    .maybeSingle();
+
   const { error } = await supabase
     .from("instructor_service_zones")
     .delete()
     .eq("id", zoneId);
   if (error) throw error;
   invalidateDbZoneCache();
+
+  if (previousRow?.instructor_id) {
+    await recordZoneHistory({
+      zoneId,
+      instructorId: previousRow.instructor_id,
+      action: "deleted",
+      source: meta.source ?? "Zone Map",
+      actor: meta.actor,
+      coordinates: null,
+      previousCoordinates: Array.isArray(previousRow.coordinates)
+        ? (previousRow.coordinates as unknown as GeoPoint[])
+        : null,
+      isRough: null,
+      previousIsRough: previousRow.is_rough === true,
+    });
+  }
 }
 
 /**

@@ -1328,6 +1328,75 @@ export type Database = {
         };
         Relationships: [];
       };
+      instructor_service_zone_history: {
+        Row: {
+          action: string;
+          actor_id: string | null;
+          actor_name: string;
+          actor_role: string;
+          changed_at: string;
+          coordinates: Json | null;
+          entity_type: string;
+          id: string;
+          instructor_id: string | null;
+          is_rough: boolean | null;
+          note: string | null;
+          previous_coordinates: Json | null;
+          previous_is_rough: boolean | null;
+          previous_vertex_count: number | null;
+          service_area_id: string | null;
+          service_area_kind: string | null;
+          service_area_name: string | null;
+          source: string;
+          vertex_count: number | null;
+          zone_id: string | null;
+        };
+        Insert: {
+          action: string;
+          actor_id?: string | null;
+          actor_name?: string;
+          actor_role?: string;
+          changed_at?: string;
+          coordinates?: Json | null;
+          entity_type?: string;
+          id?: string;
+          instructor_id?: string | null;
+          is_rough?: boolean | null;
+          note?: string | null;
+          previous_coordinates?: Json | null;
+          previous_is_rough?: boolean | null;
+          previous_vertex_count?: number | null;
+          service_area_id?: string | null;
+          service_area_kind?: string | null;
+          service_area_name?: string | null;
+          source?: string;
+          vertex_count?: number | null;
+          zone_id?: string | null;
+        };
+        Update: {
+          action?: string;
+          actor_id?: string | null;
+          actor_name?: string;
+          actor_role?: string;
+          changed_at?: string;
+          coordinates?: Json | null;
+          entity_type?: string;
+          id?: string;
+          instructor_id?: string | null;
+          is_rough?: boolean | null;
+          note?: string | null;
+          previous_coordinates?: Json | null;
+          previous_is_rough?: boolean | null;
+          previous_vertex_count?: number | null;
+          service_area_id?: string | null;
+          service_area_kind?: string | null;
+          service_area_name?: string | null;
+          source?: string;
+          vertex_count?: number | null;
+          zone_id?: string | null;
+        };
+        Relationships: [];
+      };
       instructor_service_zones: {
         Row: {
           coordinates: Json;
