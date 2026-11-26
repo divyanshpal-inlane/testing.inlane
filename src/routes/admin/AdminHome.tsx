@@ -523,6 +523,17 @@ export default function AdminHome() {
   const visibleFeatures = allowedFeatures.filter((f) => matchesQuery(f.title));
   const showAdminMgmt = matchesQuery("Admin Management");
   const showUserMgmt = matchesQuery("User Management");
+  const canAccessDisputeResolution = !!(
+    currentAdmin?.is_admin ||
+    currentAdmin?.is_super_admin ||
+    userPermissions.includes("schedule_management") ||
+    userPermissions.includes("ops_control_tower")
+  );
+  const showDisputeResolution =
+    canAccessDisputeResolution &&
+    (matchesQuery("Booking Audit & Dispute Resolution") ||
+      matchesQuery("Dispute Resolution") ||
+      matchesQuery("Audit"));
   // "Escalate an Issue" is for every logged-in user, no permission needed.
   const showReportIssue = matchesQuery("Escalate an Issue");
   const showChangePassword = matchesQuery("Change Password");
@@ -531,6 +542,7 @@ export default function AdminHome() {
     visibleFeatures.length === 0 &&
     !(currentAdmin?.is_super_admin && showAdminMgmt) &&
     !(currentAdmin?.is_admin && showUserMgmt) &&
+    !showDisputeResolution &&
     !showReportIssue &&
     !showChangePassword;
 
@@ -717,6 +729,35 @@ export default function AdminHome() {
                 <CardContent>
                   <Button className="w-full" variant="ghost">
                     Open Alert Test Dashboard
+                  </Button>
+                </CardContent>
+              </Link>
+            </Card>
+          )}
+
+          {/* Booking Audit & Dispute Resolution - for Ops and Admins */}
+          {showDisputeResolution && (
+            <Card className="border-emerald-200 transition-all hover:border-[#19D18D] hover:shadow-lg">
+              <Link to="/admin/booking-audit-trail">
+                <CardHeader>
+                  <div className="flex items-center gap-4">
+                    <div className="rounded-lg bg-emerald-50 p-2 text-[#19D18D]">
+                      <ShieldCheck size={24} />
+                    </div>
+                    <div>
+                      <CardTitle className="text-xl">
+                        Booking Audit & Dispute Resolution
+                      </CardTitle>
+                      <CardDescription className="mt-1">
+                        Investigate booking actor identity, calendar snapshots,
+                        and detect scheduling conflicts
+                      </CardDescription>
+                    </div>
+                  </div>
+                </CardHeader>
+                <CardContent>
+                  <Button className="w-full" variant="ghost">
+                    Access Dispute Resolution
                   </Button>
                 </CardContent>
               </Link>

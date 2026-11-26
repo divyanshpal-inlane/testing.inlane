@@ -4,6 +4,7 @@ import {
   ArrowLeft,
   ArrowUpRight,
   CalendarOff,
+  History,
   LifeBuoy,
   Loader2,
   Siren,
@@ -505,6 +506,16 @@ export default function ControlTower() {
               exceptions — {format(new Date(), "EEEE d MMMM")}.
             </p>
           </div>
+          <Link to="/admin/booking-audit-trail">
+            <Button
+              variant="outline"
+              size="sm"
+              className="gap-2 border-indigo-200 text-indigo-700 hover:bg-indigo-50"
+            >
+              <History className="h-4 w-4 text-indigo-600" />
+              Dispute Resolution & Audit
+            </Button>
+          </Link>
         </div>
 
         <Tabs defaultValue="overview">
