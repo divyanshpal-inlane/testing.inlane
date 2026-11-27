@@ -258,6 +258,10 @@ serve(async (req) => {
           payment_type: paymentType,
           status: "pending",
           name,
+          // Direct link to the enrollment when the caller supplied one. This is
+          // the reverse of enrollment.payment_id and lets payment completion
+          // still find the enrollment if the order-time enrollment update fails.
+          enrollment_id: enrollmentId ?? null,
           installment_type: installmentType,
           installment1_amount: installment1Amount,
           installment2_amount: installment2Amount,
@@ -332,7 +336,7 @@ serve(async (req) => {
           installmentType,
         );
 
-        await supabaseClient
+        const { error: enrollmentUpdateError } = await supabaseClient
           .from("enrollment")
           .update({
             payment_id: paymentRecord.id,
@@ -351,6 +355,9 @@ serve(async (req) => {
             amount: existingEnrollment.amount || enrollmentTotal,
           })
           .eq("id", existingEnrollment.id);
+        // Previously ignored. A failed link left the payment orphaned and
+        // payment completion could not find the enrollment.
+        if (enrollmentUpdateError) throw enrollmentUpdateError;
       } else {
         // Unlock lessons for a first-half payment based on the course's actual
         // duration (hours), not a fixed 10-hour assumption.
@@ -364,23 +371,26 @@ serve(async (req) => {
           courseHours = courseRow.duration;
         }
 
-        await supabaseClient.from("enrollment").insert([
-          {
-            learner_id: learnerId,
-            course_id: courseId,
-            payment_id: paymentRecord.id,
-            status: "pending",
-            payment_status: "pending",
-            installment_mode: installmentType,
-            installment1_amount: installment1Amount,
-            installment2_amount: installment2Amount,
-            amount: enrollmentTotal,
-            unlocked_lessons:
-              installmentType === "first_half"
+        const { error: enrollmentInsertError } = await supabaseClient
+          .from("enrollment")
+          .insert([
+            {
+              learner_id: learnerId,
+              course_id: courseId,
+              payment_id: paymentRecord.id,
+              status: "pending",
+              payment_status: "pending",
+              installment_mode: installmentType,
+              installment1_amount: installment1Amount,
+              installment2_amount: installment2Amount,
+              amount: enrollmentTotal,
+              unlocked_lessons:
+                installmentType === "first_half"
                 ? getHalfPaymentLessons(courseHours)
                 : [],
           },
         ]);
+        if (enrollmentInsertError) throw enrollmentInsertError;
       }
     }
 

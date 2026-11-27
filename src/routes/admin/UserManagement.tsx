@@ -71,11 +71,11 @@ export default function UserManagement() {
     [allAdmins],
   );
 
-  // Super admin: filter by the selected admin (or all users when none selected).
-  // Regular admin: always scoped to their own users (User.created_by_admin_id).
-  const effectiveAdminId = isSuperAdmin
-    ? selectedAdminId || null
-    : (currentAdmin?.id ?? null);
+  // Super admin: optional admin filter (or all users when none selected).
+  // Regular admin: NO creator scoping. Every admin can see every team member —
+  // the RLS policy on "User" already grants all admins SELECT, so the previous
+  // created_by_admin_id filter was the only thing hiding other admins' users.
+  const effectiveAdminId = isSuperAdmin ? selectedAdminId || null : null;
 
   // The list is only fetched once we know who the current admin is
   const canViewUsers =

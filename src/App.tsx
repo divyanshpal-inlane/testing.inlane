@@ -49,6 +49,7 @@ import { PhoneVisibilityProvider } from "@/context/phone-visibility-context";
 import { handlePossibleSessionExpiry } from "@/lib/sessionExpiry";
 import AdminHome from "@/routes/admin/AdminHome";
 import AdminManagement from "@/routes/admin/AdminManagement";
+import ChangeLog from "@/routes/admin/ChangeLog";
 import ComplianceForms from "@/routes/admin/ComplianceForms";
 import DLTestDates from "@/routes/admin/DLTestDates";
 import DLTestSlots from "@/routes/admin/DLTestSlots";
@@ -438,6 +439,7 @@ export default function App() {
                     element={<InstructorOnboardingPage />}
                   />
                   <Route path="settings" element={<AdminSettings />} />
+                  <Route path="change-log" element={<ChangeLog />} />
                   <Route
                     path="admin-management"
                     element={<AdminManagement />}
