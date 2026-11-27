@@ -1,4 +1,8 @@
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import {
+  keepPreviousData,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { formatDistanceToNow } from "date-fns";
 import {
   AlertTriangle,
@@ -28,7 +32,9 @@ import {
 } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useToast } from "@/components/ui/use-toast";
+import { useCanSeeCustomerPhone } from "@/hooks/useCanSeeCustomerPhone";
 import { supabase } from "@/lib/supabaseClient";
+import { maskPhoneNumber } from "@/utils/phoneMasking";
 
 interface EnrollmentRow {
   id: string;
@@ -105,6 +111,12 @@ export default function PaymentTracker() {
   const [urgencyFilter, setUrgencyFilter] = useState<string>("all");
   const { toast } = useToast();
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  // Customer phones follow the same permission as Learner Management /
+  // Instructor Management's customer bookings.
+  const canSeeCustomerPhone = useCanSeeCustomerPhone();
+  const displayPhone = (phone: string | null | undefined) =>
+    !phone ? "" : canSeeCustomerPhone ? phone : maskPhoneNumber(phone);
 
   const {
     data,
@@ -172,6 +184,38 @@ export default function PaymentTracker() {
       variant: "destructive",
     });
   }, [error, toast]);
+
+  // Live refresh: payment completion updates the `payment` row first and the
+  // `enrollment` row immediately after, so listen to both and invalidate once
+  // per burst. This makes a completed payment appear without a manual reload.
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleRefresh = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        void queryClient.invalidateQueries({ queryKey: ["payment-tracker"] });
+      }, 400);
+    };
+
+    const channel = supabase
+      .channel("payment-tracker-live")
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "payment" },
+        scheduleRefresh,
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "enrollment" },
+        scheduleRefresh,
+      )
+      .subscribe();
+
+    return () => {
+      if (timer) clearTimeout(timer);
+      supabase.removeChannel(channel);
+    };
+  }, [queryClient]);
 
   // Helpers
   const getTotalLessons = (e: EnrollmentRow): number => {
@@ -554,7 +598,7 @@ export default function PaymentTracker() {
                                   {enrollment.Learner?.name || "Unknown"}
                                 </div>
                                 <div className="text-xs text-gray-500">
-                                  {enrollment.Learner?.phone || ""}
+                                  {displayPhone(enrollment.Learner?.phone)}
                                 </div>
                               </td>
                               <td className="px-2 py-2 text-sm">
@@ -663,7 +707,7 @@ export default function PaymentTracker() {
                                   {enrollment.Learner?.name || "Unknown"}
                                 </div>
                                 <div className="text-xs text-gray-500">
-                                  {enrollment.Learner?.phone || ""}
+                                  {displayPhone(enrollment.Learner?.phone)}
                                 </div>
                               </td>
                               <td className="px-2 py-2 text-sm">
@@ -762,7 +806,7 @@ export default function PaymentTracker() {
                                   {enrollment.Learner?.name || "Unknown"}
                                 </div>
                                 <div className="text-xs text-gray-500">
-                                  {enrollment.Learner?.phone || ""}
+                                  {displayPhone(enrollment.Learner?.phone)}
                                 </div>
                               </td>
                               <td className="px-2 py-2 text-sm">
@@ -850,7 +894,7 @@ export default function PaymentTracker() {
                                   {row.learner_name}
                                 </div>
                                 <div className="text-xs text-gray-500">
-                                  {row.learner_phone}
+                                  {displayPhone(row.learner_phone)}
                                 </div>
                               </td>
                               <td className="px-2 py-2 text-center text-sm">

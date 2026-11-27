@@ -11,6 +11,7 @@ import {
   EyeOff,
   Gauge,
   Handshake,
+  History,
   LayoutGrid,
   LifeBuoy,
   ListChecks,
@@ -188,6 +189,13 @@ const featureConfig: Partial<
     icon: Settings,
     link: "/admin/settings",
     color: "text-gray-600",
+  },
+  change_log: {
+    title: "Change Log",
+    description: "Audit trail of changes made by admins and team members",
+    icon: History,
+    link: "/admin/change-log",
+    color: "text-slate-500",
   },
   team_feedback: {
     title: "Team Feedback",

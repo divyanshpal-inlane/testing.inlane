@@ -105,6 +105,13 @@ export const ADMIN_PERMISSIONS = {
     description: "Configure payment gateways and app settings",
     route: "/admin/settings",
   },
+  change_log: {
+    key: "change_log",
+    label: "Change Log",
+    description:
+      "Audit trail of changes made by admins and team members across the app",
+    route: "/admin/change-log",
+  },
   team_feedback: {
     key: "team_feedback",
     label: "Team Feedback",
