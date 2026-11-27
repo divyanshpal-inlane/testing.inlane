@@ -123,6 +123,213 @@ function actionBadge(action: string): string {
   return "border-sky-500/40 bg-sky-500/10 text-sky-700";
 }
 
+const HIDDEN_AUDIT_FIELDS = new Set(["id", "created_at", "updated_at"]);
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/;
+const AUDIT_LABELS: Record<string, string> = {
+  payment_status: "Payment status",
+  case_type: "Case type",
+  course_id: "Course ID",
+  learner_id: "Learner ID",
+  payment_id: "Payment ID",
+  enrollment_id: "Enrollment ID",
+  instructor_id: "Instructor ID",
+  unlocked_lessons: "Unlocked lessons",
+  installment_mode: "Installment mode",
+  installment1_amount: "Installment 1 amount",
+  installment2_amount: "Installment 2 amount",
+  acquired_via_funnel: "Acquired via funnel",
+  rto_address_change_required: "RTO address change required",
+  two_wheeler_requirement: "Two-wheeler requirement",
+  four_wheeler_requirement: "Four-wheeler requirement",
+  isTentative: "Tentative",
+  start_time: "Start time",
+  end_time: "End time",
+};
+
+function auditLabel(key: string): string {
+  if (AUDIT_LABELS[key]) return AUDIT_LABELS[key];
+  return key
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .split("_")
+    .map((w) => (w ? w.charAt(0).toUpperCase() + w.slice(1) : w))
+    .join(" ");
+}
+
+function auditValue(value: unknown): string {
+  if (value === null || value === undefined || value === "") return "—";
+  if (typeof value === "boolean") return value ? "Yes" : "No";
+  if (typeof value === "string") {
+    if (ISO_DATE_RE.test(value)) {
+      return format(new Date(value), "dd MMM yyyy, HH:mm");
+    }
+    return value;
+  }
+  if (Array.isArray(value)) {
+    if (value.length === 0) return "—";
+    const shown = value
+      .slice(0, 12)
+      .map((v) => (typeof v === "object" ? JSON.stringify(v) : String(v)))
+      .join(", ");
+    return value.length > 12 ? `${shown} … (+${value.length - 12})` : shown;
+  }
+  if (typeof value === "object") {
+    const json = JSON.stringify(value);
+    return json.length > 180 ? `${json.slice(0, 177)}…` : json;
+  }
+  return String(value);
+}
+
+interface AuditDiffRow {
+  key: string;
+  before: unknown;
+  after: unknown;
+  changed: boolean;
+}
+
+function buildDiff(oldValues: unknown, newValues: unknown): AuditDiffRow[] {
+  const before =
+    oldValues && typeof oldValues === "object"
+      ? (oldValues as Record<string, unknown>)
+      : {};
+  const after =
+    newValues && typeof newValues === "object"
+      ? (newValues as Record<string, unknown>)
+      : {};
+  return Array.from(new Set([...Object.keys(before), ...Object.keys(after)]))
+    .filter((key) => !HIDDEN_AUDIT_FIELDS.has(key))
+    .map((key) => ({
+      key,
+      before: before[key],
+      after: after[key],
+      changed: JSON.stringify(before[key]) !== JSON.stringify(after[key]),
+    }));
+}
+
+function ChangeDetails({
+  oldValues,
+  newValues,
+  metadata,
+  canSeePhones,
+}: {
+  oldValues: unknown;
+  newValues: unknown;
+  metadata: unknown;
+  canSeePhones: boolean;
+}) {
+  const [showAll, setShowAll] = useState(false);
+  const [showRaw, setShowRaw] = useState(false);
+  const diff = buildDiff(oldValues, newValues);
+  const changed = diff.filter((row) => row.changed);
+  const visible = showAll ? diff : changed;
+
+  const cell = (key: string, value: unknown) =>
+    SENSITIVE_KEY.test(key)
+      ? "***redacted***"
+      : auditValue(maskDeep(value, canSeePhones));
+
+  return (
+    <div>
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <p className="text-xs font-semibold">
+          {changed.length === 0
+            ? "No field changes captured"
+            : `${changed.length} field${changed.length === 1 ? "" : "s"} changed`}
+        </p>
+        <div className="flex gap-1">
+          {diff.length > changed.length ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setShowAll((v) => !v)}
+            >
+              {showAll ? "Show changed only" : `Show all ${diff.length} fields`}
+            </Button>
+          ) : null}
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => setShowRaw((v) => !v)}
+          >
+            {showRaw ? "Hide raw JSON" : "Raw JSON"}
+          </Button>
+        </div>
+      </div>
+
+      {visible.length === 0 ? (
+        <p className="rounded border border-dashed p-3 text-xs text-muted-foreground">
+          This entry only records metadata for the action.
+        </p>
+      ) : (
+        <div className="max-h-72 overflow-auto rounded border bg-background">
+          <table className="w-full text-[11px]">
+            <thead className="sticky top-0 bg-muted/40">
+              <tr>
+                <th className="px-2 py-1.5 text-left font-semibold">Field</th>
+                <th className="px-2 py-1.5 text-left font-semibold">Before</th>
+                <th className="px-2 py-1.5 text-left font-semibold">After</th>
+              </tr>
+            </thead>
+            <tbody>
+              {visible.map(({ key, before, after, changed: isChanged }) => (
+                <tr
+                  key={key}
+                  className={isChanged ? "border-t" : "border-t opacity-60"}
+                >
+                  <td className="px-2 py-1.5 align-top font-medium">
+                    {auditLabel(key)}
+                  </td>
+                  <td
+                    className={cn(
+                      "max-w-[16rem] break-words px-2 py-1.5 align-top",
+                      isChanged && "bg-rose-50 text-rose-900",
+                    )}
+                  >
+                    {cell(key, before)}
+                  </td>
+                  <td
+                    className={cn(
+                      "max-w-[16rem] break-words px-2 py-1.5 align-top",
+                      isChanged && "bg-emerald-50 text-emerald-900",
+                    )}
+                  >
+                    {cell(key, after)}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {showRaw ? (
+        <div className="mt-3 grid gap-3 md:grid-cols-2">
+          <pre className="max-h-60 overflow-auto rounded border bg-background p-2 text-[11px]">
+            {pretty(oldValues, canSeePhones)}
+          </pre>
+          <pre className="max-h-60 overflow-auto rounded border bg-background p-2 text-[11px]">
+            {pretty(newValues, canSeePhones)}
+          </pre>
+        </div>
+      ) : null}
+
+      {metadata && typeof metadata === "object" ? (
+        <div className="mt-2 flex flex-wrap gap-1.5">
+          {Object.entries(metadata as Record<string, unknown>).map(
+            ([key, value]) => (
+              <span
+                key={key}
+                className="rounded border px-1.5 py-0.5 text-[11px] text-muted-foreground"
+              >
+                {auditLabel(key)}: {cell(key, value)}
+              </span>
+            ),
+          )}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export default function ChangeLog() {
   const canSeeCustomerPhone = useCanSeeCustomerPhone();
   const { canViewUnmaskedPhoneNumbers } = usePhoneVisibility();
@@ -413,32 +620,12 @@ export default function ChangeLog() {
                           {expanded ? (
                             <tr key={`${row.id}-details`} className="border-b">
                               <td colSpan={6} className="bg-muted/20 px-4 py-3">
-                                <div className="grid gap-3 md:grid-cols-2">
-                                  <div>
-                                    <p className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
-                                      Before
-                                    </p>
-                                    <pre className="max-h-60 overflow-auto rounded border bg-background p-2 text-[11px]">
-                                      {pretty(row.old_values, canSeePhones)}
-                                    </pre>
-                                  </div>
-                                  <div>
-                                    <p className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
-                                      After
-                                    </p>
-                                    <pre className="max-h-60 overflow-auto rounded border bg-background p-2 text-[11px]">
-                                      {pretty(row.new_values, canSeePhones)}
-                                    </pre>
-                                  </div>
-                                </div>
-                                {row.metadata ? (
-                                  <p className="mt-2 truncate text-[11px] text-muted-foreground">
-                                    Metadata:{" "}
-                                    {JSON.stringify(
-                                      maskDeep(row.metadata, canSeePhones),
-                                    )}
-                                  </p>
-                                ) : null}
+                                <ChangeDetails
+                                  oldValues={row.old_values}
+                                  newValues={row.new_values}
+                                  metadata={row.metadata}
+                                  canSeePhones={canSeePhones}
+                                />
                               </td>
                             </tr>
                           ) : null}
