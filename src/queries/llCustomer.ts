@@ -212,16 +212,19 @@ export function useSelectDLTestDate() {
         changes: [],
       });
       // Confirmation WhatsApp — fire and forget.
-      supabase.functions
-        .invoke("send-message", {
-          body: {
-            message_type: "DL_DATE_PREFERENCE_RECEIVED",
-            learner_id: learnerId,
-          },
-        })
-        .catch((e: Error) =>
-          console.error("[llCustomer] send-message failed:", e),
-        );
+      const { data: automation } = await sb.from("app_settings").select("value").eq("key", "ll_pipeline_automation").maybeSingle();
+      if (automation?.value?.customer_messages_enabled === true) {
+        supabase.functions
+          .invoke("send-message", {
+            body: {
+              message_type: "DL_DATE_PREFERENCE_RECEIVED",
+              learner_id: learnerId,
+            },
+          })
+          .catch((e: Error) =>
+            console.error("[llCustomer] send-message failed:", e),
+          );
+      }
     },
     onSuccess: (_d, { learnerId }) => {
       queryClient.invalidateQueries({
@@ -303,11 +306,13 @@ export function useSubmitLLApplication() {
       learnerName,
       formData,
       uploads,
+      customerConfirmationVersion,
     }: {
       learnerId: string;
       learnerName: string | null;
       formData: Record<string, string>;
       uploads: LLDocumentUpload[];
+      customerConfirmationVersion: string;
     }) => {
       // 1. Find (or create) the learner's active application.
       const { data: existing, error: findError } = await sb
@@ -403,6 +408,8 @@ export function useSubmitLLApplication() {
           form_data: formData,
           date_of_birth: formData.date_of_birth || null,
           form_submitted_at: new Date().toISOString(),
+          customer_confirmed_at: new Date().toISOString(),
+          customer_confirmation_version: customerConfirmationVersion,
           status: "docs_under_review",
           updated_at: new Date().toISOString(),
         })

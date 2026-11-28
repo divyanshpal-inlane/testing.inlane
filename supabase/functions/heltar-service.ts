@@ -284,6 +284,16 @@ export const TEMPLATES = {
     content:
       "Hey {{1}},\n\nFacing trouble with the LL test? 🤔\n\nBook a slot at the Lane office and our team will help you complete it — tap *Book Lane Office Slot* on the Lane App 🏢✅\n\nLane Team 🚗",
   },
+  LL_TEST_ENABLED_REMINDER: {
+    name: "ll_test_enabled_reminder",
+    language: "en",
+    content: "Hi {{1}}, we have enabled your LL test. It is valid for only 7 days, so please complete it on time: {{2}}. If you miss the test, you will have to pay Rs 500 again to enable it, the LL process will restart, and it will take another 20 days. Please complete your test now. Lane Team, 080 40266972",
+  },
+  LL_TEST_ENABLED_FINAL_DAYS: {
+    name: "ll_test_enabled_final_days",
+    language: "en",
+    content: "Hi {{1}}, your LL test expires in {{2}} day(s). Please complete it today to avoid paying Rs 500 again and a 20-day delay. Lane Team, 080 40266972",
+  },
   LL_TEST_HELP_HOME_VISIT: {
     name: "ll_test_help_home_visit",
     language: "en",
@@ -1472,6 +1482,29 @@ class HeltarMessageService {
         // ── RTO flow (LL journey) messages ─────────────────────────────
         // Simple name-only nudges share one code path; the data-carrying
         // ones (fee, reason, LL number) read the active ll_applications row.
+        case "LL_TEST_ENABLED_REMINDER": {
+          const { learner_id } = data;
+          const learner = await this.getLearnerDetails(learner_id);
+          return this.sendTemplate(
+            learner.phone,
+            "LL_TEST_ENABLED_REMINDER",
+            [learner.name, Deno.env.get("APP_URL") ?? "https://inlane.in"],
+            `ll-test-enabled-${learner_id}-${Date.now()}`,
+          );
+        }
+        case "LL_TEST_ENABLED_FINAL_DAYS": {
+          const { learner_id } = data;
+          const learner = await this.getLearnerDetails(learner_id);
+          const application = await this.getActiveLLApplication(learner_id);
+          const expiry = application?.scrutiny_expiry_date;
+          const daysLeft = expiry ? Math.max(0, Math.ceil((new Date(`${expiry}T23:59:59`).getTime() - Date.now()) / 86400000)) : 1;
+          return this.sendTemplate(
+            learner.phone,
+            "LL_TEST_ENABLED_FINAL_DAYS",
+            [learner.name, `${daysLeft}`],
+            `ll-test-enabled-final-${learner_id}-${Date.now()}`,
+          );
+        }
         case "LL_FORM_REMINDER_DAY1":
         case "LL_FORM_REMINDER_DAY2":
         case "LL_FORM_HELP_OFFER":

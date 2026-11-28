@@ -41,6 +41,12 @@ export const ADMIN_PERMISSIONS = {
       "End-to-end RTO application tracking: docs, call, scrutiny, LL/DL tests, delivery",
     route: "/admin/ll-pipeline",
   },
+  ll_pipeline_operations: {
+    key: "ll_pipeline_operations",
+    label: "LL/DL Operations",
+    description: "Monitor stagnation, meetings, follow-ups and automation settings",
+    route: "/admin/ll-pipeline-operations",
+  },
   post_ll_applications: {
     key: "post_ll_applications",
     label: "Post-LL Applications",

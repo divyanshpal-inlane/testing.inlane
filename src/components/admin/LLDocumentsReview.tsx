@@ -181,6 +181,12 @@ export default function LLDocumentsReview({
 
   return (
     <div className="rounded-md border p-3">
+      {application.customer_confirmed_at && (
+        <p className="mb-3 text-xs text-gray-600">
+          Customer confirmation recorded {format(new Date(application.customer_confirmed_at), "dd MMM yyyy, HH:mm")}
+          {application.customer_confirmation_version ? ` · ${application.customer_confirmation_version}` : ""}
+        </p>
+      )}
       <div className="mb-2 text-xs font-medium uppercase tracking-wide text-gray-500">
         Submitted Form &amp; Documents
         {application.form_submitted_at && (
