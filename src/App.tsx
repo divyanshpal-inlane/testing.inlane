@@ -73,6 +73,7 @@ import LessonAlertDashboard from "@/routes/admin/LessonAlertDashboard";
 import LessonsDashboard from "@/routes/admin/LessonsDashboard";
 import LLCustomerMigration from "@/routes/admin/LLCustomerMigration";
 import LLPipeline from "@/routes/admin/LLPipeline";
+import LLPipelineOperations from "@/routes/admin/LLPipelineOperations";
 import SalesDashboard from "@/routes/admin/SalesDashboard";
 import AdminSchedules from "@/routes/admin/schedules";
 import AdminSettings from "@/routes/admin/Settings";
@@ -403,6 +404,7 @@ export default function App() {
                     element={<LearnerLLDetails />}
                   />
                   <Route path="ll-pipeline" element={<LLPipeline />} />
+                  <Route path="ll-pipeline-operations" element={<LLPipelineOperations />} />
                   <Route path="dl-test-slots" element={<DLTestSlots />} />
                   <Route path="dl-test-dates" element={<DLTestDates />} />
                   <Route path="learner-details" element={<LearnerDetails />} />

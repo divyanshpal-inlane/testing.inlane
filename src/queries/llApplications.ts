@@ -32,6 +32,14 @@ export interface LLApplication {
   learner_id: string;
   status: string;
   services: string[];
+  service_required: string | null;
+  vehicle_type: string | null;
+  other_service_details: string | null;
+  customer_confirmed_at: string | null;
+  customer_confirmation_version: string | null;
+  lifecycle_state: "active" | "on_hold" | "cx_dropped_off" | "refunded" | "closed_lost" | "cancelled";
+  do_not_contact: boolean;
+  contact_suppression_reason: string | null;
   ll_type: "with_classes" | "direct_dl" | null;
   application_number: string | null;
   application_date: string | null;

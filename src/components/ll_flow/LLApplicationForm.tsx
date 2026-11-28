@@ -45,6 +45,7 @@ export default function LLApplicationForm({ onDone }: { onDone?: () => void }) {
   const { data: mine, isLoading } = useMyLLApplication(learner?.id);
   const submitMutation = useSubmitLLApplication();
   const [submitted, setSubmitted] = useState(false);
+  const [confirmations, setConfirmations] = useState<Record<string, boolean>>({});
 
   const [answers, setAnswers] = useState<Record<string, string>>({});
   /** Keyed by `${docType}:${slot}` */
@@ -142,6 +143,22 @@ export default function LLApplicationForm({ onDone }: { onDone?: () => void }) {
   };
 
   const handleSubmit = () => {
+    const confirmationKeys = [
+      "photo_original",
+      "signature_original",
+      "age_proof_checked",
+      "address_proof_checked",
+      "information_correct",
+    ];
+    if (!confirmationKeys.every((key) => confirmations[key])) {
+      toast({
+        title: "Please confirm your details",
+        description: "All five confirmations are required before submission.",
+        variant: "destructive",
+      });
+      return;
+    }
+
     const missing: string[] = [];
     for (const f of LL_FORM_FIELDS)
       if (f.required && !answers[f.key]?.trim()) missing.push(f.label);
@@ -195,6 +212,7 @@ export default function LLApplicationForm({ onDone }: { onDone?: () => void }) {
         learnerName: learner.name,
         formData: answers,
         uploads,
+        customerConfirmationVersion: "ll-doc-confirmation-v1",
       },
       {
         onSuccess: () => setSubmitted(true),
@@ -385,6 +403,35 @@ export default function LLApplicationForm({ onDone }: { onDone?: () => void }) {
         </CardContent>
       </Card>
 
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-lg">Please review and confirm</CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <p className="text-sm text-gray-600">
+            Requirements can vary by RTO. Please check the applicable
+            requirements before submitting.
+          </p>
+          {[
+            ["photo_original", "My photograph is original, not AI-generated or digitally altered, and has a white background."],
+            ["signature_original", "I uploaded my original signature; I understand I must sign physically again at the RTO during the DL test."],
+            ["age_proof_checked", "I checked my age proof. Passport is preferred; alternatives may depend on applicable RTO requirements."],
+            ["address_proof_checked", "My address matches my current residence and proof document. If I lack valid current-address proof, I may request help with an affidavit and current electricity bill, subject to RTO requirements."],
+            ["information_correct", "All information and documents I submitted are correct to the best of my knowledge."],
+          ].map(([key, label]) => (
+            <label key={key} className="flex cursor-pointer items-start gap-2 text-sm">
+              <input
+                type="checkbox"
+                checked={!!confirmations[key]}
+                onChange={(e) => setConfirmations((v) => ({ ...v, [key]: e.target.checked }))}
+                className="mt-1"
+              />
+              <span>{label}</span>
+            </label>
+          ))}
+        </CardContent>
+      </Card>
+
       {application && !isResubmission && application.form_submitted_at && (
         <p className="text-center text-xs text-gray-500">
           Current status: {llStageLabel(application.status)}
@@ -405,7 +452,7 @@ export default function LLApplicationForm({ onDone }: { onDone?: () => void }) {
           ) : isResubmission ? (
             "Resubmit Application"
           ) : (
-            "Submit Application"
+            "YES, I CONFIRM — Submit Application"
           )}
         </Button>
       </div>

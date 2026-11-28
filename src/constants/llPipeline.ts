@@ -1256,7 +1256,7 @@ export const LL_DOC_TYPES: LLDocTypeDef[] = [
     label: "Passport-size Photo",
     required: true,
     subtypes: [],
-    hint: "Clear, recent photo with a plain background",
+    hint: "Use a clean, professional photo with a white background. AI-generated or digitally manipulated photos are not accepted.",
   },
   {
     key: "signature",
@@ -1270,12 +1270,12 @@ export const LL_DOC_TYPES: LLDocTypeDef[] = [
     label: "Age Proof",
     required: true,
     subtypes: [
-      { key: "voter_id", label: "Voter ID" },
       { key: "passport", label: "Passport" },
-      { key: "birth_certificate", label: "Birth Certificate" },
+      { key: "voter_id", label: "Voter ID (if passport unavailable; subject to RTO rules)" },
       { key: "tenth_marksheet", label: "10th Marksheet" },
       { key: "lic_policy", label: "LIC Insurance Policy" },
     ],
+    hint: "Passport is preferred. Alternatives are subject to applicable RTO requirements.",
   },
   {
     key: "address_proof",
@@ -1320,7 +1320,7 @@ export const LL_DOC_TYPES: LLDocTypeDef[] = [
       { key: "front", label: "Front" },
       { key: "back", label: "Back" },
     ],
-    hint: "Upload both the front and back of your ID",
+    hint: "Upload both the front and back of your ID. Address details must match your current residence and proof. If you lack valid current-address proof, ask the Lane team about an affidavit and current electricity bill, subject to RTO rules.",
   },
 ];
 

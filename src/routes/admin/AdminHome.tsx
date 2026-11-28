@@ -120,6 +120,13 @@ const featureConfig: Partial<
     link: "/admin/ll-pipeline",
     color: "text-cyan-600",
   },
+  ll_pipeline_operations: {
+    title: "LL/DL Operations",
+    description: "Daily pipeline view, follow-up tasks, meetings and alerts",
+    icon: ClipboardList,
+    link: "/admin/ll-pipeline-operations",
+    color: "text-indigo-600",
+  },
   post_ll_applications: {
     title: "Post-LL Applications",
     description: "Process and update driver's license applications",
