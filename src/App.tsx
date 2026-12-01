@@ -98,10 +98,12 @@ import StartLesson from "@/routes/startLesson";
 import BugReportsManagement from "./routes/admin/BugReportsManagement";
 import CarCommerceLeads from "./routes/admin/CarCommerceLeads";
 import ControlTower from "./routes/admin/ControlTower";
+import DisputeResolutionViewer from "./routes/admin/DisputeResolutionViewer";
 import FeedbackManagement from "./routes/admin/FeedbackManagement";
 import InstructorLessonLog from "./routes/admin/InstructorLessonLog";
 import InstructorPerformance from "./routes/admin/InstructorPerformance";
 import LeaveManagement from "./routes/admin/LeaveManagement";
+import LessonHistory from "./routes/admin/LessonHistory";
 import NoShowManagement from "./routes/admin/NoShowManagement";
 import NotificationManagement from "./routes/admin/NotificationManagement";
 import PaymentTracker from "./routes/admin/PaymentTracker";
@@ -484,6 +486,15 @@ export default function App() {
                     element={<InstructorPerformance />}
                   />
                   <Route path="control-tower" element={<ControlTower />} />
+                  <Route
+                    path="booking-audit-trail"
+                    element={<LessonHistory />}
+                  />
+                  <Route path="lesson-history" element={<LessonHistory />} />
+                  <Route
+                    path="dispute-resolution"
+                    element={<DisputeResolutionViewer />}
+                  />
                   <Route
                     path="lesson-alerts"
                     element={<LessonAlertDashboard />}
