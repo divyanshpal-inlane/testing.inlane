@@ -1,12 +1,7 @@
--- Phase 1 (REVISED): Instructor Availability Block History & Block ID Management
--- Updated per Team Lead directive: actor_id standardized to auth.users(id) (auth.uid()),
--- matching Trainer Coverage and Phase 2.
---
--- Components:
--- 1. Ensure stable UUID for all JSONB availability blocks in Instructor.unavailability
--- 2. Create public.instructor_availability_audit_log with actor_id UUID -> auth.users(id)
--- 3. Create record_availability_block_change RPC (p_actor_id UUID DEFAULT auth.uid())
--- 4. Create vw_instructor_availability_history view & point-in-time reconstruction helper
+-- Phase 1: Instructor Availability Block History & Block ID Management
+-- Aligned with Phase 0 (booking_audit_phase_0.sql): reuses phase0_write_actor()
+-- for actor_id, actor_name, actor_role, and page/app source attribution.
+-- Safe & additive: preserves all existing Instructor data and unavailability blocks.
 
 BEGIN;
 SET LOCAL lock_timeout = '5s';
@@ -21,13 +16,15 @@ BEGIN
   END IF;
 
   IF NOT EXISTS (
-    SELECT 1 FROM information_schema.columns 
-    WHERE table_schema='public' AND table_name='Instructor' AND column_name='unavailability'
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public' AND table_name = 'Instructor' AND column_name = 'unavailability'
   ) THEN
     RAISE EXCEPTION 'Instructor.unavailability JSONB column does not exist';
   END IF;
 
-  RAISE NOTICE 'Preflight: Instructor table with unavailability JSONB exists';
+  IF to_regprocedure('public.phase0_write_actor()') IS NULL THEN
+    RAISE EXCEPTION 'Required helper public.phase0_write_actor() is missing. Apply booking_audit_phase_0.sql first.';
+  END IF;
 END;
 $$;
 
@@ -35,47 +32,49 @@ $$;
 -- 1. BLOCK ID ENFORCEMENT & BACKFILL (Instructor.unavailability JSONB)
 -- ============================================================================
 CREATE OR REPLACE FUNCTION public.fn_ensure_unavailability_block_ids()
-RETURNS TRIGGER AS $$
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SET search_path = public, pg_temp AS $$
 BEGIN
-    IF NEW.unavailability IS NOT NULL AND jsonb_typeof(NEW.unavailability) = 'array' THEN
-        NEW.unavailability := (
-            SELECT COALESCE(
-                jsonb_agg(
-                    CASE 
-                        WHEN elem ? 'id' AND elem->>'id' IS NOT NULL AND elem->>'id' <> '' THEN elem
-                        ELSE jsonb_build_object('id', gen_random_uuid()) || elem
-                    END
-                ),
-                '[]'::jsonb
-            )
-            FROM jsonb_array_elements(NEW.unavailability) AS elem
-        );
-    END IF;
-    RETURN NEW;
+  IF NEW.unavailability IS NOT NULL AND jsonb_typeof(NEW.unavailability) = 'array' THEN
+    NEW.unavailability := (
+      SELECT COALESCE(
+        jsonb_agg(
+          CASE
+            WHEN elem ? 'id' AND NULLIF(elem->>'id', '') IS NOT NULL THEN elem
+            ELSE jsonb_build_object('id', gen_random_uuid()) || elem
+          END
+        ),
+        '[]'::jsonb
+      )
+      FROM jsonb_array_elements(NEW.unavailability) AS elem
+    );
+  END IF;
+  RETURN NEW;
 END;
-$$ LANGUAGE plpgsql;
+$$;
 
 DROP TRIGGER IF EXISTS trg_ensure_unavailability_block_ids ON public."Instructor";
 CREATE TRIGGER trg_ensure_unavailability_block_ids
-BEFORE INSERT OR UPDATE OF unavailability ON public."Instructor"
-FOR EACH ROW
-EXECUTE FUNCTION public.fn_ensure_unavailability_block_ids();
+  BEFORE INSERT OR UPDATE OF unavailability ON public."Instructor"
+  FOR EACH ROW
+  EXECUTE FUNCTION public.fn_ensure_unavailability_block_ids();
 
 -- Idempotent backfill of existing blocks lacking an 'id'
 UPDATE public."Instructor"
 SET unavailability = (
-    SELECT COALESCE(
-        jsonb_agg(
-            CASE 
-                WHEN elem ? 'id' AND elem->>'id' IS NOT NULL AND elem->>'id' <> '' THEN elem
-                ELSE jsonb_build_object('id', gen_random_uuid()) || elem
-            END
-        ),
-        '[]'::jsonb
-    )
-    FROM jsonb_array_elements(unavailability) AS elem
+  SELECT COALESCE(
+    jsonb_agg(
+      CASE
+        WHEN elem ? 'id' AND NULLIF(elem->>'id', '') IS NOT NULL THEN elem
+        ELSE jsonb_build_object('id', gen_random_uuid()) || elem
+      END
+    ),
+    '[]'::jsonb
+  )
+  FROM jsonb_array_elements(unavailability) AS elem
 )
-WHERE unavailability IS NOT NULL 
+WHERE unavailability IS NOT NULL
   AND jsonb_typeof(unavailability) = 'array'
   AND jsonb_array_length(unavailability) > 0
   AND EXISTS (
@@ -84,9 +83,8 @@ WHERE unavailability IS NOT NULL
   );
 
 -- ============================================================================
--- 2. CREATE instructor_availability_audit_log TABLE
+-- 2. CREATE / ALIGN instructor_availability_audit_log TABLE
 -- ============================================================================
--- If table already existed with TEXT actor_id, migrate it cleanly to UUID
 CREATE TABLE IF NOT EXISTS public.instructor_availability_audit_log (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   instructor_id UUID NOT NULL,
@@ -95,135 +93,70 @@ CREATE TABLE IF NOT EXISTS public.instructor_availability_audit_log (
   old_data JSONB,
   new_data JSONB,
   actor_id UUID REFERENCES auth.users(id) ON DELETE SET NULL,
+  actor_name TEXT,
+  actor_role TEXT,
   source TEXT,
   reason TEXT,
   request_id TEXT,
-  changed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  instructor_snapshot JSONB,
+  changed_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
   CONSTRAINT instructor_availability_audit_log_instructor_id_fkey
     FOREIGN KEY (instructor_id) REFERENCES public."Instructor"(id_instructor)
     ON DELETE RESTRICT
 );
 
--- Ensure actor_id column has FK to auth.users if table already existed
+-- Clean up unreferenced/unsafe draft views & RPCs if present from earlier drafts
+DROP VIEW IF EXISTS public.vw_instructor_availability_history;
+DROP FUNCTION IF EXISTS public.get_availability_at_date(UUID, DATE);
+DROP FUNCTION IF EXISTS public.record_availability_block_change(UUID, TEXT, TEXT, JSONB, JSONB, UUID, TEXT, TEXT, TEXT);
+DROP FUNCTION IF EXISTS public.record_availability_block_change(UUID, TEXT, TEXT, JSONB, JSONB, TEXT, TEXT, TEXT, TEXT);
+
+-- Reconcile existing table if created by an earlier draft
+ALTER TABLE public.instructor_availability_audit_log
+  ADD COLUMN IF NOT EXISTS actor_name TEXT,
+  ADD COLUMN IF NOT EXISTS actor_role TEXT;
+
 DO $$
 BEGIN
   IF EXISTS (
     SELECT 1 FROM information_schema.columns
-    WHERE table_schema='public' AND table_name='instructor_availability_audit_log'
-      AND column_name='actor_id' AND data_type='text'
+    WHERE table_schema = 'public' AND table_name = 'instructor_availability_audit_log'
+      AND column_name = 'actor_id' AND data_type = 'text'
   ) THEN
-    -- Drop dependent view first so column type can be altered
-    DROP VIEW IF EXISTS public.vw_instructor_availability_history;
-
-    ALTER TABLE public.instructor_availability_audit_log 
+    ALTER TABLE public.instructor_availability_audit_log
       ALTER COLUMN actor_id TYPE UUID USING (
-        CASE 
-          WHEN actor_id ~ '^[0-9a-fA-F-]{36}$' THEN actor_id::uuid 
-          ELSE NULL 
+        CASE
+          WHEN actor_id ~ '^[0-9a-fA-F-]{36}$' THEN actor_id::uuid
+          ELSE NULL
         END
       );
-    ALTER TABLE public.instructor_availability_audit_log
-      ADD CONSTRAINT instructor_availability_audit_log_actor_id_fkey
-      FOREIGN KEY (actor_id) REFERENCES auth.users(id) ON DELETE SET NULL;
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_constraint
+      WHERE conrelid = 'public.instructor_availability_audit_log'::regclass
+        AND conname = 'instructor_availability_audit_log_actor_id_fkey'
+    ) THEN
+      ALTER TABLE public.instructor_availability_audit_log
+        ADD CONSTRAINT instructor_availability_audit_log_actor_id_fkey
+        FOREIGN KEY (actor_id) REFERENCES auth.users(id) ON DELETE SET NULL;
+    END IF;
   END IF;
 END;
 $$;
 
-COMMENT ON TABLE public.instructor_availability_audit_log IS
-  'Immutable audit log of all changes to instructor availability blocks.
-   actor_id references auth.users(id) (auth.uid()), aligned with Trainer Coverage.';
+-- Indexes for Phase 3 reconstruction & Phase 4 history queries
+CREATE INDEX IF NOT EXISTS idx_instructor_availability_audit_log_instructor_block
+  ON public.instructor_availability_audit_log(instructor_id, availability_block_id, changed_at DESC, id DESC);
 
--- Indexes
-CREATE INDEX IF NOT EXISTS idx_instructor_availability_audit_log_instructor_id
-  ON public.instructor_availability_audit_log(instructor_id);
-
-CREATE INDEX IF NOT EXISTS idx_instructor_availability_audit_log_block_id
-  ON public.instructor_availability_audit_log(availability_block_id);
+CREATE INDEX IF NOT EXISTS idx_instructor_availability_audit_log_instructor_changed
+  ON public.instructor_availability_audit_log(instructor_id, changed_at DESC);
 
 CREATE INDEX IF NOT EXISTS idx_instructor_availability_audit_log_changed_at
   ON public.instructor_availability_audit_log(changed_at DESC);
 
-CREATE INDEX IF NOT EXISTS idx_instructor_availability_audit_log_actor_id
-  ON public.instructor_availability_audit_log(actor_id)
-  WHERE actor_id IS NOT NULL;
-
-CREATE INDEX IF NOT EXISTS idx_instructor_availability_audit_log_instructor_block
-  ON public.instructor_availability_audit_log(instructor_id, availability_block_id, changed_at DESC);
-
 -- ============================================================================
--- 3. AUDIT FUNCTION: record_availability_block_change()
--- ============================================================================
--- Drop legacy TEXT-signature version if present
-DROP FUNCTION IF EXISTS public.record_availability_block_change(UUID, TEXT, TEXT, JSONB, JSONB, TEXT, TEXT, TEXT, TEXT);
-
-CREATE OR REPLACE FUNCTION public.record_availability_block_change(
-  p_instructor_id UUID,
-  p_availability_block_id TEXT,
-  p_action TEXT,
-  p_old_data JSONB DEFAULT NULL,
-  p_new_data JSONB DEFAULT NULL,
-  p_actor_id UUID DEFAULT auth.uid(),
-  p_source TEXT DEFAULT 'ops_console',
-  p_reason TEXT DEFAULT NULL,
-  p_request_id TEXT DEFAULT NULL
-)
-RETURNS UUID AS $$
-DECLARE
-  v_audit_id UUID;
-  v_instructor_snapshot JSONB;
-BEGIN
-  IF p_action NOT IN ('create', 'update', 'delete') THEN
-    RAISE EXCEPTION 'Invalid action: %. Must be one of: create, update, delete', p_action;
-  END IF;
-
-  IF p_availability_block_id IS NULL OR p_availability_block_id = '' THEN
-    RAISE EXCEPTION 'availability_block_id cannot be empty';
-  END IF;
-
-  SELECT to_jsonb(i.*) INTO v_instructor_snapshot
-  FROM public."Instructor" i
-  WHERE i.id_instructor = p_instructor_id;
-
-  IF v_instructor_snapshot IS NULL THEN
-    RAISE EXCEPTION 'Instructor % not found', p_instructor_id;
-  END IF;
-
-  INSERT INTO public.instructor_availability_audit_log (
-    instructor_id,
-    availability_block_id,
-    action,
-    old_data,
-    new_data,
-    actor_id,
-    source,
-    reason,
-    request_id,
-    instructor_snapshot,
-    changed_at
-  ) VALUES (
-    p_instructor_id,
-    p_availability_block_id,
-    p_action,
-    p_old_data,
-    p_new_data,
-    p_actor_id,
-    p_source,
-    p_reason,
-    p_request_id,
-    v_instructor_snapshot,
-    now()
-  ) RETURNING id INTO v_audit_id;
-
-  RETURN v_audit_id;
-END;
-$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp;
-
--- ============================================================================
--- 3B. AUTOMATIC AUDIT TRIGGER & IDEMPOTENT BASELINE FOR Instructor.unavailability
+-- 3. IDEMPOTENT BASELINE & AUTOMATIC AUDIT TRIGGER
 -- ============================================================================
 -- Baseline existing active blocks (no actor inferred) so Phase 3 knows about
--- pre-existing recurring/range grey blocks from audit activation onward.
+-- pre-existing recurring/range blocks from audit activation onward.
 INSERT INTO public.instructor_availability_audit_log (
   instructor_id,
   availability_block_id,
@@ -231,9 +164,10 @@ INSERT INTO public.instructor_availability_audit_log (
   old_data,
   new_data,
   actor_id,
+  actor_name,
+  actor_role,
   source,
   reason,
-  instructor_snapshot,
   changed_at
 )
 SELECT
@@ -243,10 +177,11 @@ SELECT
   NULL,
   elem,
   NULL,
+  NULL,
+  NULL,
   'legacy_baseline',
   elem->>'reason',
-  to_jsonb(i.*),
-  now()
+  clock_timestamp()
 FROM public."Instructor" i
 CROSS JOIN LATERAL jsonb_array_elements(i.unavailability) AS elem
 WHERE i.unavailability IS NOT NULL
@@ -266,34 +201,26 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public, pg_temp AS $$
 DECLARE
-  audit_ctx jsonb := NULLIF(current_setting('phase0.audit_context', true), '')::jsonb;
-  v_actor uuid := auth.uid();
-  v_source text := 'unknown';
-  v_old_arr jsonb := CASE WHEN TG_OP = 'UPDATE' AND OLD.unavailability IS NOT NULL AND jsonb_typeof(OLD.unavailability) = 'array' THEN OLD.unavailability ELSE '[]'::jsonb END;
-  v_new_arr jsonb := CASE WHEN NEW.unavailability IS NOT NULL AND jsonb_typeof(NEW.unavailability) = 'array' THEN NEW.unavailability ELSE '[]'::jsonb END;
-  v_snapshot jsonb := to_jsonb(NEW.*);
+  attribution jsonb := public.phase0_write_actor();
+  v_actor uuid := (attribution->>'actor_id')::uuid;
+  v_actor_name text := attribution->>'actor_name';
+  v_actor_role text := attribution->>'actor_role';
+  v_source text := attribution->>'source';
+  v_old_arr jsonb := CASE
+    WHEN TG_OP = 'UPDATE' AND OLD.unavailability IS NOT NULL AND jsonb_typeof(OLD.unavailability) = 'array'
+    THEN OLD.unavailability
+    ELSE '[]'::jsonb
+  END;
+  v_new_arr jsonb := CASE
+    WHEN NEW.unavailability IS NOT NULL AND jsonb_typeof(NEW.unavailability) = 'array'
+    THEN NEW.unavailability
+    ELSE '[]'::jsonb
+  END;
 BEGIN
-  IF auth.role() = 'service_role'
-     OR (auth.role() IS NULL AND session_user IN ('postgres', 'supabase_admin')) THEN
-    v_actor := COALESCE(v_actor, NULLIF(audit_ctx->>'actor_id', '')::uuid);
-    v_source := COALESCE(NULLIF(btrim(audit_ctx->>'source'), ''), 'system');
-  ELSIF v_actor IS NOT NULL THEN
-    IF to_regprocedure('public.is_admin_or_team_member()') IS NOT NULL
-       AND public.is_admin_or_team_member() THEN
-      v_source := 'ops_console';
-    ELSE
-      v_source := 'instructor_app';
-    END IF;
-  END IF;
-
-  IF v_actor IS NOT NULL AND NOT EXISTS (SELECT 1 FROM auth.users WHERE id = v_actor) THEN
-    v_actor := NULL;
-  END IF;
-
   -- Log created blocks (present in NEW, not in OLD)
   INSERT INTO public.instructor_availability_audit_log (
     instructor_id, availability_block_id, action, old_data, new_data,
-    actor_id, source, reason, instructor_snapshot, changed_at
+    actor_id, actor_name, actor_role, source, reason, changed_at
   )
   SELECT
     NEW.id_instructor,
@@ -302,9 +229,10 @@ BEGIN
     NULL,
     n.elem,
     v_actor,
+    v_actor_name,
+    v_actor_role,
     v_source,
     n.elem->>'reason',
-    v_snapshot,
     clock_timestamp()
   FROM jsonb_array_elements(v_new_arr) AS n(elem)
   WHERE NULLIF(n.elem->>'id', '') IS NOT NULL
@@ -317,7 +245,7 @@ BEGIN
     -- Log modified blocks (same id, payload changed)
     INSERT INTO public.instructor_availability_audit_log (
       instructor_id, availability_block_id, action, old_data, new_data,
-      actor_id, source, reason, instructor_snapshot, changed_at
+      actor_id, actor_name, actor_role, source, reason, changed_at
     )
     SELECT
       NEW.id_instructor,
@@ -326,9 +254,10 @@ BEGIN
       o.elem,
       n.elem,
       v_actor,
+      v_actor_name,
+      v_actor_role,
       v_source,
       n.elem->>'reason',
-      v_snapshot,
       clock_timestamp()
     FROM jsonb_array_elements(v_new_arr) AS n(elem)
     JOIN jsonb_array_elements(v_old_arr) AS o(elem)
@@ -339,7 +268,7 @@ BEGIN
     -- Log deleted blocks (present in OLD, removed in NEW)
     INSERT INTO public.instructor_availability_audit_log (
       instructor_id, availability_block_id, action, old_data, new_data,
-      actor_id, source, reason, instructor_snapshot, changed_at
+      actor_id, actor_name, actor_role, source, reason, changed_at
     )
     SELECT
       NEW.id_instructor,
@@ -348,9 +277,10 @@ BEGIN
       o.elem,
       NULL,
       v_actor,
+      v_actor_name,
+      v_actor_role,
       v_source,
       o.elem->>'reason',
-      v_snapshot,
       clock_timestamp()
     FROM jsonb_array_elements(v_old_arr) AS o(elem)
     WHERE NOT EXISTS (
@@ -365,92 +295,23 @@ $$;
 
 DROP TRIGGER IF EXISTS trg_audit_instructor_unavailability ON public."Instructor";
 CREATE TRIGGER trg_audit_instructor_unavailability
-AFTER INSERT OR UPDATE OF unavailability ON public."Instructor"
-FOR EACH ROW
-EXECUTE FUNCTION public.phase1_audit_instructor_unavailability();
+  AFTER INSERT OR UPDATE OF unavailability ON public."Instructor"
+  FOR EACH ROW
+  EXECUTE FUNCTION public.phase1_audit_instructor_unavailability();
 
 -- ============================================================================
--- 4. VIEW: vw_instructor_availability_history
--- ============================================================================
-CREATE OR REPLACE VIEW public.vw_instructor_availability_history AS
-SELECT
-  audit.id AS audit_id,
-  audit.instructor_id,
-  audit.availability_block_id,
-  audit.action,
-  audit.old_data,
-  audit.new_data,
-  audit.actor_id,
-  audit.source,
-  audit.reason,
-  audit.changed_at,
-  CASE
-    WHEN audit.action = 'delete' THEN FALSE
-    ELSE TRUE
-  END AS currently_active,
-  COALESCE(audit.new_data, audit.old_data) AS current_state
-FROM public.instructor_availability_audit_log audit
-ORDER BY audit.instructor_id, audit.availability_block_id, audit.changed_at DESC;
-
--- ============================================================================
--- 5. FUNCTION: get_availability_at_date
--- ============================================================================
--- Drop existing function to allow changing return row types cleanly
-DROP FUNCTION IF EXISTS public.get_availability_at_date(UUID, DATE);
-
-CREATE OR REPLACE FUNCTION public.get_availability_at_date(
-  p_instructor_id UUID,
-  p_date_point DATE
-)
-RETURNS TABLE (
-  availability_block_id TEXT,
-  date TEXT,
-  start_time TEXT,
-  end_time TEXT,
-  type TEXT,
-  action_at TIMESTAMPTZ,
-  actor_id UUID,
-  action TEXT
-) AS $$
-BEGIN
-  RETURN QUERY
-  WITH ranked_events AS (
-    SELECT
-      l.availability_block_id,
-      l.new_data,
-      l.action,
-      l.changed_at,
-      l.actor_id,
-      ROW_NUMBER() OVER (
-        PARTITION BY l.availability_block_id
-        ORDER BY l.changed_at DESC, l.id DESC
-      ) AS rn
-    FROM public.instructor_availability_audit_log l
-    WHERE l.instructor_id = p_instructor_id
-      AND l.changed_at <= p_date_point::timestamptz + interval '1 day'
-  )
-  SELECT
-    r.availability_block_id,
-    r.new_data->>'date' AS date,
-    r.new_data->>'start_time' AS start_time,
-    r.new_data->>'end_time' AS end_time,
-    r.new_data->>'type' AS type,
-    r.changed_at AS action_at,
-    r.actor_id,
-    r.action
-  FROM ranked_events r
-  WHERE r.rn = 1 AND r.action <> 'delete';
-END;
-$$ LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = public, pg_temp;
-
--- ============================================================================
--- 6. ROW LEVEL SECURITY & PERMISSIONS
+-- 4. ROW LEVEL SECURITY & PERMISSIONS
 -- ============================================================================
 ALTER TABLE public.instructor_availability_audit_log ENABLE ROW LEVEL SECURITY;
+
+REVOKE INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER
+  ON public.instructor_availability_audit_log FROM PUBLIC, anon, authenticated, service_role;
+GRANT SELECT ON public.instructor_availability_audit_log TO authenticated, service_role;
 
 DO $$
 BEGIN
   DROP POLICY IF EXISTS instructor_availability_audit_read ON public.instructor_availability_audit_log;
+  DROP POLICY IF EXISTS instructor_availability_audit_service_role ON public.instructor_availability_audit_log;
   IF to_regprocedure('public.is_admin_or_team_member()') IS NOT NULL THEN
     EXECUTE 'CREATE POLICY instructor_availability_audit_read ON public.instructor_availability_audit_log FOR SELECT TO authenticated USING (public.is_admin_or_team_member())';
   ELSE
@@ -459,13 +320,8 @@ BEGIN
 END;
 $$;
 
-DROP POLICY IF EXISTS instructor_availability_audit_service_role ON public.instructor_availability_audit_log;
-CREATE POLICY instructor_availability_audit_service_role
-  ON public.instructor_availability_audit_log FOR ALL TO service_role USING (true) WITH CHECK (true);
-
-GRANT SELECT ON public.instructor_availability_audit_log TO authenticated;
-GRANT ALL ON public.instructor_availability_audit_log TO service_role;
-GRANT EXECUTE ON FUNCTION public.record_availability_block_change TO authenticated, service_role;
-GRANT EXECUTE ON FUNCTION public.get_availability_at_date TO authenticated, service_role;
+REVOKE ALL ON FUNCTION public.fn_ensure_unavailability_block_ids(),
+  public.phase1_audit_instructor_unavailability()
+  FROM PUBLIC, anon, authenticated, service_role;
 
 COMMIT;

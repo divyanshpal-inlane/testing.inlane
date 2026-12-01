@@ -523,17 +523,12 @@ export default function AdminHome() {
   const visibleFeatures = allowedFeatures.filter((f) => matchesQuery(f.title));
   const showAdminMgmt = matchesQuery("Admin Management");
   const showUserMgmt = matchesQuery("User Management");
-  const canAccessDisputeResolution = !!(
-    currentAdmin?.is_admin ||
-    currentAdmin?.is_super_admin ||
-    userPermissions.includes("schedule_management") ||
-    userPermissions.includes("ops_control_tower")
-  );
+  // PRD: Lesson History is available to everyone admitted to the Ops app.
   const showDisputeResolution =
-    canAccessDisputeResolution &&
-    (matchesQuery("Booking Audit & Dispute Resolution") ||
-      matchesQuery("Dispute Resolution") ||
-      matchesQuery("Audit"));
+    matchesQuery("Lesson History") ||
+    matchesQuery("Booking Audit & Dispute Resolution") ||
+    matchesQuery("Dispute Resolution") ||
+    matchesQuery("Audit");
   // "Escalate an Issue" is for every logged-in user, no permission needed.
   const showReportIssue = matchesQuery("Escalate an Issue");
   const showChangePassword = matchesQuery("Change Password");
@@ -745,19 +740,17 @@ export default function AdminHome() {
                       <ShieldCheck size={24} />
                     </div>
                     <div>
-                      <CardTitle className="text-xl">
-                        Booking Audit & Dispute Resolution
-                      </CardTitle>
+                      <CardTitle className="text-xl">Lesson History</CardTitle>
                       <CardDescription className="mt-1">
-                        Investigate booking actor identity, calendar snapshots,
-                        and detect scheduling conflicts
+                        Explore lessons, booking changes, actor identity, and
+                        past calendars.
                       </CardDescription>
                     </div>
                   </div>
                 </CardHeader>
                 <CardContent>
                   <Button className="w-full" variant="ghost">
-                    Access Dispute Resolution
+                    Open Lesson History
                   </Button>
                 </CardContent>
               </Link>

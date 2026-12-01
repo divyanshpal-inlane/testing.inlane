@@ -513,7 +513,7 @@ export default function ControlTower() {
               className="gap-2 border-indigo-200 text-indigo-700 hover:bg-indigo-50"
             >
               <History className="h-4 w-4 text-indigo-600" />
-              Dispute Resolution & Audit
+              Lesson History
             </Button>
           </Link>
         </div>

@@ -101,6 +101,7 @@ import FeedbackManagement from "./routes/admin/FeedbackManagement";
 import InstructorLessonLog from "./routes/admin/InstructorLessonLog";
 import InstructorPerformance from "./routes/admin/InstructorPerformance";
 import LeaveManagement from "./routes/admin/LeaveManagement";
+import LessonHistory from "./routes/admin/LessonHistory";
 import NoShowManagement from "./routes/admin/NoShowManagement";
 import NotificationManagement from "./routes/admin/NotificationManagement";
 import PaymentTracker from "./routes/admin/PaymentTracker";
@@ -483,8 +484,9 @@ export default function App() {
                   <Route path="control-tower" element={<ControlTower />} />
                   <Route
                     path="booking-audit-trail"
-                    element={<DisputeResolutionViewer />}
+                    element={<LessonHistory />}
                   />
+                  <Route path="lesson-history" element={<LessonHistory />} />
                   <Route
                     path="dispute-resolution"
                     element={<DisputeResolutionViewer />}
