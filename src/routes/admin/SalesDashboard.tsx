@@ -477,7 +477,7 @@ const TT_HOURS = Array.from({ length: 18 }, (_, i) => i + 5);
 // mapped through the SlotInfo states this dashboard produces.
 function ttBlockClass(kind: SlotInfo["kind"], statusLabel: string): string {
   if (kind === "unassigned") {
-    return "border-amber-700 bg-amber-400 text-amber-950";
+    return "border-teal-700 bg-teal-400 text-teal-950";
   }
   if (kind === "tentative") {
     return "border-amber-600 bg-amber-400 text-amber-950";

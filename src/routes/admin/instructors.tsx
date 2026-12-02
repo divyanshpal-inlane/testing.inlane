@@ -6468,8 +6468,8 @@ export const InstructorSchedulePage = () => {
     }
     if (status === "unassigned") {
       return {
-        block: "border-amber-700 bg-amber-400 text-amber-950",
-        card: "border-amber-200 bg-amber-50/30",
+        block: "border-teal-700 bg-teal-400 text-teal-950",
+        card: "border-teal-200 bg-teal-50/30",
       };
     }
     if (status === "ongoing") {
@@ -7130,8 +7130,8 @@ export const InstructorSchedulePage = () => {
                             </div>
                           )}
                           {schedule.status?.toLowerCase() === "unassigned" && (
-                            <div className="rounded-lg border border-dashed border-amber-200 bg-amber-50/50 p-2.5 text-[11px] text-amber-900">
-                              <p className="mb-1 text-[9px] font-bold uppercase tracking-wider text-amber-700">
+                            <div className="rounded-lg border border-dashed border-teal-200 bg-teal-50/50 p-2.5 text-[11px] text-teal-900">
+                              <p className="mb-1 text-[9px] font-bold uppercase tracking-wider text-teal-700">
                                 Unassigned · slot available
                               </p>
                               <span className="block italic leading-relaxed">
