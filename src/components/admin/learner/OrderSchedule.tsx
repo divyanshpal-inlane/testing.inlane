@@ -14,7 +14,7 @@ const TONE_CLASS: Record<SlotTone, string> = {
   booked: "bg-blue-100 text-blue-800",
   completed: "bg-green-100 text-green-800",
   paused: "bg-slate-200 text-slate-700",
-  unassigned: "bg-amber-200 text-amber-900",
+  unassigned: "bg-teal-200 text-teal-900",
   other: "bg-muted text-muted-foreground",
 };
 

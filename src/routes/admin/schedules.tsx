@@ -3604,7 +3604,7 @@ export const LearnerSchedulesManager = ({
                       schedule.status === "paused"
                         ? "border-rose-300 bg-rose-50 hover:bg-rose-100"
                         : schedule.status === "unassigned"
-                          ? "border-amber-300 bg-amber-50 hover:bg-amber-100"
+                          ? "border-teal-300 bg-teal-50 hover:bg-teal-100"
                           : "hover:bg-gray-50"
                     }`}
                   >
@@ -3642,14 +3642,14 @@ export const LearnerSchedulesManager = ({
                           </span>
                         )}
                         {schedule.status === "unassigned" && (
-                          <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold normal-case text-amber-800">
+                          <span className="rounded bg-teal-100 px-1.5 py-0.5 text-[10px] font-semibold normal-case text-teal-800">
                             Unassigned · slot available
                           </span>
                         )}
                       </div>
                       {schedule.status === "unassigned" &&
                         (schedule.pause_notes || schedule.pause_reason) && (
-                          <div className="text-xs text-amber-900">
+                          <div className="text-xs text-teal-900">
                             Reason:{" "}
                             {schedule.pause_reason === "payment"
                               ? "Due to Payment"
