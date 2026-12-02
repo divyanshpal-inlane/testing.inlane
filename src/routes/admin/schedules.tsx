@@ -67,6 +67,7 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useToast } from "@/components/ui/use-toast";
 import { COURSES_DATA, demoLessonOffsetFor } from "@/constants/courses";
+import { NON_OCCUPYING_SCHEDULE_STATUSES } from "@/constants/scheduleStatus";
 import { uniqueAdminLearners } from "@/lib/admin-learner-list";
 import { fetchAdminSchedules } from "@/lib/admin-schedules";
 import { sendMultiEventCalendarInvite } from "@/lib/calendarUtils";
@@ -3332,7 +3333,11 @@ export const LearnerSchedulesManager = ({
             )
             .eq("instructor_id", instructorId)
             .in("date", Array.from(dates))
-            .neq("status", "paused")
+            .not(
+              "status",
+              "in",
+              `(${NON_OCCUPYING_SCHEDULE_STATUSES.join(",")})`,
+            )
             .not("isTentative", "eq", true),
         ),
       );
