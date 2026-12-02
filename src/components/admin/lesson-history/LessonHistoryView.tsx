@@ -6,10 +6,11 @@ import {
   ChevronDown,
   ChevronRight,
   History,
+  RefreshCw,
   Search,
   SlidersHorizontal,
 } from "lucide-react";
-import { Fragment, type ReactNode, useState } from "react";
+import { Fragment, type ReactNode, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 
 import CalendarSnapshot from "./CalendarSnapshot";
@@ -91,6 +92,7 @@ export default function LessonHistoryView({
   onSearch,
   onPickCustomer,
   onClearAll,
+  onRefresh,
   onTabChange,
   onInstructorFilterChange,
   onResultFilterChange,
@@ -116,6 +118,10 @@ export default function LessonHistoryView({
   onSearch?: (query: string) => void | Promise<void>;
   onPickCustomer?: (id: string) => void | Promise<void>;
   onClearAll?: (activeTab: "lessons" | "changes") => void;
+  onRefresh?: (
+    activeTab: "lessons" | "changes",
+    currentInstructor: string,
+  ) => void | Promise<void>;
   onTabChange?: (tab: "lessons" | "changes", currentInstructor: string) => void;
   onInstructorFilterChange?: (
     instructor: string,
@@ -128,7 +134,7 @@ export default function LessonHistoryView({
   onViewCalendar?: (event: HistoryEvent) => Promise<void> | void;
   calendarLoadingId?: string;
 }) {
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useState(searchedOverride ?? "");
   const [localSearched, setLocalSearched] = useState("");
   const [localCustomerId, setLocalCustomerId] = useState<string>();
   const [validation, setValidation] = useState("");
@@ -138,6 +144,11 @@ export default function LessonHistoryView({
   const [tab, setTab] = useState<"lessons" | "changes">("lessons");
   const [opened, setOpened] = useState<Set<string>>(new Set());
   const [openCalendar, setOpenCalendar] = useState<string>();
+  useEffect(() => {
+    if (searchedOverride !== undefined) {
+      setQuery(searchedOverride);
+    }
+  }, [searchedOverride]);
   const searched = searchedOverride ?? localSearched;
   const customerId = onSearch ? selectedCustomerIdOverride : localCustomerId;
   const toggle = (id: string) =>
@@ -311,8 +322,8 @@ export default function LessonHistoryView({
         </td>
         <td>{personName(event.actor)}</td>
         <td>{event.source || "Not identified"}</td>
-        <td>{event.askedBy || "—"}</td>
         <td>{event.reason || "—"}</td>
+        <td>{event.additionalContext || "—"}</td>
         <td>{event.causedBy || "—"}</td>
         <td>
           {event.calendar || event.calendarLookup ? (
@@ -440,6 +451,7 @@ export default function LessonHistoryView({
         <td>{personName(event.actor)}</td>
         <td>{event.source || "Not identified"}</td>
         <td>{event.reason || "—"}</td>
+        <td>{event.additionalContext || "—"}</td>
       </tr>
     );
   };
@@ -535,6 +547,18 @@ export default function LessonHistoryView({
         <button className="lh-secondary" type="button" onClick={clear}>
           Clear
         </button>
+        {onRefresh && (
+          <button
+            className="lh-secondary lh-refresh"
+            type="button"
+            disabled={loading || (!customer && !searched && tab !== "changes")}
+            onClick={() => void onRefresh(tab, instructor)}
+            title="Reload latest schedule & change history"
+          >
+            <RefreshCw size={15} className={loading ? "lh-spin" : undefined} />
+            Refresh
+          </button>
+        )}
       </form>
       {validation && (
         <p role="alert" className="lh-error">
@@ -830,8 +854,8 @@ export default function LessonHistoryView({
                                                 "Instructor",
                                                 "Done by",
                                                 "From where",
-                                                "Asked by",
                                                 "Reason",
+                                                "Additional context",
                                                 "Caused by",
                                                 "Calendar at that time",
                                                 "Changed along with",
@@ -885,6 +909,7 @@ export default function LessonHistoryView({
                         "Done by",
                         "From where",
                         "Reason",
+                        "Additional context",
                       ].map((h) => (
                         <th key={h} scope="col">
                           {h}
@@ -902,7 +927,7 @@ export default function LessonHistoryView({
                         )}
                         {group.length > 1 && opened.has(key) && (
                           <tr>
-                            <td colSpan={10} className="lh-group-cell">
+                            <td colSpan={11} className="lh-group-cell">
                               <table className="lh-all-changes">
                                 <caption>
                                   Classes in this action matching the current
@@ -921,6 +946,7 @@ export default function LessonHistoryView({
                                       "Done by",
                                       "From where",
                                       "Reason",
+                                      "Additional context",
                                     ].map((h) => (
                                       <th key={h}>{h}</th>
                                     ))}

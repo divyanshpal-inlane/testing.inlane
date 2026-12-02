@@ -164,9 +164,13 @@ function normalizeStatus(
   isTentative?: boolean | null,
   deleted?: boolean,
 ): string {
-  if (deleted) return isTentative ? "hold removed" : "deleted";
-  if (isTentative) return "hold";
   const s = (status ?? "").trim().toLowerCase();
+  if (deleted) {
+    return isTentative && (!s || s === "hold" || s === "tentative")
+      ? "hold removed"
+      : "deleted";
+  }
+  if (isTentative && (!s || s === "hold" || s === "tentative")) return "hold";
   if (!s || s === "booked" || s === "confirmed" || s === "active")
     return "upcoming";
   if (s === "reschedule_requested") return "upcoming";
@@ -196,29 +200,31 @@ function slotFromRow(
   return { date, start, end, instructor };
 }
 
-function pauseReasonText(
+function splitPauseReason(
   reason?: string | null,
   notes?: string | null,
-): string | undefined {
+): { reason?: string; additionalContext?: string } {
   const r = reason?.trim();
   const n = notes?.trim();
   if (r?.toLowerCase() === "payment") {
-    return n && n.toLowerCase() !== "payment"
-      ? `Payment pending (${n})`
-      : "Payment pending";
+    return {
+      reason: "Payment pending",
+      additionalContext: n && n.toLowerCase() !== "payment" ? n : undefined,
+    };
   }
   const label = r?.toLowerCase() === "other" ? "Other" : r;
-  if (label && n && label.toLowerCase() !== n.toLowerCase()) {
-    return `${label}: ${n}`;
-  }
-  return label || n || undefined;
+  return {
+    reason: label || undefined,
+    additionalContext:
+      n && (!label || n.toLowerCase() !== label.toLowerCase()) ? n : undefined,
+  };
 }
 
-function changeReasonText(
+function splitChangeReason(
   reasonId: string | null | undefined,
   reasonNote: string | null | undefined,
   reasons: Map<string, string>,
-): string | undefined {
+): { reason?: string; additionalContext?: string } {
   const label = reasonId ? reasons.get(reasonId)?.trim() : undefined;
   const raw = reasonNote?.trim() ?? "";
   let note = raw;
@@ -232,10 +238,33 @@ function changeReasonText(
     const legacyLead = /^([a-z][a-z0-9_]*)\n([\s\S]+)$/.exec(raw);
     if (legacyLead) note = legacyLead[2].trim();
   }
-  if (label && note && label.toLowerCase() !== note.toLowerCase()) {
-    return `${label}: ${note}`;
+  return {
+    reason: label || undefined,
+    additionalContext:
+      note && (!label || note.toLowerCase() !== label.toLowerCase())
+        ? note
+        : undefined,
+  };
+}
+
+function resolveAuditEventReasons(
+  matchedCe: Record<string, any> | undefined,
+  eventName: string,
+  newD: Record<string, any>,
+  reasons: Map<string, string>,
+): { reason?: string; additionalContext?: string } {
+  const changeReasons = splitChangeReason(
+    matchedCe?.reason_id,
+    matchedCe?.reason_note,
+    reasons,
+  );
+  if (changeReasons.reason || changeReasons.additionalContext) {
+    return changeReasons;
   }
-  return label || note || undefined;
+  if (eventName === "Paused") {
+    return splitPauseReason(newD.pause_reason, newD.pause_notes);
+  }
+  return {};
 }
 
 function intervalsOverlap(
@@ -375,6 +404,19 @@ export async function searchLiveCustomers(
   const digits = digitsOnly(q);
   const isNumericQuery = /^[\d\s+()-]+$/.test(q);
   const results = new Map<string, LiveCustomer>();
+  const learnerByPhone10 = new Map<string, LiveCustomer>();
+
+  const registerLearner = (row: any) => {
+    const cust: LiveCustomer = {
+      id: row.id,
+      name: row.name || "Unnamed customer",
+      phone: row.phone || "",
+      pickUpLocation: row.pick_up_location || undefined,
+    };
+    results.set(row.id, cust);
+    const p10 = digitsOnly(row.phone).slice(-10);
+    if (p10.length >= 10) learnerByPhone10.set(p10, cust);
+  };
 
   let learnerQuery = supabase
     .from("Learner")
@@ -397,42 +439,118 @@ export async function searchLiveCustomers(
   if (error) throw error;
 
   for (const row of learners ?? []) {
-    results.set(row.id, {
-      id: row.id,
-      name: row.name || "Unnamed customer",
-      phone: row.phone || "",
-      pickUpLocation: row.pick_up_location || undefined,
-    });
+    registerLearner(row);
   }
 
-  // Also surface unlinked tentative holds (Schedule.learner_id IS NULL) matching the search
-  const { data: unlinkedHolds } = await sb
+  // Also check unlinked tentative holds (Schedule.learner_id IS NULL):
+  // - If a hold belongs to an existing Learner (via tentative_details.phone or enrollment_id),
+  //   surface that real Learner once instead of creating a duplicate "(Unlinked hold)" option.
+  let holdQuery = sb
     .from("Schedule")
     .select("id, tentative_details, leadName")
     .eq("isTentative", true)
     .is("learner_id", null)
     .order("created_at", { ascending: false })
-    .limit(250);
+    .limit(500);
+
+  if (isNumericQuery && digits.length >= 3) {
+    holdQuery = holdQuery.ilike(
+      "tentative_details->>phone",
+      `%${digits.slice(-10)}%`,
+    );
+  }
+
+  const { data: unlinkedHolds } = await holdQuery;
+
+  const matchedHolds: Array<{
+    holdName: string;
+    holdPhone: string;
+    holdPhone10: string;
+    enrId: string;
+  }> = [];
 
   for (const hold of unlinkedHolds ?? []) {
     const td = (hold.tentative_details ?? {}) as Record<string, any>;
     const holdName = String(td.name || hold.leadName || "").trim();
     const holdPhone = String(td.phone || "").trim();
     const holdDigits = digitsOnly(holdPhone);
+    const holdPhone10 = holdDigits.length >= 10 ? holdDigits.slice(-10) : holdDigits;
     const matched =
       (digits.length >= 3 && holdDigits.includes(digits.slice(-10))) ||
       (!isNumericQuery &&
         holdName.toLowerCase().includes(q.toLowerCase()));
     if (!matched) continue;
-    const key = holdDigits
-      ? `unlinked:phone:${holdDigits.slice(-10)}`
-      : `unlinked:name:${holdName.toLowerCase()}`;
+    matchedHolds.push({
+      holdName,
+      holdPhone,
+      holdPhone10,
+      enrId: typeof td.enrollment_id === "string" ? td.enrollment_id.trim() : "",
+    });
+  }
+
+  // Resolve any matched unlinked holds against real Learner rows (by enrollment_id or 10-digit phone)
+  const extraEnrIds = [
+    ...new Set(matchedHolds.map((h) => h.enrId).filter(Boolean)),
+  ];
+  const resolvedEnrIds = new Set<string>();
+  const extraPhones10 = [
+    ...new Set(
+      matchedHolds
+        .map((h) => h.holdPhone10)
+        .filter((p) => p.length >= 10 && !learnerByPhone10.has(p)),
+    ),
+  ];
+
+  const extraLearnerIds = new Set<string>();
+  if (extraEnrIds.length > 0) {
+    const { data: enrRows } = await sb
+      .from("enrollment")
+      .select("id, learner_id")
+      .in("id", extraEnrIds);
+    for (const er of enrRows ?? []) {
+      if (er.learner_id) {
+        resolvedEnrIds.add(String(er.id));
+        if (!results.has(er.learner_id)) extraLearnerIds.add(String(er.learner_id));
+      }
+    }
+  }
+
+  if (extraLearnerIds.size > 0) {
+    const { data: extraById } = await supabase
+      .from("Learner")
+      .select("id, name, phone, pick_up_location")
+      .in("id", [...extraLearnerIds]);
+    for (const row of extraById ?? []) registerLearner(row);
+  }
+
+  if (extraPhones10.length > 0) {
+    const phoneOr = extraPhones10
+      .slice(0, 20)
+      .map((p) => `phone.ilike.%${p}`)
+      .join(",");
+    const { data: extraByPhone } = await supabase
+      .from("Learner")
+      .select("id, name, phone, pick_up_location")
+      .or(phoneOr);
+    for (const row of extraByPhone ?? []) registerLearner(row);
+  }
+
+  for (const h of matchedHolds) {
+    if (
+      (h.holdPhone10.length >= 10 && learnerByPhone10.has(h.holdPhone10)) ||
+      (h.enrId && resolvedEnrIds.has(h.enrId))
+    ) {
+      continue;
+    }
+    const key = h.holdPhone10
+      ? `unlinked:phone:${h.holdPhone10}`
+      : `unlinked:name:${h.holdName.toLowerCase()}`;
     if (!results.has(key)) {
       results.set(key, {
         id: key,
-        name: holdName ? `${holdName} (Unlinked hold)` : "Unlinked hold",
-        phone: holdPhone,
-        unlinkedHoldKey: { phone: holdDigits.slice(-10), name: holdName },
+        name: h.holdName ? `${h.holdName} (Unlinked hold)` : "Unlinked hold",
+        phone: h.holdPhone,
+        unlinkedHoldKey: { phone: h.holdPhone10, name: h.holdName },
       });
     }
   }
@@ -473,9 +591,6 @@ function auditRowEventName(
   if (wasTentative && !isTentative) {
     return { event: "Confirmed", slotMoved, instrChanged };
   }
-  if (isTentative) {
-    return { event: "Hold changed", slotMoved, instrChanged };
-  }
 
   if (oldD.status !== newD.status) {
     const nextStatus = String(newD.status ?? "").toLowerCase();
@@ -496,6 +611,10 @@ function auditRowEventName(
       return { event: "No-show", slotMoved: false, instrChanged: false };
     if (nextStatus === "reschedule_requested")
       return { event: "Reschedule requested", slotMoved: false, instrChanged: false };
+  }
+
+  if (isTentative) {
+    return { event: "Hold changed", slotMoved, instrChanged };
   }
 
   if (slotMoved && instrChanged) {
@@ -553,6 +672,84 @@ function isCalendarEligibleEvent(eventName: string): boolean {
     "Instructor changed",
     "Slot and instructor changed",
   ].includes(eventName);
+}
+
+function describeEnrollmentCourse(
+  e: any,
+  courses: LookupMaps["courses"],
+  nonTopupCourseNames: string[] = [],
+): {
+  name: string;
+  bought: number;
+  isTopup: boolean;
+  isDemo: boolean;
+  isCustom: boolean;
+  isRtoOnly: boolean;
+} {
+  const course = e.course_id ? courses.get(e.course_id) : undefined;
+  const progressType = String(e.progress?.type ?? "").toLowerCase();
+  const isTopup = progressType === "topup";
+  const isDemo =
+    progressType === "demo" || !!course?.name?.toLowerCase().includes("demo");
+  const isCustom = progressType === "custom";
+  const isRtoOnly = e.case_type === "rto_only";
+
+  const bought = isTopup
+    ? Number(e.progress?.total_hours ?? 0)
+    : isDemo
+      ? Number(course?.totalLessons ?? e.progress?.total_hours ?? 1) || 1
+      : isCustom
+        ? Number(e.progress?.total_hours ?? 0)
+        : isRtoOnly
+          ? 0
+          : Number(course?.totalLessons || e.progress?.total_hours || 0);
+
+  let name = course?.name || "Course";
+  if (isTopup) {
+    name =
+      nonTopupCourseNames.length === 1
+        ? `Top-up (${nonTopupCourseNames[0]})`
+        : "Top-up";
+  } else if (isDemo) {
+    name = "Demo";
+  } else if (isCustom) {
+    const mods = Array.isArray(e.progress?.selected_modules)
+      ? e.progress.selected_modules
+          .map((m: any) =>
+            typeof m === "string" ? m : m?.name || m?.label || "",
+          )
+          .filter(Boolean)
+      : [];
+    name =
+      mods.length > 0
+        ? `Custom (${mods.slice(0, 2).join(", ")}${mods.length > 2 ? ` +${mods.length - 2}` : ""})`
+        : "Custom";
+  } else if (isRtoOnly) {
+    name = "RTO";
+  }
+
+  return { name, bought, isTopup, isDemo, isCustom, isRtoOnly };
+}
+
+function buildHoldFilters(p10: string, enrIds: string[]) {
+  const scheduleOr: string[] = [];
+  const auditOr: string[] = [];
+  if (p10.length >= 10) {
+    scheduleOr.push(`tentative_details->>phone.ilike.*${p10}*`);
+    auditOr.push(`new_data->tentative_details->>phone.ilike.*${p10}*`);
+    auditOr.push(`old_data->tentative_details->>phone.ilike.*${p10}*`);
+  }
+  const cleanEnrIds = enrIds.filter((id) => /^[0-9a-f-]{36}$/i.test(id));
+  if (cleanEnrIds.length > 0) {
+    const inList = `(${cleanEnrIds.join(",")})`;
+    scheduleOr.push(`tentative_details->>enrollment_id.in.${inList}`);
+    scheduleOr.push(`enrollment_id.in.${inList}`);
+    auditOr.push(`new_data->tentative_details->>enrollment_id.in.${inList}`);
+    auditOr.push(`old_data->tentative_details->>enrollment_id.in.${inList}`);
+    auditOr.push(`new_data->>enrollment_id.in.${inList}`);
+    auditOr.push(`old_data->>enrollment_id.in.${inList}`);
+  }
+  return { scheduleOr, auditOr };
 }
 
 export async function loadLiveCustomerHistory(
@@ -619,8 +816,51 @@ export async function loadLiveCustomerHistory(
     changeEvents = ceRes.data ?? [];
     reschedReqs = rrRes.data ?? [];
 
+    // Also fetch Sales Dashboard / Instructor Management tentative holds where
+    // Schedule.learner_id is NULL (linked via tentative_details.enrollment_id or phone),
+    // plus their schedule_audit_log rows so active & deleted holds both appear.
+    const enrIds = enrollments.map((e) => String(e.id)).filter(Boolean);
+    const p10 = digitsOnly(customer.phone).slice(-10);
+    const { scheduleOr, auditOr } = buildHoldFilters(p10, enrIds);
+
+    const [holdSchRes, holdAudRes] = await Promise.all([
+      scheduleOr.length > 0
+        ? sb
+            .from("Schedule")
+            .select("*, Lesson(id, number)")
+            .is("learner_id", null)
+            .or(scheduleOr.join(","))
+            .order("date", { ascending: true })
+            .order("start_time", { ascending: true })
+            .then((r: any) => (r.error ? { data: [] } : r))
+        : Promise.resolve({ data: [] }),
+      auditOr.length > 0
+        ? sb
+            .from("schedule_audit_log")
+            .select("*")
+            .or(auditOr.join(","))
+            .order("changed_at", { ascending: true })
+            .then((r: any) => (r.error ? { data: [] } : r))
+        : Promise.resolve({ data: [] }),
+    ]);
+
+    const mergedSched = new Map<number, any>();
+    for (const s of [...schedules, ...(holdSchRes.data ?? [])]) {
+      const sid = Number(s.id);
+      if (sid && !mergedSched.has(sid)) mergedSched.set(sid, s);
+    }
+    schedules = [...mergedSched.values()].sort((a, b) =>
+      `${a.date || ""} ${a.start_time || ""}`.localeCompare(
+        `${b.date || ""} ${b.start_time || ""}`,
+      ),
+    );
+
     const dedupAudit = new Map<string, any>();
-    for (const row of [...(audNewRes.data ?? []), ...(audOldRes.data ?? [])]) {
+    for (const row of [
+      ...(audNewRes.data ?? []),
+      ...(audOldRes.data ?? []),
+      ...(holdAudRes.data ?? []),
+    ]) {
       dedupAudit.set(row.id, row);
     }
     auditRows = [...dedupAudit.values()].sort((a, b) =>
@@ -628,19 +868,33 @@ export async function loadLiveCustomerHistory(
     );
   } else {
     // Unlinked holds without learner_id
-    const { data: holdRows } = await sb
-      .from("Schedule")
-      .select("*, Lesson(id, number)")
-      .eq("isTentative", true)
-      .is("learner_id", null)
-      .order("date", { ascending: true });
     const targetDigits = customer.unlinkedHoldKey?.phone || "";
     const targetName = (customer.unlinkedHoldKey?.name || "").toLowerCase();
+    const { auditOr } = buildHoldFilters(targetDigits, []);
+    const [{ data: holdRows }, holdAudRes] = await Promise.all([
+      sb
+        .from("Schedule")
+        .select("*, Lesson(id, number)")
+        .eq("isTentative", true)
+        .is("learner_id", null)
+        .order("date", { ascending: true }),
+      auditOr.length > 0
+        ? sb
+            .from("schedule_audit_log")
+            .select("*")
+            .or(auditOr.join(","))
+            .order("changed_at", { ascending: true })
+            .then((r: any) => (r.error ? { data: [] } : r))
+        : Promise.resolve({ data: [] }),
+    ]);
     schedules = (holdRows ?? []).filter((h: any) => {
       const td = (h.tentative_details ?? {}) as Record<string, any>;
       if (targetDigits) return digitsOnly(td.phone).endsWith(targetDigits);
       return String(td.name || h.leadName || "").trim().toLowerCase() === targetName;
     });
+    auditRows = [...(holdAudRes.data ?? [])].sort((a, b) =>
+      String(a.changed_at).localeCompare(String(b.changed_at)),
+    );
   }
 
   // Ensure we also load audit rows for any current schedule_id (e.g. a hold created before learner_id was assigned!)
@@ -694,7 +948,8 @@ export async function loadLiveCustomerHistory(
     if (p.total_amount && !totalAmountByEnr.has(enrId)) {
       totalAmountByEnr.set(enrId, Number(p.total_amount));
     }
-    if (String(p.status ?? "").toLowerCase() === "completed") {
+    const payStatus = String(p.status ?? "").toLowerCase();
+    if (payStatus === "completed" || payStatus === "upgraded") {
       completedPaymentsByEnr.set(
         enrId,
         (completedPaymentsByEnr.get(enrId) ?? 0) + Number(p.amount ?? 0),
@@ -703,10 +958,8 @@ export async function loadLiveCustomerHistory(
   }
 
   const hasNonDemoCourse = enrollments.some((e) => {
-    const course = e.course_id ? lookups.courses.get(e.course_id) : undefined;
-    const isTopup = e.progress?.type === "topup";
-    const isDemo = course?.name?.toLowerCase().includes("demo");
-    return !isTopup && !isDemo && e.status !== "cancelled";
+    const info = describeEnrollmentCourse(e, lookups.courses);
+    return !info.isTopup && !info.isDemo && !info.isRtoOnly && e.status !== "cancelled";
   });
 
   const nonTopupCourseNames = enrollments
@@ -716,8 +969,7 @@ export async function loadLiveCustomerHistory(
 
   const purchases: Purchase[] = enrollments.map((e) => {
     const course = e.course_id ? lookups.courses.get(e.course_id) : undefined;
-    const isTopup = e.progress?.type === "topup";
-    const isDemo = !!course?.name?.toLowerCase().includes("demo");
+    const info = describeEnrollmentCourse(e, lookups.courses, nonTopupCourseNames);
     const paid = completedPaymentsByEnr.get(e.id) ?? 0;
     const linkedPay = e.payment_id ? paymentById.get(e.payment_id) : undefined;
     const agreed = Number(
@@ -726,43 +978,42 @@ export async function loadLiveCustomerHistory(
         course?.price ??
         paid,
     );
-    const bought = isTopup
-      ? Number(e.progress?.total_hours ?? 0)
-      : Number(course?.totalLessons ?? 0);
 
-    let name = course?.name || "Course";
-    if (isTopup) {
-      name =
-        nonTopupCourseNames.length === 1
-          ? `Top-up (${nonTopupCourseNames[0]})`
-          : "Top-up";
-    } else if (isDemo) {
-      name = "Demo";
-    }
+    const linkedHold = schedules.find(
+      (s) =>
+        (s.enrollment_id === e.id || s.tentative_details?.enrollment_id === e.id) &&
+        typeof s.tentative_details?.sales_agent === "string" &&
+        s.tentative_details.sales_agent.trim(),
+    );
 
     const soldBy =
       makePerson(e.created_by_actor_name, e.created_by_actor_role) ??
-      makePerson(linkedPay?.recorded_by, undefined);
+      makePerson(linkedPay?.recorded_by, undefined) ??
+      makePerson(linkedHold?.tentative_details?.sales_agent, "sales");
 
     return {
       id: e.id,
       customerId: customer.id,
-      name,
+      name: info.name,
       soldAt: e.created_at,
       soldBy,
       agreed,
       paid,
-      bought,
-      excludedFromBought: isDemo && hasNonDemoCourse ? true : undefined,
+      bought: info.bought,
+      excludedFromBought: info.isDemo && hasNonDemoCourse ? true : undefined,
     };
   });
 
-  // Also surface standalone completed Demo payment if there is no enrollment row for it
+  // Also surface standalone completed/upgraded Demo payment if there is no enrollment row for it
   const demoEnrollmentExists = purchases.some((p) => p.name === "Demo");
   if (!demoEnrollmentExists) {
-    const demoPay = payments.find(
-      (p) => p.payment_type === "demo" && p.status === "completed",
-    );
+    const demoPay = payments.find((p) => {
+      const st = String(p.status ?? "").toLowerCase();
+      return (
+        p.payment_type === "demo" &&
+        (st === "completed" || st === "upgraded")
+      );
+    });
     if (demoPay) {
       purchases.push({
         id: `demo-pay-${demoPay.id}`,
@@ -834,14 +1085,37 @@ export async function loadLiveCustomerHistory(
     const isDeleted = Boolean(s._deleted);
     const status = normalizeStatus(s.status, isTentative, isDeleted);
 
-    // Resolve purchaseId (enrollment_id first, else single matching course_id enrollment)
-    let purchaseId: string | undefined = s.enrollment_id || undefined;
+    // Resolve purchaseId (enrollment_id, tentative_details.enrollment_id, course_id, or single matching hold service)
+    let purchaseId: string | undefined =
+      s.enrollment_id ||
+      (typeof td.enrollment_id === "string" && td.enrollment_id
+        ? td.enrollment_id
+        : undefined) ||
+      undefined;
     if (!purchaseId && s.course_id) {
       const matching = enrollments.filter((e) => e.course_id === s.course_id);
       if (matching.length === 1) purchaseId = matching[0].id;
     } else if (!purchaseId && String(s.status).toLowerCase() === "topup") {
       const topups = enrollments.filter((e) => e.progress?.type === "topup");
       if (topups.length === 1) purchaseId = topups[0].id;
+    } else if (!purchaseId && isTentative) {
+      const rawHoldLabel = String(
+        td.course_name || td.service_label || td.course || "",
+      ).trim();
+      if (rawHoldLabel) {
+        const formatted = formatCourseTitle(rawHoldLabel).toLowerCase();
+        const byLabel = purchases.filter(
+          (p) =>
+            p.name.toLowerCase() === formatted ||
+            p.name.toLowerCase() === rawHoldLabel.toLowerCase(),
+        );
+        if (byLabel.length === 1) purchaseId = byLabel[0].id;
+      }
+      if (!purchaseId) {
+        const activePurchases = purchases.filter((p) => !p.excludedFromBought);
+        if (activePurchases.length === 1) purchaseId = activePurchases[0].id;
+        else if (purchases.length === 1) purchaseId = purchases[0].id;
+      }
     }
     const purchase = purchases.find((p) => p.id === purchaseId);
     const lessonNumRaw = s.Lesson?.number ?? s.lesson_number;
@@ -879,21 +1153,29 @@ export async function loadLiveCustomerHistory(
           : undefined;
       if (matchedCe) usedChangeIds.add(matchedCe.id);
 
-      const reason =
-        changeReasonText(
-          matchedCe?.reason_id,
-          matchedCe?.reason_note,
-          lookups.reasons,
-        ) ||
-        (info.event === "Paused"
-          ? pauseReasonText(newD.pause_reason, newD.pause_notes)
-          : undefined);
+      const { reason, additionalContext } = resolveAuditEventReasons(
+        matchedCe,
+        info.event,
+        newD,
+        lookups.reasons,
+      );
 
       const targetData = row.action === "delete" ? oldD : newD;
       const targetSlot = after ?? before;
       const targetInstrId = targetData.instructor_id
         ? String(targetData.instructor_id)
         : undefined;
+
+      const rowTd = (newD.tentative_details ??
+        oldD.tentative_details ??
+        td) as Record<string, any>;
+      const actor =
+        makePerson(row.actor_name, row.actor_role) ??
+        (info.event === "Held" &&
+        typeof rowTd.sales_agent === "string" &&
+        rowTd.sales_agent.trim()
+          ? makePerson(rowTd.sales_agent, "sales")
+          : undefined);
 
       lessonEvents.push({
         id: `audit-${row.id}`,
@@ -905,7 +1187,7 @@ export async function loadLiveCustomerHistory(
         event: info.event,
         before,
         after,
-        actor: makePerson(row.actor_name, row.actor_role),
+        actor,
         source: formatSourceScreen(matchedCe?.source || row.source),
         askedBy: matchedCe
           ? mapAskedBy(
@@ -915,6 +1197,7 @@ export async function loadLiveCustomerHistory(
             )
           : undefined,
         reason,
+        additionalContext,
         causedBy: inferCausedBy(matchedCe, info.event, newD),
         calendarLookup:
           isCalendarEligibleEvent(info.event) &&
@@ -972,11 +1255,7 @@ export async function loadLiveCustomerHistory(
           customer.name,
           before?.instructor,
         ),
-        reason: changeReasonText(
-          ce.reason_id,
-          ce.reason_note,
-          lookups.reasons,
-        ),
+        ...splitChangeReason(ce.reason_id, ce.reason_note, lookups.reasons),
         causedBy: mapCausedBy(ce.responsible_party),
         legacy: true,
         calendarLookup:
@@ -1066,8 +1345,8 @@ export async function loadLiveCustomerHistory(
         });
       }
       if (status === "paused" && !sAudit.some((r) => auditRowEventName(r).event === "Paused")) {
-        const pReason = pauseReasonText(s.pause_reason, s.pause_notes);
-        if (pReason) {
+        const pReason = splitPauseReason(s.pause_reason, s.pause_notes);
+        if (pReason.reason || pReason.additionalContext) {
           lessonEvents.push({
             id: `legacy-pause-${sid}`,
             lessonId,
@@ -1076,7 +1355,7 @@ export async function loadLiveCustomerHistory(
             at: s.created_at,
             event: "Paused",
             after: slot,
-            reason: pReason,
+            ...pReason,
             causedBy: s.pause_reason?.toLowerCase() === "payment" ? "Customer" : undefined,
             legacy: true,
           });
@@ -1095,7 +1374,11 @@ export async function loadLiveCustomerHistory(
         event: "No-show",
         after: slot,
         actor: makePerson(ns.reported_by, undefined),
-        reason: ns.note || ns.resolution || undefined,
+        reason: ns.resolution || ns.note || undefined,
+        additionalContext:
+          ns.resolution && ns.note && ns.resolution !== ns.note
+            ? ns.note
+            : undefined,
         causedBy: mapCausedBy(ns.no_show_party),
       });
     }
@@ -1179,19 +1462,41 @@ export async function loadLiveAllChanges(filters: {
     : undefined;
   const instrId = instrEntry?.[0];
 
+  let auditOrParts: string[] = [];
+  if (filters.customerId && !filters.customerId.startsWith("unlinked:")) {
+    auditOrParts.push(
+      `new_data->>learner_id.eq.${filters.customerId}`,
+      `old_data->>learner_id.eq.${filters.customerId}`,
+    );
+    const [custRes, enrListRes] = await Promise.all([
+      supabase
+        .from("Learner")
+        .select("phone")
+        .eq("id", filters.customerId)
+        .maybeSingle(),
+      sb
+        .from("enrollment")
+        .select("id")
+        .eq("learner_id", filters.customerId),
+    ]);
+    const custPhone10 = digitsOnly(custRes.data?.phone).slice(-10);
+    const custEnrIds = (enrListRes.data ?? []).map((e: any) => String(e.id));
+    const { auditOr } = buildHoldFilters(custPhone10, custEnrIds);
+    auditOrParts.push(...auditOr);
+  } else if (instrId) {
+    auditOrParts.push(
+      `new_data->>instructor_id.eq.${instrId}`,
+      `old_data->>instructor_id.eq.${instrId}`,
+    );
+  }
+
   let auditQuery = sb
     .from("schedule_audit_log")
     .select("*")
     .order("changed_at", { ascending: false })
     .limit(120);
-  if (filters.customerId && !filters.customerId.startsWith("unlinked:")) {
-    auditQuery = auditQuery.or(
-      `new_data->>learner_id.eq.${filters.customerId},old_data->>learner_id.eq.${filters.customerId}`,
-    );
-  } else if (instrId) {
-    auditQuery = auditQuery.or(
-      `new_data->>instructor_id.eq.${instrId},old_data->>instructor_id.eq.${instrId}`,
-    );
+  if (auditOrParts.length > 0) {
+    auditQuery = auditQuery.or(auditOrParts.join(","));
   }
 
   let ceQuery = sb
@@ -1233,8 +1538,12 @@ export async function loadLiveAllChanges(filters: {
   const usedChangeIds = new Set<string>();
   const ceList = ceRes.data ?? [];
   const scheduleFallbackCourse = new Map<number, string>();
+  const scheduleFallbackCourseName = new Map<number, string>();
+  const scheduleFallbackEnrId = new Map<number, string>();
   const scheduleFallbackTentative = new Map<number, boolean>();
   const unlinkedNames = new Map<string, string>();
+  const pendingHoldEnrKeys = new Map<string, string>();
+  const pendingHoldPhoneKeys = new Map<string, string>();
 
   for (const row of audRes.data ?? []) {
     const info = auditRowEventName(row);
@@ -1247,18 +1556,44 @@ export async function loadLiveAllChanges(filters: {
     const isTent = isTentativeFlag(newD.isTentative ?? oldD.isTentative);
     if (sid && isTent) scheduleFallbackTentative.set(sid, true);
 
+    const td = (newD.tentative_details ??
+      oldD.tentative_details ??
+      {}) as Record<string, any>;
+    const rawHoldEnrId = String(
+      newD.enrollment_id || oldD.enrollment_id || td.enrollment_id || "",
+    ).trim();
+    if (sid && /^[0-9a-f-]{36}$/i.test(rawHoldEnrId)) {
+      scheduleFallbackEnrId.set(sid, rawHoldEnrId);
+    }
+    const rawHoldCourse = String(
+      td.course_name || td.service_label || td.course || "",
+    ).trim();
+    if (sid && rawHoldCourse) {
+      scheduleFallbackCourseName.set(sid, formatCourseTitle(rawHoldCourse));
+    }
+
     const lid = String(newD.learner_id || oldD.learner_id || "");
     const holdName = String(
-      newD.tentative_details?.name ||
-        oldD.tentative_details?.name ||
-        newD.leadName ||
-        oldD.leadName ||
-        "",
+      td.name || newD.leadName || oldD.leadName || "",
     ).trim();
-    const customerKey = lid || (holdName ? `unlinked:sched:${sid}` : "");
+    const holdPhone10 = digitsOnly(td.phone).slice(-10);
+    const customerKey =
+      lid ||
+      (/^[0-9a-f-]{36}$/i.test(rawHoldEnrId)
+        ? `unlinked:enr:${rawHoldEnrId}`
+        : holdPhone10.length >= 10
+          ? `unlinked:phone:${holdPhone10}`
+          : holdName
+            ? `unlinked:sched:${sid}`
+            : "");
     if (lid) learnerIds.add(lid);
-    else if (customerKey && holdName) {
-      unlinkedNames.set(customerKey, `${holdName} (Unlinked hold)`);
+    else if (customerKey) {
+      if (holdName) unlinkedNames.set(customerKey, `${holdName} (Unlinked hold)`);
+      if (/^[0-9a-f-]{36}$/i.test(rawHoldEnrId)) {
+        pendingHoldEnrKeys.set(customerKey, rawHoldEnrId);
+      } else if (holdPhone10.length >= 10) {
+        pendingHoldPhoneKeys.set(customerKey, holdPhone10);
+      }
     }
 
     const schedChanges = ceList.filter(
@@ -1284,6 +1619,14 @@ export async function loadLiveAllChanges(filters: {
         : slotFromRow(newD, lookups.instructors);
     const targetSlot = afterSlot ?? beforeSlot;
 
+    const actor =
+      makePerson(row.actor_name, row.actor_role) ??
+      (info.event === "Held" &&
+      typeof td.sales_agent === "string" &&
+      td.sales_agent.trim()
+        ? makePerson(td.sales_agent, "sales")
+        : undefined);
+
     events.push({
       id: `all-aud-${row.id}`,
       lessonId: `sched-${row.schedule_id}`,
@@ -1293,17 +1636,9 @@ export async function loadLiveAllChanges(filters: {
       event: info.event,
       before: beforeSlot,
       after: afterSlot,
-      actor: makePerson(row.actor_name, row.actor_role),
+      actor,
       source: formatSourceScreen(matchedCe?.source || row.source),
-      reason:
-        changeReasonText(
-          matchedCe?.reason_id,
-          matchedCe?.reason_note,
-          lookups.reasons,
-        ) ||
-        (info.event === "Paused"
-          ? pauseReasonText(newD.pause_reason, newD.pause_notes)
-          : undefined),
+      ...resolveAuditEventReasons(matchedCe, info.event, newD, lookups.reasons),
       causedBy: inferCausedBy(matchedCe, info.event, newD),
       calendarLookup:
         isCalendarEligibleEvent(info.event) && targetInstrId && targetSlot
@@ -1354,7 +1689,7 @@ export async function loadLiveAllChanges(filters: {
       after: afterSlot,
       actor: makePerson(undefined, ce.initiator),
       source: formatSourceScreen(ce.source),
-      reason: changeReasonText(ce.reason_id, ce.reason_note, lookups.reasons),
+      ...splitChangeReason(ce.reason_id, ce.reason_note, lookups.reasons),
       causedBy: mapCausedBy(ce.responsible_party),
       legacy: true,
       calendarLookup:
@@ -1411,7 +1746,10 @@ export async function loadLiveAllChanges(filters: {
   const purchaseLabels = new Map<string, string>();
   const lessonLabels = new Map<string, string>();
 
-  const [learnerRes, schedRes] = await Promise.all([
+  const pendingPhoneValues = [...new Set(pendingHoldPhoneKeys.values())];
+  const pendingEnrValues = [...new Set(pendingHoldEnrKeys.values())];
+
+  const [learnerRes, schedRes, holdEnrRes, holdLearnerRes] = await Promise.all([
     learnerIds.size > 0
       ? supabase
           .from("Learner")
@@ -1421,8 +1759,25 @@ export async function loadLiveAllChanges(filters: {
     scheduleIds.size > 0
       ? sb
           .from("Schedule")
-          .select("id, isTentative, enrollment_id, course_id, status, Lesson(number)")
+          .select("id, isTentative, enrollment_id, course_id, status, tentative_details, Lesson(number)")
           .in("id", [...scheduleIds])
+      : Promise.resolve({ data: [] }),
+    pendingEnrValues.length > 0
+      ? sb
+          .from("enrollment")
+          .select("id, learner_id")
+          .in("id", pendingEnrValues)
+      : Promise.resolve({ data: [] }),
+    pendingPhoneValues.length > 0
+      ? supabase
+          .from("Learner")
+          .select("id, name, phone")
+          .or(
+            pendingPhoneValues
+              .slice(0, 25)
+              .map((p) => `phone.ilike.%${p}`)
+              .join(","),
+          )
       : Promise.resolve({ data: [] }),
   ]);
 
@@ -1430,49 +1785,104 @@ export async function loadLiveAllChanges(filters: {
     customers.set(l.id, l.name || "Customer");
   }
 
-  const enrollmentIds = new Set<string>();
+  // Resolve real Learner names for holds whose Schedule.learner_id is NULL
+  const resolvedKeyToLearner = new Map<string, { id: string; name: string }>();
+  const enrToLearnerId = new Map<string, string>();
+  const extraLearnerIds = new Set<string>();
+  for (const er of holdEnrRes.data ?? []) {
+    if (er.learner_id) {
+      enrToLearnerId.set(String(er.id), String(er.learner_id));
+      if (!customers.has(er.learner_id)) extraLearnerIds.add(String(er.learner_id));
+    }
+  }
+  if (extraLearnerIds.size > 0) {
+    const { data: extraLearners } = await supabase
+      .from("Learner")
+      .select("id, name")
+      .in("id", [...extraLearnerIds]);
+    for (const l of extraLearners ?? []) {
+      customers.set(l.id, l.name || "Customer");
+    }
+  }
+  const phone10ToLearner = new Map<string, { id: string; name: string }>();
+  for (const l of holdLearnerRes.data ?? []) {
+    const p10 = digitsOnly(l.phone).slice(-10);
+    if (p10.length >= 10) {
+      phone10ToLearner.set(p10, { id: l.id, name: l.name || "Customer" });
+    }
+  }
+  for (const [custKey, enrId] of pendingHoldEnrKeys.entries()) {
+    const lid = enrToLearnerId.get(enrId);
+    const name = lid ? customers.get(lid) : undefined;
+    if (lid && name) resolvedKeyToLearner.set(custKey, { id: lid, name });
+  }
+  for (const [custKey, p10] of pendingHoldPhoneKeys.entries()) {
+    const match = phone10ToLearner.get(p10);
+    if (match) {
+      resolvedKeyToLearner.set(custKey, match);
+      customers.set(match.id, match.name);
+    }
+  }
+  if (resolvedKeyToLearner.size > 0) {
+    for (const ev of events) {
+      if (ev.customerId) {
+        const resolved = resolvedKeyToLearner.get(ev.customerId);
+        if (resolved) ev.customerId = resolved.id;
+      }
+    }
+  }
+
+  const enrollmentIds = new Set<string>(scheduleFallbackEnrId.values());
   const schedMap = new Map<number, any>();
   for (const s of schedRes.data ?? []) {
     schedMap.set(Number(s.id), s);
-    if (s.enrollment_id) enrollmentIds.add(String(s.enrollment_id));
+    const eid = s.enrollment_id || s.tentative_details?.enrollment_id;
+    if (eid) enrollmentIds.add(String(eid));
   }
 
   const enrCourseById = new Map<string, { courseName: string; isTopup: boolean }>();
   if (enrollmentIds.size > 0) {
     const { data: enrRows } = await sb
       .from("enrollment")
-      .select("id, course_id, progress")
+      .select("id, course_id, progress, case_type")
       .in("id", [...enrollmentIds]);
     for (const e of enrRows ?? []) {
-      const course = e.course_id ? lookups.courses.get(e.course_id) : undefined;
-      const isTopup = e.progress?.type === "topup";
-      const isDemo = !!course?.name?.toLowerCase().includes("demo");
-      const courseName = isTopup
-        ? "Top-up"
-        : isDemo
-          ? "Demo"
-          : course?.name || "Course";
-      enrCourseById.set(String(e.id), { courseName, isTopup });
+      const info = describeEnrollmentCourse(e, lookups.courses);
+      enrCourseById.set(String(e.id), {
+        courseName: info.name,
+        isTopup: info.isTopup,
+      });
     }
   }
 
   for (const sid of scheduleIds) {
     const lessonKey = `sched-${sid}`;
     const s = schedMap.get(sid);
-    const enrInfo = s?.enrollment_id
-      ? enrCourseById.get(String(s.enrollment_id))
+    const effectiveEnrId =
+      s?.enrollment_id ||
+      s?.tentative_details?.enrollment_id ||
+      scheduleFallbackEnrId.get(sid);
+    const enrInfo = effectiveEnrId
+      ? enrCourseById.get(String(effectiveEnrId))
       : undefined;
     const fallbackCourseId = s?.course_id || scheduleFallbackCourse.get(sid);
     const fallbackCourse = fallbackCourseId
       ? lookups.courses.get(fallbackCourseId)
       : undefined;
+    const holdCourseFallback =
+      scheduleFallbackCourseName.get(sid) ||
+      (s?.tentative_details?.course_name || s?.tentative_details?.service_label
+        ? formatCourseTitle(
+            s.tentative_details.course_name || s.tentative_details.service_label,
+          )
+        : undefined);
     const courseName =
       enrInfo?.courseName ||
       (fallbackCourse
         ? fallbackCourse.name.toLowerCase().includes("demo")
           ? "Demo"
           : fallbackCourse.name
-        : undefined);
+        : holdCourseFallback);
     if (courseName) {
       purchaseLabels.set(lessonKey, courseName);
     }

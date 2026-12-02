@@ -186,8 +186,25 @@
   background: white;
   border: 1px solid #cfd9e0;
 }
-.lh-secondary:hover {
+.lh-secondary:hover:not(:disabled) {
   background: #f2f7f5;
+}
+.lh-secondary:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.lh-refresh {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+@keyframes lh-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.lh-spin {
+  animation: lh-spin 0.8s linear infinite;
 }
 .lh-samples {
   display: flex;

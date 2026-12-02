@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 
 import LessonHistoryView from "@/components/admin/lesson-history/LessonHistoryView";
 import {
@@ -31,10 +32,14 @@ function errorText(err: unknown, fallback: string): string {
 }
 
 export default function LessonHistory() {
+  const [searchParams, setSearchParams] = useSearchParams();
   const [instructorOptions, setInstructorOptions] = useState<string[]>([]);
-  const [searchedQuery, setSearchedQuery] = useState("");
+  const [searchedQuery, setSearchedQuery] = useState(
+    () => searchParams.get("q")?.trim() ?? "",
+  );
   const [matches, setMatches] = useState<LiveCustomer[]>([]);
-  const [selectedCustomerId, setSelectedCustomerId] = useState<string>();
+  const [selectedCustomer, setSelectedCustomer] = useState<LiveCustomer>();
+  const selectedCustomerId = selectedCustomer?.id;
   const [liveData, setLiveData] = useState<HistoryData>(EMPTY_DATA);
   const [allChanges, setAllChanges] = useState<{
     events: HistoryEvent[];
@@ -46,6 +51,16 @@ export default function LessonHistory() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [calendarLoadingId, setCalendarLoadingId] = useState<string>();
   const [activeResultFilter, setActiveResultFilter] = useState("");
+  const initializedFromUrlRef = useRef(false);
+
+  const syncUrlParams = (q: string, customerId?: string) => {
+    const next = new URLSearchParams(searchParams);
+    if (q) next.set("q", q);
+    else next.delete("q");
+    if (customerId) next.set("customer", customerId);
+    else next.delete("customer");
+    setSearchParams(next, { replace: true });
+  };
 
   const phoneLabel = useMemo(
     () => (phone: string) => (phone ? phone : "—"),
@@ -108,10 +123,14 @@ export default function LessonHistory() {
     }
   };
 
-  const selectLiveCustomer = async (customer: LiveCustomer) => {
+  const selectLiveCustomer = async (
+    customer: LiveCustomer,
+    queryForUrl?: string,
+  ) => {
     setLoading(true);
     setLoadError(null);
-    setSelectedCustomerId(customer.id);
+    setSelectedCustomer(customer);
+    syncUrlParams(queryForUrl ?? searchedQuery, customer.id);
     try {
       const data = await loadLiveCustomerHistory(customer);
       setLiveData(data);
@@ -126,21 +145,28 @@ export default function LessonHistory() {
     }
   };
 
-  const handleSearch = async (query: string) => {
+  const handleSearch = async (query: string, preferredCustomerId?: string) => {
     setSearchedQuery(query);
-    setSelectedCustomerId(undefined);
+    setSelectedCustomer(undefined);
     setLoadError(null);
     if (!query) {
+      syncUrlParams("");
       setMatches([]);
       setLiveData(EMPTY_DATA);
       return;
     }
+    syncUrlParams(query, preferredCustomerId);
     setLoading(true);
     try {
       const found = await searchLiveCustomers(query);
       setMatches(found);
-      if (found.length === 1) {
-        await selectLiveCustomer(found[0]);
+      const preferred = preferredCustomerId
+        ? found.find((c) => c.id === preferredCustomerId)
+        : undefined;
+      if (preferred) {
+        await selectLiveCustomer(preferred, query);
+      } else if (found.length === 1) {
+        await selectLiveCustomer(found[0], query);
       } else {
         setLiveData(EMPTY_DATA);
       }
@@ -153,6 +179,16 @@ export default function LessonHistory() {
     }
   };
 
+  useEffect(() => {
+    if (initializedFromUrlRef.current) return;
+    initializedFromUrlRef.current = true;
+    const initialQ = searchParams.get("q")?.trim() ?? "";
+    const initialCustomer = searchParams.get("customer")?.trim() || undefined;
+    if (initialQ) {
+      void handleSearch(initialQ, initialCustomer);
+    }
+  }, []);
+
   const handlePickCustomer = async (id: string) => {
     const picked = matches.find((c) => c.id === id);
     if (picked) {
@@ -163,12 +199,30 @@ export default function LessonHistory() {
   const handleClear = (activeTab?: "lessons" | "changes") => {
     setSearchedQuery("");
     setMatches([]);
-    setSelectedCustomerId(undefined);
+    setSelectedCustomer(undefined);
+    syncUrlParams("");
     setLiveData(EMPTY_DATA);
     setLoadError(null);
     setActiveResultFilter("");
     if (activeTab === "changes") {
       void handleLoadAllChanges(undefined, true);
+    }
+  };
+
+  const handleRefresh = async (
+    activeTab: "lessons" | "changes",
+    currentInstructor: string,
+  ) => {
+    if (selectedCustomer) {
+      await selectLiveCustomer(selectedCustomer);
+      return;
+    }
+    if (searchedQuery) {
+      await handleSearch(searchedQuery);
+      return;
+    }
+    if (activeTab === "changes") {
+      await handleLoadAllChanges(currentInstructor || undefined, true);
     }
   };
 
@@ -233,6 +287,7 @@ export default function LessonHistory() {
       onSearch={handleSearch}
       onPickCustomer={handlePickCustomer}
       onClearAll={handleClear}
+      onRefresh={handleRefresh}
       onTabChange={(nextTab, currentInstructor) => {
         if (nextTab === "changes" && !searchedQuery) {
           void handleLoadAllChanges(currentInstructor || undefined, true);

@@ -45,6 +45,7 @@ export type HistoryEvent = {
   source?: string;
   askedBy?: string;
   reason?: string;
+  additionalContext?: string;
   causedBy?: "Customer" | "Instructor" | "Ops" | "System";
   calendar?: { result: CalendarResult; blocks: CalendarBlock[]; note?: string };
   calendarLookup?: CalendarLookup;
