@@ -2493,6 +2493,9 @@ export const LearnerSchedulesManager = ({
   }, [isRescheduleModalOpen]);
   // NEW - Pause Lesson Dialog State
   const [isPauseDialogOpen, setIsPauseDialogOpen] = useState(false);
+  const [lessonStatusAction, setLessonStatusAction] = useState<
+    "pause" | "unassign"
+  >("pause");
 
   const [pauseReason, setPauseReason] = useState<"payment" | "other">(
     "payment",
@@ -2831,7 +2834,7 @@ export const LearnerSchedulesManager = ({
         status: newStatus,
       };
 
-      if (newStatus === "paused") {
+      if (newStatus === "paused" || newStatus === "unassigned") {
         updates.pause_reason = pauseReason;
         updates.pause_notes = pauseReason === "other" ? pauseNotes : null;
       }
@@ -2849,8 +2852,12 @@ export const LearnerSchedulesManager = ({
       if (error) throw error;
       await syncData();
       toast({
-        title: "Status Updated",
-        description: `Lesson marked as ${newStatus}.`,
+        title:
+          newStatus === "unassigned" ? "Lesson Unassigned" : "Status Updated",
+        description:
+          newStatus === "unassigned"
+            ? "The lesson remains on the learner’s schedule and the instructor’s slot is available for another booking."
+            : `Lesson marked as ${newStatus}.`,
       });
     } catch (error: any) {
       toast({
@@ -3499,6 +3506,7 @@ export const LearnerSchedulesManager = ({
                   onClick={() => {
                     setPauseType("all");
                     setPauseReason("payment");
+                    setLessonStatusAction("pause");
                     setPauseNotes("");
                     setIsPauseDialogOpen(true);
                   }}
@@ -3595,7 +3603,9 @@ export const LearnerSchedulesManager = ({
                     className={`flex items-center justify-between rounded-md border p-2 ${
                       schedule.status === "paused"
                         ? "border-rose-300 bg-rose-50 hover:bg-rose-100"
-                        : "hover:bg-gray-50"
+                        : schedule.status === "unassigned"
+                          ? "border-amber-300 bg-amber-50 hover:bg-amber-100"
+                          : "hover:bg-gray-50"
                     }`}
                   >
                     <div className="space-y-0.5">
@@ -3610,7 +3620,9 @@ export const LearnerSchedulesManager = ({
                         {schedule.start_time?.substring(0, 5) ?? "N/A"} -{" "}
                         {schedule.end_time?.substring(0, 5) ?? "N/A"}
                         <span className="mx-2">|</span>
-                        Instructor: {schedule.Instructor?.name ?? "Unassigned"}
+                        {schedule.status === "unassigned"
+                          ? `Previous instructor: ${schedule.Instructor?.name ?? "Unassigned"}`
+                          : `Instructor: ${schedule.Instructor?.name ?? "Unassigned"}`}
                       </div>
                       <div className="flex items-center gap-1.5 text-xs font-medium uppercase text-gray-600">
                         Status: {schedule.status ?? "N/A"}
@@ -3629,7 +3641,21 @@ export const LearnerSchedulesManager = ({
                             Paused
                           </span>
                         )}
+                        {schedule.status === "unassigned" && (
+                          <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold normal-case text-amber-800">
+                            Unassigned · slot available
+                          </span>
+                        )}
                       </div>
+                      {schedule.status === "unassigned" &&
+                        (schedule.pause_notes || schedule.pause_reason) && (
+                          <div className="text-xs text-amber-900">
+                            Reason:{" "}
+                            {schedule.pause_reason === "payment"
+                              ? "Due to Payment"
+                              : schedule.pause_notes || schedule.pause_reason}
+                          </div>
+                        )}
                     </div>
 
                     {schedule.status === "pending_payment" ? (
@@ -3673,7 +3699,7 @@ export const LearnerSchedulesManager = ({
                               </Button>
                             </DropdownMenuTrigger>
                             <DropdownMenuContent align="end">
-                              {!["completed", "missed"].includes(
+                              {!["completed", "missed", "unassigned"].includes(
                                 schedule.status ?? "",
                               ) && (
                                 <DropdownMenuItem
@@ -3728,7 +3754,7 @@ export const LearnerSchedulesManager = ({
                               >
                                 Reschedule
                               </DropdownMenuItem>
-                              {!["completed", "missed"].includes(
+                              {!["completed", "missed", "unassigned"].includes(
                                 schedule.status ?? "",
                               ) &&
                                 (schedule.status === "paused" ? (
@@ -3745,6 +3771,7 @@ export const LearnerSchedulesManager = ({
                                       setSelectedSchedule(schedule);
                                       setPauseReason("payment");
                                       setPauseType("single");
+                                      setLessonStatusAction("pause");
                                       setPauseNotes("");
                                       setIsPauseDialogOpen(true);
                                     }}
@@ -3752,6 +3779,22 @@ export const LearnerSchedulesManager = ({
                                     Pause Lesson
                                   </DropdownMenuItem>
                                 ))}
+                              {!["completed", "missed", "unassigned"].includes(
+                                schedule.status ?? "",
+                              ) && (
+                                <DropdownMenuItem
+                                  onClick={() => {
+                                    setSelectedSchedule(schedule);
+                                    setPauseReason("payment");
+                                    setPauseType("single");
+                                    setLessonStatusAction("unassign");
+                                    setPauseNotes("");
+                                    setIsPauseDialogOpen(true);
+                                  }}
+                                >
+                                  Unassign Lesson
+                                </DropdownMenuItem>
+                              )}
                             </DropdownMenuContent>
                           </DropdownMenu>
                         )}
@@ -4091,9 +4134,15 @@ export const LearnerSchedulesManager = ({
       <Dialog open={isPauseDialogOpen} onOpenChange={setIsPauseDialogOpen}>
         <DialogContent className="sm:max-w-md [&>button]:rounded-md [&>button]:border [&>button]:border-green-500 [&>button]:hover:bg-green-50">
           <DialogHeader>
-            <DialogTitle>Pause Lesson</DialogTitle>
+            <DialogTitle>
+              {lessonStatusAction === "unassign"
+                ? "Unassign Lesson"
+                : "Pause Lesson"}
+            </DialogTitle>
             <DialogDescription>
-              Select a reason for pausing this lesson.
+              {lessonStatusAction === "unassign"
+                ? "The lesson will remain on the learner’s schedule, while the instructor’s slot becomes available for another booking. Select a reason."
+                : "Select a reason for pausing this lesson."}
             </DialogDescription>
           </DialogHeader>
 
@@ -4134,7 +4183,11 @@ export const LearnerSchedulesManager = ({
                 <textarea
                   value={pauseNotes}
                   onChange={(e) => setPauseNotes(e.target.value)}
-                  placeholder="Enter reason for pausing lesson"
+                  placeholder={
+                    lessonStatusAction === "unassign"
+                      ? "Enter reason for unassigning lesson"
+                      : "Enter reason for pausing lesson"
+                  }
                   className="min-h-[90px] w-full rounded-md border border-gray-300 p-3 text-sm focus:outline-none focus:ring-2 focus:ring-green-500"
                 />
               </div>
@@ -4151,7 +4204,15 @@ export const LearnerSchedulesManager = ({
               <Button
                 disabled={pauseReason === "other" && pauseNotes.trim() === ""}
                 onClick={() => {
-                  if (pauseType === "single") {
+                  if (lessonStatusAction === "unassign") {
+                    if (!selectedSchedule) return;
+                    onUpdateStatus(
+                      selectedSchedule.id,
+                      "unassigned",
+                      pauseReason,
+                      pauseNotes,
+                    );
+                  } else if (pauseType === "single") {
                     if (!selectedSchedule) return;
 
                     onUpdateStatus(
@@ -4167,7 +4228,9 @@ export const LearnerSchedulesManager = ({
                   setIsPauseDialogOpen(false);
                 }}
               >
-                Pause
+                {lessonStatusAction === "unassign"
+                  ? "Unassign Lesson"
+                  : "Pause"}
               </Button>
             </div>
           </div>

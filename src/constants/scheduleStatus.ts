@@ -4,6 +4,8 @@ export const NON_OCCUPYING_SCHEDULE_STATUSES = [
   "cancelled",
   "rejected",
   "missed",
+  // Keep the learner's lesson visible while releasing the instructor slot.
+  "unassigned",
 ] as const;
 export const isCompletedSchedule = (status: string | null | undefined) =>
   status === "completed";

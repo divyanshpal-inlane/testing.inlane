@@ -4,6 +4,7 @@
 // tests/backend-suite.mjs sections C2/C3, which bundle this module with
 // esbuild the same way tests D1-D3 do for availability.ts.
 
+import { blocksInstructorSlot } from "@/constants/scheduleStatus";
 import type { BlockDetail } from "@/hooks/useSalesData";
 
 import { normalizePhone } from "./validation";
@@ -31,7 +32,7 @@ export function classifySlotConflict(
   const blocks = blocksIndex.get(instrId)?.get(date) ?? [];
   const bufferPhones: (string | null)[] = [];
   for (const b of blocks) {
-    if (["cancelled", "rejected", "missed"].includes(b.status)) continue;
+    if (!blocksInstructorSlot(b.status)) continue;
     const direct = b.startMinute < endMinute && startMinute < b.endMinute;
     if (direct) return { kind: "direct" };
     const buffered =

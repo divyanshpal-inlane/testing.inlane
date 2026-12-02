@@ -236,6 +236,7 @@ export type SlotTone =
   | "booked"
   | "completed"
   | "paused"
+  | "unassigned"
   | "other";
 
 /**
@@ -251,6 +252,8 @@ export function slotStatus(slot: Pick<OrderSlot, "tentative" | "status">): {
   const s = (slot.status ?? "").trim().toLowerCase();
   if (s === "completed") return { label: "Completed", tone: "completed" };
   if (s === "paused") return { label: "Paused", tone: "paused" };
+  if (s === "unassigned")
+    return { label: "Unassigned · slot available", tone: "unassigned" };
   if (s === "" || s === "booked" || s === "confirmed" || s === "hold") {
     return { label: "Booked", tone: "booked" };
   }

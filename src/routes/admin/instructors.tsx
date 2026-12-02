@@ -1535,7 +1535,12 @@ export default function InstructorsManagement() {
       latitude: instructor.latitude || null,
       longitude: instructor.longitude || null,
       car_fuel_type: instructor.car_fuel_type as
-        "petrol" | "diesel" | "ev" | "cng" | "lpg" | null,
+        | "petrol"
+        | "diesel"
+        | "ev"
+        | "cng"
+        | "lpg"
+        | null,
       unavailability: instructor.unavailability || [],
       serviceZone: null,
       serviceZoneId: null,
@@ -2389,7 +2394,12 @@ export default function InstructorsManagement() {
                   onValueChange={(value) =>
                     handleCarFuelChange(
                       value as
-                        "petrol" | "diesel" | "ev" | "cng" | "lpg" | null,
+                        | "petrol"
+                        | "diesel"
+                        | "ev"
+                        | "cng"
+                        | "lpg"
+                        | null,
                     )
                   }
                 >
@@ -6456,6 +6466,12 @@ export const InstructorSchedulePage = () => {
         card: "border-slate-200 bg-slate-50",
       };
     }
+    if (status === "unassigned") {
+      return {
+        block: "border-amber-700 bg-amber-400 text-amber-950",
+        card: "border-amber-200 bg-amber-50/30",
+      };
+    }
     if (status === "ongoing") {
       return {
         block: "border-blue-700 bg-blue-500 text-white",
@@ -7110,6 +7126,19 @@ export const InstructorSchedulePage = () => {
                                 "payment"
                                   ? "Due to payment"
                                   : schedule.pause_notes || "N/A"}
+                              </span>
+                            </div>
+                          )}
+                          {schedule.status?.toLowerCase() === "unassigned" && (
+                            <div className="rounded-lg border border-dashed border-amber-200 bg-amber-50/50 p-2.5 text-[11px] text-amber-900">
+                              <p className="mb-1 text-[9px] font-bold uppercase tracking-wider text-amber-700">
+                                Unassigned · slot available
+                              </p>
+                              <span className="block italic leading-relaxed">
+                                {schedule.pause_reason?.toLowerCase() ===
+                                "payment"
+                                  ? "Due to payment"
+                                  : schedule.pause_notes || "Other reason"}
                               </span>
                             </div>
                           )}
