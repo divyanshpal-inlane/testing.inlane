@@ -628,10 +628,11 @@ export function useSalesData() {
           const courseName =
             str(td.description) ||
             (r.course_id ? (courseNames.get(r.course_id) ?? "") : "");
-          const notes =
-            r.status === "paused" || r.status === "unassigned"
-              ? str(r.pause_notes) || str(r.pause_reason)
-              : "";
+          const notes = ["paused", "unassigned"].includes(
+            (r.status ?? "").trim().toLowerCase(),
+          )
+            ? str(r.pause_notes) || str(r.pause_reason)
+            : "";
           return {
             id: r.id,
             instructorId: r.instructor_id,
