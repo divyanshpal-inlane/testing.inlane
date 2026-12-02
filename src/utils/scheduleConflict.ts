@@ -1,4 +1,4 @@
-import { NON_OCCUPYING_SCHEDULE_STATUSES } from "@/constants/scheduleStatus";
+import { blocksInstructorSlot } from "@/constants/scheduleStatus";
 import { unavailabilityIntervalsForDate } from "@/lib/sales-dashboard/availability";
 import {
   dateToWeekdayLower,
@@ -27,8 +27,6 @@ export type ConflictCheckParams = {
   excludeScheduleId?: number | null;
 };
 
-const FREE_STATUSES = NON_OCCUPYING_SCHEDULE_STATUSES;
-
 function toMinutes(hhmm: string): number {
   const [h, m = "0"] = hhmm.split(":");
   return Number(h) * 60 + Number(m);
@@ -55,8 +53,7 @@ export async function checkScheduleConflict(
     .from("Schedule")
     .select("id, start_time, end_time, status, learner_id")
     .eq("instructor_id", instructorId)
-    .eq("date", date)
-    .not("status", "in", `(${FREE_STATUSES.join(",")})`);
+    .eq("date", date);
 
   if (excludeScheduleId != null) {
     scheduleQuery = scheduleQuery.neq("id", excludeScheduleId);
@@ -66,6 +63,7 @@ export async function checkScheduleConflict(
   if (scheduleError) throw scheduleError;
 
   for (const row of rows ?? []) {
+    if (!blocksInstructorSlot(row.status)) continue;
     if (!row.start_time || !row.end_time) continue;
     const rowStart = toMinutes(row.start_time);
     const rowEnd = toMinutes(row.end_time);
@@ -107,7 +105,7 @@ export function formatConflictMessage(conflicts: ScheduleConflict[]): string {
     const times = overlaps
       .map((c) =>
         c.type === "overlap"
-          ? `${c.schedule.start_time.slice(0, 5)}–${c.schedule.end_time.slice(0, 5)}`
+          ? `${c.schedule.start_time.slice(0, 5)}–${c.schedule.end_time.slice(0, 5)} (${c.schedule.status?.trim() || "unknown status"})`
           : "",
       )
       .filter(Boolean)

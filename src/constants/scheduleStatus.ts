@@ -14,4 +14,6 @@ export const isMissedSchedule = (status: string | null | undefined) =>
 export const canStartSchedule = (status: string | null | undefined) =>
   status === "booked";
 export const blocksInstructorSlot = (status: string | null | undefined) =>
-  !NON_OCCUPYING_SCHEDULE_STATUSES.some((s) => s === status);
+  !NON_OCCUPYING_SCHEDULE_STATUSES.some(
+    (nonOccupying) => nonOccupying === status?.trim().toLowerCase(),
+  );

@@ -67,7 +67,7 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useToast } from "@/components/ui/use-toast";
 import { COURSES_DATA, demoLessonOffsetFor } from "@/constants/courses";
-import { NON_OCCUPYING_SCHEDULE_STATUSES } from "@/constants/scheduleStatus";
+import { blocksInstructorSlot } from "@/constants/scheduleStatus";
 import { uniqueAdminLearners } from "@/lib/admin-learner-list";
 import { fetchAdminSchedules } from "@/lib/admin-schedules";
 import { sendMultiEventCalendarInvite } from "@/lib/calendarUtils";
@@ -3329,22 +3329,21 @@ export const LearnerSchedulesManager = ({
           supabase
             .from("Schedule")
             .select(
-              "id, date, start_time, end_time, instructor_id, Learner(name)",
+              "id, date, start_time, end_time, status, instructor_id, Learner(name)",
             )
             .eq("instructor_id", instructorId)
             .in("date", Array.from(dates))
-            .not(
-              "status",
-              "in",
-              `(${NON_OCCUPYING_SCHEDULE_STATUSES.join(",")})`,
-            )
             .not("isTentative", "eq", true),
         ),
       );
 
       const allExisting: any[] = [];
       for (const result of conflictResults) {
-        if (!result.error && result.data) allExisting.push(...result.data);
+        if (!result.error && result.data) {
+          allExisting.push(
+            ...result.data.filter((row) => blocksInstructorSlot(row.status)),
+          );
+        }
       }
 
       const conflicts: string[] = [];

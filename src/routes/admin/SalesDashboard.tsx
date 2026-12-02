@@ -3472,7 +3472,7 @@ export default function SalesDashboard() {
       if (free) {
         const unassigned = (blocksIndex.get(instrId)?.get(date) ?? []).find(
           (block) =>
-            block.status === "unassigned" &&
+            block.status?.trim().toLowerCase() === "unassigned" &&
             minute >= block.startMinute &&
             minute < block.endMinute,
         );
@@ -3537,7 +3537,11 @@ export default function SalesDashboard() {
       let cover: BlockDetail | null = null;
       let coverIsDirect = false;
       for (const b of blocks) {
-        if (["cancelled", "rejected", "unassigned"].includes(b.status))
+        if (
+          ["cancelled", "rejected", "unassigned"].includes(
+            b.status.trim().toLowerCase(),
+          )
+        )
           continue;
         // A "direct" match means `minute` literally falls inside this
         // block's own [startMinute, endMinute) span — this is a real,
