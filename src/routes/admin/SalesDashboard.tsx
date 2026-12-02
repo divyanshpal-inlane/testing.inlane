@@ -129,6 +129,7 @@ const SLOT_KIND_LABELS: Record<SlotInfo["kind"], string> = {
   tentative: "Tentative",
   booked: "Booked",
   paused: "Paused",
+  unassigned: "Unassigned · slot available",
   unavailable: "Unavailable",
   pending: "In this booking",
   "pending-blocked": "Blocked",
@@ -167,6 +168,7 @@ interface SlotInfo {
     | "tentative"
     | "booked"
     | "paused"
+    | "unassigned"
     | "unavailable"
     | "pending"
     | "pending-blocked"
@@ -474,6 +476,9 @@ const TT_HOURS = Array.from({ length: 18 }, (_, i) => i + 5);
 // Mirrors InstructorSchedulePage's getScheduleColors() block classes exactly,
 // mapped through the SlotInfo states this dashboard produces.
 function ttBlockClass(kind: SlotInfo["kind"], statusLabel: string): string {
+  if (kind === "unassigned") {
+    return "border-amber-700 bg-amber-400 text-amber-950";
+  }
   if (kind === "tentative") {
     return "border-amber-600 bg-amber-400 text-amber-950";
   }
@@ -3389,7 +3394,9 @@ export default function SalesDashboard() {
       const timeLabel = `${minutesToTime(minute)}–${minutesToTime(minute + (config?.gridMinutes ?? 30))}`;
 
       const unavail = (instr?.unavailability ?? null) as
-        unknown[] | null | undefined;
+        | unknown[]
+        | null
+        | undefined;
       const weekday = dateToWeekdayLower(date);
       const blockedByUnavail =
         unavail != null && isTimeUnavailable(unavail, date, weekday, minute);
@@ -3463,6 +3470,60 @@ export default function SalesDashboard() {
       }
 
       if (free) {
+        const unassigned = (blocksIndex.get(instrId)?.get(date) ?? []).find(
+          (block) =>
+            block.status === "unassigned" &&
+            minute >= block.startMinute &&
+            minute < block.endMinute,
+        );
+        if (unassigned) {
+          const slotLen = config?.gridMinutes ?? 30;
+          const firstMinute = timeStarts[0] ?? 0;
+          const anchorMinute =
+            firstMinute +
+            Math.floor((unassigned.startMinute - firstMinute) / slotLen) *
+              slotLen;
+          const visibleEnd = (timeStarts.at(-1) ?? 0) + slotLen;
+          const scheduleBlock =
+            minute === anchorMinute && anchorMinute < visibleEnd
+              ? {
+                  customerName: unassigned.learnerName || "Unassigned lesson",
+                  lessonNumber: unassigned.lessonNumber,
+                  startMinute: unassigned.startMinute,
+                  endMinute: Math.min(unassigned.endMinute, visibleEnd),
+                  statusLabel: "Unassigned · slot available",
+                  span: Math.max(
+                    1,
+                    Math.ceil(
+                      (Math.min(unassigned.endMinute, visibleEnd) -
+                        anchorMinute) /
+                        slotLen,
+                    ),
+                  ),
+                }
+              : undefined;
+          return {
+            title: "Unassigned lesson · slot available",
+            detail: [
+              `${minutesToTime(unassigned.startMinute)}–${minutesToTime(unassigned.endMinute)}`,
+              `Instructor: ${name}`,
+              ...(unassigned.learnerName
+                ? [`Learner: ${unassigned.learnerName}`]
+                : []),
+              ...(unassigned.pauseReason
+                ? [`Reason: ${unassigned.pauseReason}`]
+                : []),
+              ...(unassigned.notes &&
+              unassigned.notes !== unassigned.pauseReason
+                ? [`Notes: ${unassigned.notes}`]
+                : []),
+              "This time is available to book for another learner.",
+            ],
+            kind: "unassigned",
+            deleteAction: null,
+            scheduleBlock,
+          };
+        }
         return {
           title: "Free",
           detail: [timeLabel, `Instructor: ${name}`],
@@ -3476,7 +3537,8 @@ export default function SalesDashboard() {
       let cover: BlockDetail | null = null;
       let coverIsDirect = false;
       for (const b of blocks) {
-        if (b.status === "cancelled" || b.status === "rejected") continue;
+        if (["cancelled", "rejected", "unassigned"].includes(b.status))
+          continue;
         // A "direct" match means `minute` literally falls inside this
         // block's own [startMinute, endMinute) span — this is a real,
         // unambiguous booking/paused/etc. A block only reachable via its

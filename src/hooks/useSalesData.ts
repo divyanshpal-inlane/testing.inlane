@@ -629,8 +629,8 @@ export function useSalesData() {
             str(td.description) ||
             (r.course_id ? (courseNames.get(r.course_id) ?? "") : "");
           const notes =
-            r.status === "paused"
-              ? str(r.pause_reason) || str(r.pause_notes)
+            r.status === "paused" || r.status === "unassigned"
+              ? str(r.pause_notes) || str(r.pause_reason)
               : "";
           return {
             id: r.id,
