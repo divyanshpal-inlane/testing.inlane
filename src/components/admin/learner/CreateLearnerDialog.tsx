@@ -87,7 +87,82 @@ type CreateLearnerPayload = CreateLearnerBasePayload &
 
 interface CreateLearnerResponse {
   learner: { id: string };
-  enrollment?: { id: string } | null;
+  enrollment?: {
+    id: string;
+    created_by_actor_name?: string | null;
+  } | null;
+}
+
+async function stampEnrollmentActorIfMissing(enrollmentId: string) {
+  try {
+    const { data: userRes } = await supabase.auth.getUser();
+    const user = userRes?.user;
+    if (!user) return;
+
+    const digits = String(user.phone ?? "").replace(/\D/g, "");
+    const phone10 = digits.length >= 10 ? digits.slice(-10) : "";
+
+    let actorName: string | null = null;
+    let actorRole: string | null = null;
+
+    const { data: adminById } = await supabase
+      .from("Admin")
+      .select("name")
+      .eq("id", user.id)
+      .maybeSingle();
+
+    if (adminById?.name) {
+      actorName = adminById.name;
+      actorRole = "ops";
+    } else if (phone10.length === 10) {
+      const { data: adminByPhone } = await supabase
+        .from("Admin")
+        .select("name")
+        .ilike("phone", `%${phone10}`)
+        .limit(1)
+        .maybeSingle();
+
+      if (adminByPhone?.name) {
+        actorName = adminByPhone.name;
+        actorRole = "ops";
+      } else {
+        const { data: userRow } = await (supabase as any)
+          .from("User")
+          .select("id, name")
+          .ilike("phone", `%${phone10}`)
+          .limit(1)
+          .maybeSingle();
+
+        if (userRow?.id) {
+          actorName = userRow.name ?? null;
+          const { data: perms } = await (supabase as any)
+            .from("user_permissions")
+            .select("permission")
+            .eq("user_id", userRow.id);
+          const permSet = new Set((perms ?? []).map((p: any) => p.permission));
+          if (permSet.has("sales_dashboard") && !permSet.has("schedule_management")) {
+            actorRole = "sales";
+          } else if (permSet.has("schedule_management")) {
+            actorRole = "ops";
+          } else {
+            actorRole = "staff";
+          }
+        }
+      }
+    }
+
+    await supabase
+      .from("enrollment")
+      .update({
+        created_by_actor_id: user.id,
+        created_by_source: "sales_dashboard",
+        created_by_actor_name: actorName,
+        created_by_actor_role: actorRole,
+      } as never)
+      .eq("id", enrollmentId);
+  } catch {
+    // Best-effort attribution; never block learner creation.
+  }
 }
 
 // Predefined courses with their IDs and durations
@@ -822,6 +897,9 @@ export function CreateLearnerDialog({
       if (responseData && responseData.learner && responseData.learner.id) {
         const data = responseData;
         const enrollmentId = data.enrollment ? data.enrollment.id : null;
+        if (enrollmentId && !data.enrollment?.created_by_actor_name) {
+          await stampEnrollmentActorIfMissing(enrollmentId);
+        }
 
         toast({
           title: "Success",
