@@ -1,3 +1,4 @@
+import { NON_OCCUPYING_SCHEDULE_STATUSES } from "@/constants/scheduleStatus";
 import { unavailabilityIntervalsForDate } from "@/lib/sales-dashboard/availability";
 import {
   dateToWeekdayLower,
@@ -26,7 +27,7 @@ export type ConflictCheckParams = {
   excludeScheduleId?: number | null;
 };
 
-const FREE_STATUSES = ["cancelled", "rejected", "missed"];
+const FREE_STATUSES = NON_OCCUPYING_SCHEDULE_STATUSES;
 
 function toMinutes(hhmm: string): number {
   const [h, m = "0"] = hhmm.split(":");
