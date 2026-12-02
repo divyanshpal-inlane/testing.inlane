@@ -317,15 +317,27 @@ export default function AdminSchedules() {
     isRefetching,
   ]);
 
-  // Flatten all pages into a single array
-  // Each page is now { data: [], hasMoreInDb: boolean }, so extract the data arrays
+  // Flatten all pages into a single array.
+  // Each page is { data: [], hasMoreInDb: boolean } in the new format.
+  //
+  // Dedupe by request id: the queue uses offset pagination, so a request
+  // created while later pages are loading shifts down and can appear on two
+  // pages. Without this, the newest requests show twice in New Schedules.
   const requests = useMemo(() => {
     if (!requestsData?.pages) return [];
+    const seen = new Set<string>();
     return requestsData.pages.flatMap((page) => {
-      // Handle both old format (array) and new format ({ data: array, hasMoreInDb: boolean })
-      if (Array.isArray(page)) return page;
-      if (page && Array.isArray(page.data)) return page.data;
-      return [];
+      const rows = Array.isArray(page)
+        ? page
+        : page && Array.isArray(page.data)
+          ? page.data
+          : [];
+      return rows.filter((request) => {
+        const id = (request as { id?: string } | null)?.id;
+        if (!id || seen.has(id)) return false;
+        seen.add(id);
+        return true;
+      });
     });
   }, [requestsData]);
   const [selectedSchedule, setSelectedSchedule] = useState<any>(null);
