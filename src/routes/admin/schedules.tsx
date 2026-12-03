@@ -3756,7 +3756,9 @@ export const LearnerSchedulesManager = ({
                                   setIsRescheduleModalOpen(true);
                                 }}
                               >
-                                Reschedule
+                                {schedule.status === "unassigned"
+                                  ? "Assign Lesson"
+                                  : "Reschedule"}
                               </DropdownMenuItem>
                               {!["completed", "missed", "unassigned"].includes(
                                 schedule.status ?? "",
@@ -3942,8 +3944,16 @@ export const LearnerSchedulesManager = ({
       >
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Reschedule Lesson</DialogTitle>
-            <DialogDescription>Set reschedule date and time</DialogDescription>
+            <DialogTitle>
+              {selectedSchedule?.status === "unassigned"
+                ? "Assign Lesson"
+                : "Reschedule Lesson"}
+            </DialogTitle>
+            <DialogDescription>
+              {selectedSchedule?.status === "unassigned"
+                ? "The previous instructor and time are prefilled. Keep them to reclaim the original slot if it is still available, or choose another time."
+                : "Set reschedule date and time"}
+            </DialogDescription>
           </DialogHeader>
 
           <div className="space-y-4">
@@ -4107,6 +4117,12 @@ export const LearnerSchedulesManager = ({
                   value={changeReason}
                   onChange={setChangeReason}
                 />
+                {selectedSchedule.status === "unassigned" && (
+                  <p className="rounded-md border border-teal-200 bg-teal-50 p-3 text-sm text-teal-900">
+                    Saving restores this lesson to Booked and clears its
+                    unassignment reason. The slot must still be available.
+                  </p>
+                )}
                 <div className="flex justify-end gap-2 pt-4">
                   <Button
                     variant="outline"
@@ -4126,7 +4142,9 @@ export const LearnerSchedulesManager = ({
                       ? "Saving..."
                       : rescheduleSlotHasPassed
                         ? "Record as completed"
-                        : "Save Changes"}
+                        : selectedSchedule.status === "unassigned"
+                          ? "Assign Lesson"
+                          : "Save Changes"}
                   </Button>
                 </div>
               </div>

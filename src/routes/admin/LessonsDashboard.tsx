@@ -47,6 +47,7 @@ const STATUS_OPTIONS: { key: string; label: string }[] = [
   { key: "paused", label: "Paused" },
   { key: "cancelled", label: "Cancelled" },
   { key: "missed", label: "Missed (outcome review)" },
+  { key: "unassigned", label: "Unassigned" },
 ];
 
 const ALL_STATUS_KEYS = STATUS_OPTIONS.map((o) => o.key);
@@ -65,6 +66,7 @@ const statusBadgeClass: Record<string, string> = {
   pending_payment: "bg-purple-100 text-purple-900 border-purple-300",
   cancelled: "bg-red-100 text-red-900 border-red-300",
   missed: "bg-orange-100 text-orange-900 border-orange-300",
+  unassigned: "bg-teal-100 text-teal-900 border-teal-300",
 };
 
 export default function LessonsDashboard() {
