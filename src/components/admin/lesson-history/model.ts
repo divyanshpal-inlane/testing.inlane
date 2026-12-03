@@ -56,6 +56,7 @@ export type Lesson = {
   id: string;
   customerId: string;
   purchaseId?: string;
+  courseName?: string;
   number?: string;
   status: string;
   slot?: Slot;

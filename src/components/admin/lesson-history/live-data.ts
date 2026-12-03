@@ -59,6 +59,7 @@ export function formatSourceScreen(source?: string | null): string | undefined {
   const map: Record<string, string> = {
     sales_dashboard: "Sales Dashboard",
     add_tentative_form: "Add Tentative form",
+    instructor_calendar: "Instructor Management",
     schedule_management: "Schedule Management",
     ops_console: "Schedule Management",
     ops_direct: "Schedule Management",
@@ -458,6 +459,9 @@ export async function searchLiveCustomers(
       "tentative_details->>phone",
       `%${digits.slice(-10)}%`,
     );
+  } else if (!isNumericQuery) {
+    const safeQ = q.replace(/[%_]/g, "\\$&");
+    holdQuery = holdQuery.ilike("tentative_details->>name", `%${safeQ}%`);
   }
 
   const { data: unlinkedHolds } = await holdQuery;
@@ -467,6 +471,7 @@ export async function searchLiveCustomers(
     holdPhone: string;
     holdPhone10: string;
     enrId: string;
+    learnerId: string;
   }> = [];
 
   for (const hold of unlinkedHolds ?? []) {
@@ -485,10 +490,11 @@ export async function searchLiveCustomers(
       holdPhone,
       holdPhone10,
       enrId: typeof td.enrollment_id === "string" ? td.enrollment_id.trim() : "",
+      learnerId: typeof td.learner_id === "string" ? td.learner_id.trim() : "",
     });
   }
 
-  // Resolve any matched unlinked holds against real Learner rows (by enrollment_id or 10-digit phone)
+  // Resolve any matched unlinked holds against real Learner rows (by enrollment_id, learner_id, or 10-digit phone)
   const extraEnrIds = [
     ...new Set(matchedHolds.map((h) => h.enrId).filter(Boolean)),
   ];
@@ -501,7 +507,11 @@ export async function searchLiveCustomers(
     ),
   ];
 
-  const extraLearnerIds = new Set<string>();
+  const extraLearnerIds = new Set<string>(
+    matchedHolds
+      .map((h) => h.learnerId)
+      .filter((id) => /^[0-9a-f-]{36}$/i.test(id) && !results.has(id)),
+  );
   if (extraEnrIds.length > 0) {
     const { data: enrRows } = await sb
       .from("enrollment")
@@ -535,10 +545,26 @@ export async function searchLiveCustomers(
     for (const row of extraByPhone ?? []) registerLearner(row);
   }
 
+  const learnerCountByExactName = new Map<string, number>();
+  for (const cust of results.values()) {
+    const clean = cust.name.trim().toLowerCase();
+    if (clean) {
+      learnerCountByExactName.set(
+        clean,
+        (learnerCountByExactName.get(clean) ?? 0) + 1,
+      );
+    }
+  }
+
   for (const h of matchedHolds) {
     if (
+      (h.learnerId && results.has(h.learnerId)) ||
       (h.holdPhone10.length >= 10 && learnerByPhone10.has(h.holdPhone10)) ||
-      (h.enrId && resolvedEnrIds.has(h.enrId))
+      (h.enrId && resolvedEnrIds.has(h.enrId)) ||
+      (!h.holdPhone10 &&
+        !h.enrId &&
+        !h.learnerId &&
+        learnerCountByExactName.get(h.holdName.toLowerCase()) === 1)
     ) {
       continue;
     }
@@ -731,7 +757,58 @@ function describeEnrollmentCourse(
   return { name, bought, isTopup, isDemo, isCustom, isRtoOnly };
 }
 
-function buildHoldFilters(p10: string, enrIds: string[]) {
+function resolveAuditEventActor(
+  row: Record<string, any>,
+  eventName: string,
+  rowTd: Record<string, any>,
+): Person | undefined {
+  const fromRow = makePerson(row.actor_name, row.actor_role);
+  if (fromRow) return fromRow;
+  if (eventName !== "Held") return undefined;
+
+  const creatorName =
+    typeof rowTd.created_by_name === "string"
+      ? rowTd.created_by_name.trim()
+      : "";
+  const creatorRole =
+    typeof rowTd.created_by_role === "string"
+      ? rowTd.created_by_role.trim()
+      : "";
+  if (creatorName) {
+    return makePerson(creatorName, creatorRole || "ops");
+  }
+
+  const salesName =
+    typeof rowTd.sales_agent === "string" && rowTd.sales_agent.trim()
+      ? rowTd.sales_agent.trim()
+      : typeof rowTd.leadName === "string"
+        ? rowTd.leadName.trim()
+        : "";
+  return salesName ? makePerson(salesName, "sales") : undefined;
+}
+
+function resolveAuditEventSource(
+  row: Record<string, any>,
+  matchedCe: Record<string, any> | undefined,
+  eventName: string,
+  rowTd: Record<string, any>,
+): string | undefined {
+  if (matchedCe?.source) return formatSourceScreen(matchedCe.source);
+  if (
+    eventName === "Held" &&
+    typeof rowTd.created_by_source === "string" &&
+    rowTd.created_by_source.trim()
+  ) {
+    return formatSourceScreen(rowTd.created_by_source);
+  }
+  return formatSourceScreen(row.source);
+}
+
+function buildHoldFilters(
+  p10: string,
+  enrIds: string[],
+  learnerId?: string,
+) {
   const scheduleOr: string[] = [];
   const auditOr: string[] = [];
   if (p10.length >= 10) {
@@ -748,6 +825,11 @@ function buildHoldFilters(p10: string, enrIds: string[]) {
     auditOr.push(`old_data->tentative_details->>enrollment_id.in.${inList}`);
     auditOr.push(`new_data->>enrollment_id.in.${inList}`);
     auditOr.push(`old_data->>enrollment_id.in.${inList}`);
+  }
+  if (learnerId && /^[0-9a-f-]{36}$/i.test(learnerId)) {
+    scheduleOr.push(`tentative_details->>learner_id.eq.${learnerId}`);
+    auditOr.push(`new_data->tentative_details->>learner_id.eq.${learnerId}`);
+    auditOr.push(`old_data->tentative_details->>learner_id.eq.${learnerId}`);
   }
   return { scheduleOr, auditOr };
 }
@@ -817,35 +899,90 @@ export async function loadLiveCustomerHistory(
     reschedReqs = rrRes.data ?? [];
 
     // Also fetch Sales Dashboard / Instructor Management tentative holds where
-    // Schedule.learner_id is NULL (linked via tentative_details.enrollment_id or phone),
+    // Schedule.learner_id is NULL (linked via tentative_details.enrollment_id,
+    // tentative_details.learner_id, phone, or phoneless exact-name fallback),
     // plus their schedule_audit_log rows so active & deleted holds both appear.
     const enrIds = enrollments.map((e) => String(e.id)).filter(Boolean);
     const p10 = digitsOnly(customer.phone).slice(-10);
-    const { scheduleOr, auditOr } = buildHoldFilters(p10, enrIds);
+    const { scheduleOr, auditOr } = buildHoldFilters(p10, enrIds, customer.id);
+    const cleanName = customer.name.trim();
+    const safeNamePattern = cleanName.replace(/[%_]/g, "\\$&");
 
-    const [holdSchRes, holdAudRes] = await Promise.all([
-      scheduleOr.length > 0
-        ? sb
-            .from("Schedule")
-            .select("*, Lesson(id, number)")
-            .is("learner_id", null)
-            .or(scheduleOr.join(","))
-            .order("date", { ascending: true })
-            .order("start_time", { ascending: true })
-            .then((r: any) => (r.error ? { data: [] } : r))
-        : Promise.resolve({ data: [] }),
-      auditOr.length > 0
-        ? sb
-            .from("schedule_audit_log")
-            .select("*")
-            .or(auditOr.join(","))
-            .order("changed_at", { ascending: true })
-            .then((r: any) => (r.error ? { data: [] } : r))
-        : Promise.resolve({ data: [] }),
-    ]);
+    const isPhonelessNameMatch = (td: Record<string, any> | undefined) => {
+      if (!td) return false;
+      const tdPhone = String(td.phone ?? "").trim();
+      const tdLid = String(td.learner_id ?? "").trim();
+      const tdEnr = String(td.enrollment_id ?? "").trim();
+      if (tdPhone || tdLid || tdEnr) return false;
+      return String(td.name ?? "").trim().toLowerCase() === cleanName.toLowerCase();
+    };
+
+    const [holdSchRes, holdAudRes, nameHoldSchRes, nameHoldAudNewRes, nameHoldAudOldRes] =
+      await Promise.all([
+        scheduleOr.length > 0
+          ? sb
+              .from("Schedule")
+              .select("*, Lesson(id, number)")
+              .is("learner_id", null)
+              .or(scheduleOr.join(","))
+              .order("date", { ascending: true })
+              .order("start_time", { ascending: true })
+              .then((r: any) => (r.error ? { data: [] } : r))
+          : Promise.resolve({ data: [] }),
+        auditOr.length > 0
+          ? sb
+              .from("schedule_audit_log")
+              .select("*")
+              .or(auditOr.join(","))
+              .order("changed_at", { ascending: true })
+              .then((r: any) => (r.error ? { data: [] } : r))
+          : Promise.resolve({ data: [] }),
+        cleanName.length >= 3
+          ? sb
+              .from("Schedule")
+              .select("*, Lesson(id, number)")
+              .is("learner_id", null)
+              .eq("isTentative", true)
+              .is("tentative_details->>phone", null)
+              .ilike("tentative_details->>name", safeNamePattern)
+              .then((r: any) => (r.error ? { data: [] } : r))
+          : Promise.resolve({ data: [] }),
+        cleanName.length >= 3
+          ? sb
+              .from("schedule_audit_log")
+              .select("*")
+              .is("new_data->>learner_id", null)
+              .ilike("new_data->tentative_details->>name", safeNamePattern)
+              .then((r: any) => (r.error ? { data: [] } : r))
+          : Promise.resolve({ data: [] }),
+        cleanName.length >= 3
+          ? sb
+              .from("schedule_audit_log")
+              .select("*")
+              .is("old_data->>learner_id", null)
+              .ilike("old_data->tentative_details->>name", safeNamePattern)
+              .then((r: any) => (r.error ? { data: [] } : r))
+          : Promise.resolve({ data: [] }),
+      ]);
+
+    const matchingPhonelessSch = (nameHoldSchRes.data ?? []).filter((s: any) =>
+      isPhonelessNameMatch(s.tentative_details),
+    );
+    const matchingPhonelessAud = [
+      ...(nameHoldAudNewRes.data ?? []),
+      ...(nameHoldAudOldRes.data ?? []),
+    ].filter((r: any) =>
+      isPhonelessNameMatch(
+        r.new_data?.tentative_details ?? r.old_data?.tentative_details,
+      ),
+    );
 
     const mergedSched = new Map<number, any>();
-    for (const s of [...schedules, ...(holdSchRes.data ?? [])]) {
+    for (const s of [
+      ...schedules,
+      ...(holdSchRes.data ?? []),
+      ...matchingPhonelessSch,
+    ]) {
       const sid = Number(s.id);
       if (sid && !mergedSched.has(sid)) mergedSched.set(sid, s);
     }
@@ -860,6 +997,7 @@ export async function loadLiveCustomerHistory(
       ...(audNewRes.data ?? []),
       ...(audOldRes.data ?? []),
       ...(holdAudRes.data ?? []),
+      ...matchingPhonelessAud,
     ]) {
       dedupAudit.set(row.id, row);
     }
@@ -867,17 +1005,59 @@ export async function loadLiveCustomerHistory(
       String(a.changed_at).localeCompare(String(b.changed_at)),
     );
   } else {
-    // Unlinked holds without learner_id
+    // Unlinked holds without learner_id — filter directly at DB level so holds beyond 1,000 rows are never cut off
     const targetDigits = customer.unlinkedHoldKey?.phone || "";
-    const targetName = (customer.unlinkedHoldKey?.name || "").toLowerCase();
+    const targetNameRaw = (customer.unlinkedHoldKey?.name || "").trim();
+    const targetName = targetNameRaw.toLowerCase();
+    const safeTargetPattern = targetNameRaw.replace(/[%_]/g, "\\$&");
     const { auditOr } = buildHoldFilters(targetDigits, []);
-    const [{ data: holdRows }, holdAudRes] = await Promise.all([
-      sb
-        .from("Schedule")
-        .select("*, Lesson(id, number)")
-        .eq("isTentative", true)
-        .is("learner_id", null)
-        .order("date", { ascending: true }),
+
+    const matchesUnlinkedRow = (td: Record<string, any> | undefined, leadName?: unknown) => {
+      if (targetDigits) {
+        return digitsOnly(td?.phone).endsWith(targetDigits);
+      }
+      const rowName = String(td?.name || leadName || "").trim().toLowerCase();
+      return Boolean(targetName && rowName === targetName);
+    };
+
+    const [
+      holdByPhoneRes,
+      holdByNameRes,
+      holdByLeadRes,
+      holdAudRes,
+      audByNameNewRes,
+      audByNameOldRes,
+    ] = await Promise.all([
+      targetDigits
+        ? sb
+            .from("Schedule")
+            .select("*, Lesson(id, number)")
+            .eq("isTentative", true)
+            .is("learner_id", null)
+            .ilike("tentative_details->>phone", `%${targetDigits}%`)
+            .order("date", { ascending: true })
+            .then((r: any) => (r.error ? { data: [] } : r))
+        : Promise.resolve({ data: [] }),
+      !targetDigits && safeTargetPattern
+        ? sb
+            .from("Schedule")
+            .select("*, Lesson(id, number)")
+            .eq("isTentative", true)
+            .is("learner_id", null)
+            .ilike("tentative_details->>name", safeTargetPattern)
+            .order("date", { ascending: true })
+            .then((r: any) => (r.error ? { data: [] } : r))
+        : Promise.resolve({ data: [] }),
+      !targetDigits && safeTargetPattern
+        ? sb
+            .from("Schedule")
+            .select("*, Lesson(id, number)")
+            .eq("isTentative", true)
+            .is("learner_id", null)
+            .ilike("leadName", safeTargetPattern)
+            .order("date", { ascending: true })
+            .then((r: any) => (r.error ? { data: [] } : r))
+        : Promise.resolve({ data: [] }),
       auditOr.length > 0
         ? sb
             .from("schedule_audit_log")
@@ -886,13 +1066,59 @@ export async function loadLiveCustomerHistory(
             .order("changed_at", { ascending: true })
             .then((r: any) => (r.error ? { data: [] } : r))
         : Promise.resolve({ data: [] }),
+      !targetDigits && safeTargetPattern
+        ? sb
+            .from("schedule_audit_log")
+            .select("*")
+            .is("new_data->>learner_id", null)
+            .ilike("new_data->tentative_details->>name", safeTargetPattern)
+            .order("changed_at", { ascending: true })
+            .then((r: any) => (r.error ? { data: [] } : r))
+        : Promise.resolve({ data: [] }),
+      !targetDigits && safeTargetPattern
+        ? sb
+            .from("schedule_audit_log")
+            .select("*")
+            .is("old_data->>learner_id", null)
+            .ilike("old_data->tentative_details->>name", safeTargetPattern)
+            .order("changed_at", { ascending: true })
+            .then((r: any) => (r.error ? { data: [] } : r))
+        : Promise.resolve({ data: [] }),
     ]);
-    schedules = (holdRows ?? []).filter((h: any) => {
+
+    const dedupHoldSched = new Map<number, any>();
+    for (const h of [
+      ...(holdByPhoneRes.data ?? []),
+      ...(holdByNameRes.data ?? []),
+      ...(holdByLeadRes.data ?? []),
+    ]) {
       const td = (h.tentative_details ?? {}) as Record<string, any>;
-      if (targetDigits) return digitsOnly(td.phone).endsWith(targetDigits);
-      return String(td.name || h.leadName || "").trim().toLowerCase() === targetName;
-    });
-    auditRows = [...(holdAudRes.data ?? [])].sort((a, b) =>
+      if (!matchesUnlinkedRow(td, h.leadName)) continue;
+      const sid = Number(h.id);
+      if (sid && !dedupHoldSched.has(sid)) dedupHoldSched.set(sid, h);
+    }
+    schedules = [...dedupHoldSched.values()].sort((a, b) =>
+      `${a.date || ""} ${a.start_time || ""}`.localeCompare(
+        `${b.date || ""} ${b.start_time || ""}`,
+      ),
+    );
+
+    const dedupHoldAud = new Map<string, any>();
+    for (const row of holdAudRes.data ?? []) {
+      dedupHoldAud.set(row.id, row);
+    }
+    for (const row of [
+      ...(audByNameNewRes.data ?? []),
+      ...(audByNameOldRes.data ?? []),
+    ]) {
+      const td = (row.new_data?.tentative_details ??
+        row.old_data?.tentative_details) as Record<string, any> | undefined;
+      const lead = row.new_data?.leadName ?? row.old_data?.leadName;
+      if (matchesUnlinkedRow(td, lead) && !String(td?.phone ?? "").trim()) {
+        dedupHoldAud.set(row.id, row);
+      }
+    }
+    auditRows = [...dedupHoldAud.values()].sort((a, b) =>
       String(a.changed_at).localeCompare(String(b.changed_at)),
     );
   }
@@ -1169,13 +1395,8 @@ export async function loadLiveCustomerHistory(
       const rowTd = (newD.tentative_details ??
         oldD.tentative_details ??
         td) as Record<string, any>;
-      const actor =
-        makePerson(row.actor_name, row.actor_role) ??
-        (info.event === "Held" &&
-        typeof rowTd.sales_agent === "string" &&
-        rowTd.sales_agent.trim()
-          ? makePerson(rowTd.sales_agent, "sales")
-          : undefined);
+      const actor = resolveAuditEventActor(row, info.event, rowTd);
+      const source = resolveAuditEventSource(row, matchedCe, info.event, rowTd);
 
       lessonEvents.push({
         id: `audit-${row.id}`,
@@ -1188,7 +1409,7 @@ export async function loadLiveCustomerHistory(
         before,
         after,
         actor,
-        source: formatSourceScreen(matchedCe?.source || row.source),
+        source,
         askedBy: matchedCe
           ? mapAskedBy(
               pickInitiator(matchedCe.request_initiator, matchedCe.initiator),
@@ -1280,8 +1501,13 @@ export async function loadLiveCustomerHistory(
     if (isLegacy && s.created_at) {
       const legacyInstr = slot?.instructor || "Instructor";
       const legacyEventName = isTentative ? "Held" : "Confirmed";
-      const salesAgentName =
-        typeof td.sales_agent === "string" ? td.sales_agent.trim() : "";
+      const legacyActor = resolveAuditEventActor({}, legacyEventName, td);
+      const legacySourceRaw =
+        (isTentative &&
+        typeof td.created_by_source === "string" &&
+        td.created_by_source.trim()
+          ? td.created_by_source
+          : s.created_by_source) || (isTentative ? "sales_dashboard" : undefined);
       lessonEvents.push({
         id: `legacy-init-${sid}`,
         lessonId,
@@ -1294,12 +1520,8 @@ export async function loadLiveCustomerHistory(
         at: s.created_at,
         event: legacyEventName,
         after: slot,
-        actor: salesAgentName
-          ? { name: salesAgentName, team: "Sales" }
-          : undefined,
-        source: isTentative
-          ? formatSourceScreen(s.created_by_source || "sales_dashboard")
-          : formatSourceScreen(s.created_by_source),
+        actor: legacyActor,
+        source: formatSourceScreen(legacySourceRaw),
         legacy: true,
         calendarLookup:
           currentInstrId && slot
@@ -1407,11 +1629,19 @@ export async function loadLiveCustomerHistory(
 
     const heldEv = lessonEvents.find((e) => e.event === "Held");
     const confirmedEv = lessonEvents.find((e) => e.event === "Confirmed");
+    const rawHoldCourseLabel = String(
+      td.course_name || td.service_label || td.course || "",
+    ).trim();
+    const fallbackCourseName = !purchase
+      ? (s.course_id ? lookups.courses.get(String(s.course_id))?.name : undefined) ||
+        (rawHoldCourseLabel ? formatCourseTitle(rawHoldCourseLabel) : undefined)
+      : undefined;
 
     lessons.push({
       id: lessonId,
       customerId: customer.id,
       purchaseId,
+      courseName: fallbackCourseName,
       number: lessonNum,
       status,
       slot,
@@ -1481,7 +1711,11 @@ export async function loadLiveAllChanges(filters: {
     ]);
     const custPhone10 = digitsOnly(custRes.data?.phone).slice(-10);
     const custEnrIds = (enrListRes.data ?? []).map((e: any) => String(e.id));
-    const { auditOr } = buildHoldFilters(custPhone10, custEnrIds);
+    const { auditOr } = buildHoldFilters(
+      custPhone10,
+      custEnrIds,
+      filters.customerId,
+    );
     auditOrParts.push(...auditOr);
   } else if (instrId) {
     auditOrParts.push(
@@ -1572,7 +1806,12 @@ export async function loadLiveAllChanges(filters: {
       scheduleFallbackCourseName.set(sid, formatCourseTitle(rawHoldCourse));
     }
 
-    const lid = String(newD.learner_id || oldD.learner_id || "");
+    const rawHoldLearnerId = String(
+      newD.learner_id || oldD.learner_id || td.learner_id || "",
+    ).trim();
+    const lid = /^[0-9a-f-]{36}$/i.test(rawHoldLearnerId)
+      ? rawHoldLearnerId
+      : "";
     const holdName = String(
       td.name || newD.leadName || oldD.leadName || "",
     ).trim();
@@ -1619,13 +1858,8 @@ export async function loadLiveAllChanges(filters: {
         : slotFromRow(newD, lookups.instructors);
     const targetSlot = afterSlot ?? beforeSlot;
 
-    const actor =
-      makePerson(row.actor_name, row.actor_role) ??
-      (info.event === "Held" &&
-      typeof td.sales_agent === "string" &&
-      td.sales_agent.trim()
-        ? makePerson(td.sales_agent, "sales")
-        : undefined);
+    const actor = resolveAuditEventActor(row, info.event, td);
+    const source = resolveAuditEventSource(row, matchedCe, info.event, td);
 
     events.push({
       id: `all-aud-${row.id}`,
@@ -1637,7 +1871,7 @@ export async function loadLiveAllChanges(filters: {
       before: beforeSlot,
       after: afterSlot,
       actor,
-      source: formatSourceScreen(matchedCe?.source || row.source),
+      source,
       ...resolveAuditEventReasons(matchedCe, info.event, newD, lookups.reasons),
       causedBy: inferCausedBy(matchedCe, info.event, newD),
       calendarLookup:

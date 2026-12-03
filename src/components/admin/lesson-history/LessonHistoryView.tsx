@@ -770,7 +770,9 @@ export default function LessonHistoryView({
                               </td>
                               <td>
                                 <strong>
-                                  {purchaseLabel(data, lesson.purchaseId)}
+                                  {lesson.purchaseId
+                                    ? purchaseLabel(data, lesson.purchaseId)
+                                    : lesson.courseName || "—"}
                                 </strong>
                               </td>
                               <td>

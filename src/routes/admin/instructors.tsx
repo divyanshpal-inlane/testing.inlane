@@ -116,6 +116,7 @@ import {
 import { usePhoneVisibility } from "@/context/phone-visibility-context";
 import { useAdminImportedCalendar } from "@/hooks/useAdminImportedCalendar";
 import { fetchInstructorModuleSchedules } from "@/lib/admin-schedules";
+import { buildInstructorTentativeMetadata } from "@/lib/adminActor";
 import { describeCratioLookupFailure } from "@/lib/cratioLookupError";
 import { istTodayISO, normalizePhone } from "@/lib/sales-dashboard/validation";
 import {
@@ -3095,6 +3096,11 @@ function WeeklyScheduleView({
       // Now proceed with tentative schedule update/insert
       // console.log("tentativeSch at mutation", tentativeSchedule);
       if (formMode === "add") {
+        const auditMeta = await buildInstructorTentativeMetadata({
+          customerName: tentativeSchedule.tentative_details.name,
+          leadName: tentativeSchedule.tentative_details.leadName,
+          source: "instructor_calendar",
+        });
         const { data: newTentativeSchedule, error } = await supabase
           .from("Schedule")
           .insert([
@@ -3112,6 +3118,7 @@ function WeeklyScheduleView({
               status: "hold",
               instructor_id: instructorId,
               tentative_details: {
+                ...auditMeta,
                 name: tentativeSchedule.tentative_details.name,
                 paid_info: tentativeSchedule.tentative_details.paid_info,
                 pickup_location:
@@ -3621,6 +3628,11 @@ function WeeklyScheduleView({
     mutationFn: async (copyData: Schedule) => {
       // console.log("Mutation Copying data", copyData);
       // console.log("Current instructorId:", instructorId);
+      const auditMeta = await buildInstructorTentativeMetadata({
+        customerName: tentativeScheduleCopy.tentative_details.name,
+        leadName: tentativeScheduleCopy.tentative_details.leadName,
+        source: "instructor_calendar",
+      });
       const { data: copiedData, error } = await supabase
         .from("Schedule")
         .insert([
@@ -3633,6 +3645,7 @@ function WeeklyScheduleView({
             status: "hold",
             instructor_id: instructorId,
             tentative_details: {
+              ...auditMeta,
               name: tentativeScheduleCopy.tentative_details.name,
               paid_info: tentativeScheduleCopy.tentative_details.paid_info,
               pickup_location:
@@ -5209,6 +5222,12 @@ export const AddTentativeSchedule = ({
 
   const AddTentativeScheduleMutation = useMutation({
     mutationFn: async () => {
+      const auditMeta = await buildInstructorTentativeMetadata({
+        customerName: tentativeDetails.name,
+        leadName: tentativeDetails.leadName,
+        source: "add_tentative_form",
+        courseName: getCourseName(),
+      });
       await invokeSlotBooking({
         action: "create",
         instructorId,
@@ -5221,6 +5240,7 @@ export const AddTentativeSchedule = ({
           description: slot.description,
         })),
         details: {
+          ...auditMeta,
           name: tentativeDetails.name,
           paid_info: tentativeDetails.paid_info,
           pickup_location: tentativeDetails.pickup_location,
