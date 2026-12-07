@@ -852,9 +852,9 @@ export function CreateLearnerDialog({
         toast({
           title: "Success",
           description:
-            caseType === "classes_only"
-              ? "Learner and enrollment created successfully!"
-              : "Learner and RTO details saved. No payment link was sent.",
+            caseType === "rto_only"
+              ? "Learner and RTO details saved. No payment link was sent."
+              : "Learner and enrollment created successfully!",
         });
 
         const paymentAmount =
@@ -1397,10 +1397,10 @@ export function CreateLearnerDialog({
               </div>
             </>
           )}
-          {caseType !== "classes_only" && (
+          {caseType === "rto_only" && (
             <p className="text-center text-sm text-muted-foreground">
-              RTO payment processing is not supported yet. This saves the
-              learner and enrollment details, but no payment link will be
+              An RTO-only service has no course to pay for online yet. This
+              saves the learner and RTO details, but no payment link will be
               created or sent.
             </p>
           )}

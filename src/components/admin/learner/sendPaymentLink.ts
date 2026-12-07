@@ -1,4 +1,5 @@
 import type { useToast } from "@/components/ui/use-toast";
+import { buildLearnerPaymentLink } from "@/lib/learner-payment";
 import { supabase } from "@/lib/supabaseClient";
 
 import type { CourseType } from "./CreateLearnerDialog";
@@ -31,8 +32,13 @@ export async function sendPaymentLink(
   linkCourseType?: CourseType,
 ): Promise<void> {
   try {
-    const typeParam = linkCourseType === "demo" ? "&type=demo" : "";
-    const paymentLink = `https://inlane-web-app.vercel.app/payment?phone=${learner.phone}${typeParam}`;
+    // Name the enrollment: a learner can hold several services (classes, RTO,
+    // a second course), and a bare ?phone= link always pays the latest one.
+    const paymentLink = buildLearnerPaymentLink(
+      learner.phone,
+      enrollmentId,
+      linkCourseType,
+    );
 
     // Define the request body for email trigger.
     const bodyData = {

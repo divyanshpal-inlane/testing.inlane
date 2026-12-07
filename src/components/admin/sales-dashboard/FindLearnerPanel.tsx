@@ -10,6 +10,7 @@ import { Input } from "@/components/ui/input";
 import { useToast } from "@/components/ui/use-toast";
 import { useCanSeeCustomerPhone } from "@/hooks/useCanSeeCustomerPhone";
 import { describeCratioLookupFailure } from "@/lib/cratioLookupError";
+import { shouldAutoSendCreatePaymentLink } from "@/lib/learner-payment";
 import type { OrderSlot } from "@/lib/sales-dashboard/orderSlots";
 import type { BookingIntent } from "@/lib/sales-dashboard/serviceBooking";
 import { tenDigitPhone } from "@/lib/sales-dashboard/serviceBooking";
@@ -162,9 +163,10 @@ export function FindLearnerSearch({
   };
 
   const handleCreated = (info: CreatedLearnerInfo) => {
-    // Only a classes-only enrollment can take the existing payment page; an
-    // RTO-only case has no enrollment to send a link for.
-    if (info.enrollmentId && info.caseType === "classes_only") {
+    // Classes Only and RTO + Classes both carry a course, so the payment page
+    // can collect for them (the enrollment amount already includes the RTO
+    // part). Only an RTO-only service has no course to pay for online.
+    if (shouldAutoSendCreatePaymentLink(info.caseType, info.enrollmentId)) {
       dispatchLink(info).catch((err) => {
         console.error("Auto payment link dispatch failed:", err);
       });

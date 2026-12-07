@@ -17,6 +17,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { useToast } from "@/components/ui/use-toast";
+import { shouldAutoSendCreatePaymentLink } from "@/lib/learner-payment";
 
 import { HalfPaidTracker } from "./HalfPaidTracker";
 import { IncompletePaymentsCard } from "./IncompletePaymentsCard";
@@ -53,9 +54,10 @@ export default function LearnerManagement() {
   const handleLearnerCreated = (info: CreatedLearnerInfo) => {
     setCreatedLearner(info);
 
-    // The existing payment page understands course/demo/custom enrollments
-    // only. Never send a partial course-only payment for an RTO case.
-    if (info.enrollmentId && info.caseType === "classes_only") {
+    // Classes Only and RTO + Classes both carry a course, so the payment page
+    // can collect for them (the enrollment amount already includes the RTO
+    // part). Only an RTO-only service has no course to pay for online.
+    if (shouldAutoSendCreatePaymentLink(info.caseType, info.enrollmentId)) {
       setIsPaymentDialogOpen(true);
 
       // Auto-dispatch the payment link immediately so the learner doesn't wait
