@@ -1,4 +1,4 @@
-import { useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { addDays, format } from "date-fns";
 import {
   AlertTriangle,
@@ -6,7 +6,9 @@ import {
   ArrowRight,
   CheckCircle2,
   Clock,
+  Download,
   Globe,
+  Loader2,
   Plus,
   Search,
   Undo2,
@@ -16,6 +18,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 
 import LLDocumentsReview from "@/components/admin/LLDocumentsReview";
+import LLPipelineRTODataView from "@/components/admin/LLPipelineRTODataView";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -63,9 +66,12 @@ import {
   llStageLabel,
 } from "@/constants/llPipeline";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
+import { useCurrentAdmin } from "@/queries/adminPermissions";
 import {
+  fetchLLApplicationsForExport,
   LL_PIPELINE_PAGE_SIZE,
   LLApplication,
+  llApplicationsToCSV,
   llDocumentUrl,
   LLPipelineFilters,
   normalizeLLPipelineFilters,
@@ -83,7 +89,9 @@ import {
   useUpdateLLStatus,
   useUploadLLCard,
 } from "@/queries/llApplications";
+import { downloadCSV } from "@/queries/lessonsDashboard";
 import { useCurrentUser } from "@/queries/userManagement";
+import { supabase } from "@/lib/supabaseClient";
 
 interface StageFilterOption {
   key: string;
@@ -188,9 +196,14 @@ export default function LLPipeline() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { toast } = useToast();
+  const { data: currentAdmin } = useCurrentAdmin();
   const { data: currentUser } = useCurrentUser();
-  const actorName = currentUser?.name ?? null;
-  const actorId = currentUser?.id ?? null;
+  // Go-authenticated admins can have a session that `useCurrentUser()`'s
+  // getUser() lookup cannot resolve. Prefer the Admin row, whose hook reads
+  // the session directly, and fall back to a team-member User row.
+  const actorName = currentAdmin?.name ?? currentUser?.name ?? null;
+  const actorId = currentAdmin?.id ?? currentUser?.id ?? null;
+  const actorPhone = currentAdmin?.phone ?? currentUser?.phone ?? null;
 
   const [selectedPhases, setSelectedPhases] = useState<LLPhaseKey[]>(() =>
     parsePhasesFromSearchParams(searchParams),
@@ -220,6 +233,8 @@ export default function LLPipeline() {
   const [selectedRoutes, setSelectedRoutes] = useState<string[]>(() =>
     parseRoutesFromSearchParams(searchParams),
   );
+  const [isExporting, setIsExporting] = useState(false);
+  const [viewMode, setViewMode] = useState<"pipeline" | "rto-data">("pipeline");
 
   const updateStatus = useUpdateLLStatus();
   const revertStatus = useRevertLLStatus();
@@ -355,6 +370,36 @@ export default function LLPipeline() {
   const pipeline = useLLApplicationsPage(filters, listPage, !isSearchPending);
   const applications = pipeline.data?.data ?? [];
   const totalRecords = pipeline.data?.total ?? 0;
+  const handleExport = async () => {
+    if (isExporting || isSearchPending || pipeline.isFetching) return;
+
+    setIsExporting(true);
+    try {
+      const exported = await fetchLLApplicationsForExport(filters);
+      if (exported.length === 0) {
+        toast({ title: "No applications to export" });
+        return;
+      }
+
+      const filename = `ll_dl_pipeline_${format(new Date(), "yyyy-MM-dd")}.csv`;
+      downloadCSV(filename, llApplicationsToCSV(exported));
+      toast({
+        title: "Export complete",
+        description: `Exported ${exported.length} applications.`,
+      });
+    } catch (error) {
+      toast({
+        title: "Export failed",
+        description:
+          error instanceof Error
+            ? error.message
+            : "Could not export pipeline applications.",
+        variant: "destructive",
+      });
+    } finally {
+      setIsExporting(false);
+    }
+  };
   const totalPages = Math.max(
     1,
     Math.ceil(totalRecords / LL_PIPELINE_PAGE_SIZE),
@@ -364,6 +409,52 @@ export default function LLPipeline() {
   const { data: stageCountsData, isLoading: stageCountsLoading } =
     useLLStageCounts(selectedPhases, escalationsOnly);
   const stageCounts = stageCountsData ?? {};
+  const handleExcelExport = async (escalationsOnly = false) => {
+    if (isExporting) return;
+    setIsExporting(true);
+    try {
+      const { default: ExcelJS } = await import("exceljs");
+      const exportFilters = escalationsOnly
+        ? { ...filters, phases: [], escalationsOnly: true, stages: [], routes: [], search: "", dateFrom: "", dateTo: "" }
+        : filters;
+      const rows = await fetchLLApplicationsForExport(exportFilters);
+      if (!rows.length) {
+        toast({ title: "No applications to export" });
+        return;
+      }
+      const workbook = new ExcelJS.Workbook();
+      const sheet = workbook.addWorksheet(escalationsOnly ? "Escalations" : "LL-DL Pipeline");
+      const headers = ["Application ID", "Learner ID", "Learner Name", "Phone", "Email", "Area", "Current Stage", "Current Phase", "Stage Entered At", "Services", "LL Type", "Route", "Escalated", "Escalation Reason", "Application Number", "Application Date", "Scrutiny Approved Date", "Scrutiny Expiry Date", "LL Number", "LL Issue Date", "LL Expiry Date", "LL Maturity Date", "DL Application Number", "DL Application Date", "DL Preferred Date", "DL Preferred RTO", "DL Test Date", "DL Test Time", "DL Test RTO", "DL Test RTO Address", "DL Number", "DL Expiry Date", "DL Dispatch ETA", "DL Tracking Reference", "Rejection Reason", "Created At", "Last Updated At"];
+      sheet.addRow(headers);
+      sheet.getRow(1).font = { bold: true };
+      for (const a of rows) sheet.addRow([
+        a.id, a.learner_id, a.Learner?.name, a.Learner?.phone, a.Learner?.email, a.Learner?.area,
+        llStageLabel(a.status), LL_PHASES.find((p) => p.key === (LL_STAGES.find((s) => s.key === a.status)?.phase))?.label,
+        a.status_changed_at, a.services?.join("; "), a.ll_type, llSegregationRouteLabel(a.batch_code),
+        a.escalated ? "Yes" : "No", a.escalation_reason, a.application_number, a.application_date,
+        a.scrutiny_approved_date, a.scrutiny_expiry_date, a.ll_number, a.ll_issue_date, a.ll_expiry_date,
+        a.ll_matures_at, a.dl_application_number, a.dl_application_date, a.dl_preferred_date,
+        a.dl_preferred_rto, a.dl_test_date, a.dl_test_time, a.dl_test_rto, a.dl_test_rto_address,
+        a.dl_number, a.dl_expiry_date, a.dl_dispatch_eta, a.dl_tracking_ref, a.rejection_reason,
+        a.created_at, a.updated_at,
+      ]);
+      sheet.views = [{ state: "frozen", ySplit: 1 }];
+      sheet.columns.forEach((column) => { column.width = 20; });
+      const buffer = await workbook.xlsx.writeBuffer();
+      const blob = new Blob([buffer], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${escalationsOnly ? "ll_dl_escalations" : "ll_dl_pipeline"}_${format(new Date(), "yyyy-MM-dd")}.xlsx`;
+      link.click();
+      URL.revokeObjectURL(url);
+      toast({ title: "Excel export complete", description: `Exported ${rows.length} applications.` });
+    } catch (error) {
+      toast({ title: "Export failed", description: error instanceof Error ? error.message : "Could not create Excel export.", variant: "destructive" });
+    } finally {
+      setIsExporting(false);
+    }
+  };
   const visibleStageFilters = useMemo(() => {
     if (selectedPhases.length === 0) {
       return LL_BOARD_STAGE_FILTERS;
@@ -449,12 +540,41 @@ export default function LLPipeline() {
             <Button
               variant="outline"
               size="sm"
+              onClick={handleExport}
+              disabled={
+                isExporting ||
+                pipeline.isFetching ||
+                isSearchPending ||
+                totalRecords === 0
+              }
+            >
+              {isExporting ? (
+                <Loader2 className="mr-1 h-4 w-4 animate-spin" />
+              ) : (
+                <Download className="mr-1 h-4 w-4" />
+              )}
+              {isExporting ? "Exporting…" : "Export CSV"}
+            </Button>
+            <Button variant="outline" size="sm" disabled={isExporting} onClick={() => handleExcelExport(false)}>
+              Export Excel
+            </Button>
+            <Button variant="outline" size="sm" disabled={isExporting} onClick={() => handleExcelExport(true)}>
+              Export Escalations
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
               onClick={() => navigate("/admin/dl-test-slots")}
             >
               DL test dates
             </Button>
+            <Button variant="outline" size="sm" onClick={() => navigate("/admin/ll-pipeline-operations")}>
+              Operations
+            </Button>
             <NewApplicationButton
               actorName={actorName}
+              actorId={actorId}
+              actorPhone={actorPhone}
               onOpenApplication={(application) => {
                 // Open an existing journey without inserting it into an
                 // unrelated page or changing the database's list ordering.
@@ -474,6 +594,33 @@ export default function LLPipeline() {
             />
           </div>
         </div>
+      </div>
+
+      <div
+        className="flex gap-1 border-b bg-white px-4 py-2"
+        role="tablist"
+        aria-label="LL to DL pipeline views"
+      >
+        <Button
+          type="button"
+          role="tab"
+          aria-selected={viewMode === "pipeline"}
+          variant={viewMode === "pipeline" ? "default" : "ghost"}
+          size="sm"
+          onClick={() => setViewMode("pipeline")}
+        >
+          Pipeline
+        </Button>
+        <Button
+          type="button"
+          role="tab"
+          aria-selected={viewMode === "rto-data"}
+          variant={viewMode === "rto-data" ? "default" : "ghost"}
+          size="sm"
+          onClick={() => setViewMode("rto-data")}
+        >
+          RTO Data
+        </Button>
       </div>
 
       {/* Phase queue (multi-select) */}
@@ -782,7 +929,36 @@ export default function LLPipeline() {
         </div>
       </div>
 
-      <div className="grid flex-1 grid-cols-1 gap-2 p-4 md:grid-cols-3">
+      {viewMode === "rto-data" && (
+        <div className="flex flex-1 flex-col p-4">
+          <LLPipelineRTODataView
+            applications={applications}
+            loading={pipeline.isLoading || isSearchPending}
+            errorMessage={pipeline.isError ? pipeline.error.message : undefined}
+            searchTerm={searchTerm}
+            onSearchChange={(value) => {
+              setSearchTerm(value);
+              resetListPage();
+            }}
+            onOpenApplication={(applicationId) => {
+              setSelectedId(applicationId);
+              setViewMode("pipeline");
+            }}
+            page={listPage}
+            totalPages={totalPages}
+            totalRecords={totalRecords}
+            onPageChange={setListPage}
+            pagingDisabled={
+              pipeline.isFetching || pipeline.isError || isSearchPending
+            }
+          />
+        </div>
+      )}
+      <div
+        className={`${
+          viewMode === "pipeline" ? "grid" : "hidden"
+        } flex-1 grid-cols-1 gap-2 p-4 md:grid-cols-3`}
+      >
         {/* Application list */}
         <Card className="md:col-span-1">
           <CardHeader className="p-3 pb-2">
@@ -956,6 +1132,8 @@ export default function LLPipeline() {
             <ApplicationDetail
               application={selected}
               actorName={actorName}
+              actorId={actorId}
+              actorPhone={actorPhone}
               onTransition={(toStatus, note, extraFields) =>
                 updateStatus.mutate(
                   {
@@ -964,6 +1142,7 @@ export default function LLPipeline() {
                     note,
                     actorName,
                     actorId,
+                    actorPhone,
                     extraFields,
                   },
                   {
@@ -989,6 +1168,7 @@ export default function LLPipeline() {
                     reason,
                     actorName,
                     actorId,
+                    actorPhone,
                   },
                   {
                     onSuccess: () =>
@@ -1007,7 +1187,13 @@ export default function LLPipeline() {
               }
               onSaveFields={(fields) =>
                 updateFields.mutate(
-                  { application: selected, fields, actorName },
+                  {
+                    application: selected,
+                    fields,
+                    actorName,
+                    actorId,
+                    actorPhone,
+                  },
                   {
                     onSuccess: () => toast({ title: "Details saved" }),
                     onError: (e: Error) =>
@@ -1039,6 +1225,116 @@ export default function LLPipeline() {
   );
 }
 
+function LLPaymentHistory({ applicationId, learnerId }: { applicationId: string; learnerId: string }) {
+  const queryClient = useQueryClient();
+  const { toast } = useToast();
+  const [drafts, setDrafts] = useState<Record<string, { agent_name: string; package_label: string }>>({});
+  const [entry, setEntry] = useState({ amount: "", payment_date: "", reference: "", package_label: "", agent_name: "", payment_origin: "rto_fee", payment_status: "pending" });
+  const { data: payments = [], isLoading } = useQuery({
+    queryKey: ["ll-payment-history", learnerId],
+    queryFn: async () => {
+      const { data, error } = await (supabase as any)
+        .from("payment")
+        .select("id, amount, total_amount, status, payment_type, created_at, gateway_reference, installment_type, installment1_amount, installment2_amount, agent_name, package_label, payment_origin")
+        .eq("learner_id", learnerId)
+        .order("created_at", { ascending: false });
+      if (error) throw error;
+      return data ?? [];
+    },
+  });
+  const save = useMutation({
+    mutationFn: async (id: string) => {
+      const { error } = await (supabase as any).from("payment").update(drafts[id]).eq("id", id);
+      if (error) throw error;
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["ll-payment-history", learnerId] });
+      toast({ title: "Payment details saved" });
+    },
+    onError: (error: Error) => toast({ title: "Could not save payment details", description: error.message, variant: "destructive" }),
+  });
+  const manualPayments = useQuery({
+    queryKey: ["ll-payment-records", applicationId],
+    queryFn: async () => {
+      const { data, error } = await (supabase as any).from("ll_payment_records").select("*").eq("application_id", applicationId).order("created_at", { ascending: false });
+      if (error) throw error;
+      return data ?? [];
+    },
+  });
+  const createPayment = useMutation({
+    mutationFn: async () => {
+      const { error } = await (supabase as any).from("ll_payment_records").insert({
+        application_id: applicationId,
+        learner_id: learnerId,
+        amount: Number(entry.amount || 0),
+        payment_date: entry.payment_date ? new Date(entry.payment_date).toISOString() : null,
+        transaction_details: entry.reference ? { reference: entry.reference } : {},
+        package_label: entry.package_label || null,
+        agent_name: entry.agent_name || null,
+        payment_origin: entry.payment_origin,
+        payment_status: entry.payment_status,
+      });
+      if (error) throw error;
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["ll-payment-records", applicationId] });
+      setEntry({ amount: "", payment_date: "", reference: "", package_label: "", agent_name: "", payment_origin: "rto_fee", payment_status: "pending" });
+      toast({ title: "Payment record added" });
+    },
+    onError: (error: Error) => toast({ title: "Could not add payment", description: error.message, variant: "destructive" }),
+  });
+  const updateManualPayment = useMutation({
+    mutationFn: async ({ id, payment_status }: { id: string; payment_status: string }) => {
+      const { error } = await (supabase as any).from("ll_payment_records").update({ payment_status, updated_at: new Date().toISOString() }).eq("id", id);
+      if (error) throw error;
+    },
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["ll-payment-records", applicationId] }),
+    onError: (error: Error) => toast({ title: "Could not update payment status", description: error.message, variant: "destructive" }),
+  });
+
+  return (
+    <div className="rounded-md border p-3">
+      <div className="mb-2 text-xs font-medium uppercase tracking-wide text-gray-500">Payment profile</div>
+      {isLoading ? <p className="text-sm text-gray-500">Loading payments…</p> : payments.length === 0 ? <p className="text-sm text-gray-500">No payment records linked to this learner.</p> : (
+        <div className="space-y-3">
+          {payments.map((payment: any) => {
+            const draft = drafts[payment.id] ?? { agent_name: payment.agent_name ?? "", package_label: payment.package_label ?? "" };
+            return <div key={payment.id} className="rounded border p-2 text-sm">
+              <div className="grid gap-1 sm:grid-cols-3">
+                <span>Amount: ₹{Number(payment.amount ?? 0).toLocaleString("en-IN")}{payment.total_amount ? ` / ₹${Number(payment.total_amount).toLocaleString("en-IN")} total` : ""}</span>
+                <span>Status: {payment.status} · {payment.payment_type}</span>
+                <span>Date: {format(new Date(payment.created_at), "dd MMM yyyy, HH:mm")}</span>
+                <span className="sm:col-span-3">Transaction: {payment.gateway_reference || "Not recorded"}{payment.installment_type ? ` · ${payment.installment_type}` : ""}</span>
+              </div>
+              <div className="mt-2 grid gap-2 sm:grid-cols-[1fr_1fr_auto]">
+                <Input className="h-8 text-sm" placeholder="Package/course" value={draft.package_label} onChange={(e) => setDrafts((v) => ({ ...v, [payment.id]: { ...draft, package_label: e.target.value } }))} />
+                <Input className="h-8 text-sm" placeholder="Agent name" value={draft.agent_name} onChange={(e) => setDrafts((v) => ({ ...v, [payment.id]: { ...draft, agent_name: e.target.value } }))} />
+                <Button size="sm" variant="outline" disabled={save.isPending || !drafts[payment.id]} onClick={() => save.mutate(payment.id)}>Save metadata</Button>
+              </div>
+            </div>;
+          })}
+        </div>
+      )}
+      <div className="mt-4 rounded border bg-gray-50 p-3">
+        <div className="mb-2 text-sm font-medium">Record a course or RTO payment</div>
+        <div className="grid gap-2 sm:grid-cols-3">
+          <Input type="number" min="0" placeholder="Amount (₹)" value={entry.amount} onChange={(e) => setEntry({ ...entry, amount: e.target.value })} />
+          <Input type="datetime-local" aria-label="Payment date" value={entry.payment_date} onChange={(e) => setEntry({ ...entry, payment_date: e.target.value })} />
+          <Input placeholder="Transaction reference" value={entry.reference} onChange={(e) => setEntry({ ...entry, reference: e.target.value })} />
+          <Input placeholder="Package / course" value={entry.package_label} onChange={(e) => setEntry({ ...entry, package_label: e.target.value })} />
+          <Input placeholder="Agent name" value={entry.agent_name} onChange={(e) => setEntry({ ...entry, agent_name: e.target.value })} />
+          <div className="flex gap-2">
+            <select className="min-w-0 flex-1 rounded-md border bg-background px-2 text-sm" value={entry.payment_origin} onChange={(e) => setEntry({ ...entry, payment_origin: e.target.value })}><option value="course">Course</option><option value="rto_fee">RTO fee</option><option value="other">Other</option></select>
+            <select className="min-w-0 flex-1 rounded-md border bg-background px-2 text-sm" value={entry.payment_status} onChange={(e) => setEntry({ ...entry, payment_status: e.target.value })}><option value="received">Received</option><option value="pending">Pending</option><option value="failed">Failed</option><option value="refunded">Refunded</option></select>
+          </div>
+        </div>
+        <Button className="mt-2" size="sm" disabled={createPayment.isPending || !entry.amount} onClick={() => createPayment.mutate()}>Add payment record</Button>
+      </div>
+      {manualPayments.data?.length > 0 && <div className="mt-3 space-y-2">{manualPayments.data.map((p: any) => <div key={p.id} className="flex flex-wrap items-center justify-between gap-2 rounded border p-2 text-sm"><span><b>₹{Number(p.amount).toLocaleString("en-IN")}</b> · {p.payment_origin} · {p.payment_date ? format(new Date(p.payment_date), "dd MMM yyyy") : "Date not recorded"}<span className="block text-xs text-muted-foreground">{p.package_label ?? "No package"} · Agent: {p.agent_name ?? "Not recorded"} · Ref: {p.transaction_details?.reference ?? "Not recorded"}</span></span><select aria-label="Payment status" className="rounded-md border bg-background px-2 py-1" value={p.payment_status} disabled={updateManualPayment.isPending} onChange={(e) => updateManualPayment.mutate({ id: p.id, payment_status: e.target.value })}><option value="received">Received</option><option value="pending">Pending</option><option value="failed">Failed</option><option value="refunded">Refunded</option></select></div>)}</div>}
+    </div>
+  );
+}
+
 function StatusBadge({ status }: { status: string }) {
   const failure = isLLFailureStatus(status);
   const done = status === "dl_delivered";
@@ -1061,6 +1357,8 @@ function StatusBadge({ status }: { status: string }) {
 function ApplicationDetail({
   application,
   actorName,
+  actorId,
+  actorPhone,
   onTransition,
   onRevert,
   onSaveFields,
@@ -1068,6 +1366,8 @@ function ApplicationDetail({
 }: {
   application: LLApplication;
   actorName: string | null;
+  actorId: string | null;
+  actorPhone: string | null;
   onTransition: (
     toStatus: string,
     note?: string,
@@ -1417,17 +1717,27 @@ function ApplicationDetail({
           </Dialog>
 
           {/* Customer's form submission + uploaded documents */}
-          <LLDocumentsReview application={application} actorName={actorName} />
+          <LLDocumentsReview
+            application={application}
+            actorName={actorName}
+            actorId={actorId}
+            actorPhone={actorPhone}
+          />
+          <LLPaymentHistory applicationId={application.id} learnerId={application.learner_id} />
 
           {/* Issued licence uploads — power the customer's download buttons */}
           <LLCardUpload
             application={application}
             actorName={actorName}
+            actorId={actorId}
+            actorPhone={actorPhone}
             docType="ll_card"
           />
           <LLCardUpload
             application={application}
             actorName={actorName}
+            actorId={actorId}
+            actorPhone={actorPhone}
             docType="dl_card"
           />
 
@@ -1437,6 +1747,48 @@ function ApplicationDetail({
               RTO details
             </div>
             <div className="grid grid-cols-2 gap-3 md:grid-cols-3">
+              <Field label="Case state">
+                <Select value={value("lifecycle_state") || "active"} onValueChange={(v) => setValue("lifecycle_state", v)}>
+                  <SelectTrigger className="h-8 text-sm"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    {[["active", "Active"], ["on_hold", "On Hold"], ["cx_dropped_off", "CX Dropped Off"], ["refunded", "Refunded"], ["closed_lost", "Closed Lost"], ["cancelled", "Cancelled"]].map(([key, label]) => <SelectItem key={key} value={key}>{label}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+              </Field>
+              <Field label="Contact suppression reason">
+                <Input className="h-8 text-sm" placeholder="Opt-out or case reason" value={value("contact_suppression_reason")} onChange={(e) => setValue("contact_suppression_reason", e.target.value)} />
+              </Field>
+              <label className="flex items-center gap-2 self-end pb-1 text-sm">
+                <Checkbox checked={draft.do_not_contact ?? application.do_not_contact} onCheckedChange={(checked) => setDraft((p) => ({ ...p, do_not_contact: checked === true }))} />
+                Customer opted out of contact
+              </label>
+              <Field label="RTO service required">
+                <Select
+                  value={value("service_required") || undefined}
+                  onValueChange={(v) => setValue("service_required", v)}
+                >
+                  <SelectTrigger className="h-8 text-sm"><SelectValue placeholder="Select service" /></SelectTrigger>
+                  <SelectContent>
+                    {[["ll_only", "LL only"], ["dl_only", "DL only"], ["ll_dl", "LL + DL"], ["other", "Other RTO services"]].map(([k, label]) => <SelectItem key={k} value={k}>{label}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+              </Field>
+              <Field label="Vehicle type">
+                <Select
+                  value={value("vehicle_type") || undefined}
+                  onValueChange={(v) => setValue("vehicle_type", v)}
+                >
+                  <SelectTrigger className="h-8 text-sm"><SelectValue placeholder="Select vehicle" /></SelectTrigger>
+                  <SelectContent>
+                    {[["2w", "2W"], ["4w", "4W"], ["2w_4w", "2W + 4W"]].map(([k, label]) => <SelectItem key={k} value={k}>{label}</SelectItem>)}
+                  </SelectContent>
+                </Select>
+              </Field>
+              {value("service_required") === "other" && (
+                <Field label="Other RTO service" className="col-span-2">
+                  <Input className="h-8 text-sm" placeholder="DL renewal, transfer, or describe service" value={value("other_service_details")} onChange={(e) => setValue("other_service_details", e.target.value)} />
+                </Field>
+              )}
               <Field label="LL Application Number">
                 <Input
                   className="h-8 text-sm"
@@ -1813,12 +2165,14 @@ function ApplicationDetail({
                         </div>
                         <div className="text-xs text-gray-400">
                           {format(new Date(e.created_at), "dd MMM yyyy, HH:mm")}
-                          {e.actor_name ? ` · ${e.actor_name}` : ""}
-                          {(e.event_type === "status_change" ||
-                            e.event_type === "status_reversal") &&
-                          e.note
-                            ? ` · ${e.note}`
-                            : ""}
+                          {` · ${e.actor_name || "System / customer"} has done the `}
+                          {e.event_type === "field_update"
+                            ? e.changes.map((change) => change.label).join(", ")
+                            : e.event_type === "status_change" ||
+                                e.event_type === "status_reversal"
+                              ? "stage status"
+                              : e.note || "pipeline"}
+                          {" changes"}
                         </div>
                       </div>
                     </li>
@@ -1841,10 +2195,14 @@ function ApplicationDetail({
 function LLCardUpload({
   application,
   actorName,
+  actorId,
+  actorPhone,
   docType,
 }: {
   application: LLApplication;
   actorName: string | null;
+  actorId: string | null;
+  actorPhone: string | null;
   docType: "ll_card" | "dl_card";
 }) {
   const { toast } = useToast();
@@ -1889,7 +2247,7 @@ function LLCardUpload({
               const file = e.target.files?.[0];
               if (!file) return;
               upload.mutate(
-                { application, file, actorName, docType },
+                { application, file, actorName, actorId, actorPhone, docType },
                 {
                   onSuccess: () => toast({ title: `${label} uploaded` }),
                   onError: (err: Error) =>
@@ -1928,9 +2286,13 @@ function Field({
 
 function NewApplicationButton({
   actorName,
+  actorId,
+  actorPhone,
   onOpenApplication,
 }: {
   actorName: string | null;
+  actorId: string | null;
+  actorPhone: string | null;
   onOpenApplication: (application: LLApplication) => void;
 }) {
   const { toast } = useToast();
@@ -1960,7 +2322,13 @@ function NewApplicationButton({
   const create = () => {
     if (!selectedLearnerId) return;
     createMutation.mutate(
-      { learnerId: selectedLearnerId, services, actorName },
+      {
+        learnerId: selectedLearnerId,
+        services,
+        actorName,
+        actorId,
+        actorPhone,
+      },
       {
         onSuccess: (result) => {
           if (result.kind === "existing") {

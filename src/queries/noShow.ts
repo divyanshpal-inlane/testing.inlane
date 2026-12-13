@@ -7,6 +7,7 @@ import {
 import { format, subDays } from "date-fns";
 
 import { supabase } from "@/lib/supabaseClient";
+import { Json } from "@/types/database.types";
 
 export type NoShowParty = "learner" | "instructor";
 export type NoShowStatus = "open" | "resolved" | "dismissed";
@@ -15,6 +16,7 @@ export interface NoShowCase {
   id: string;
   schedule_id: number;
   no_show_party: NoShowParty;
+  class_snapshot?: Json | null;
   reported_by: string;
   reporter_instructor_id: string | null;
   note: string | null;
@@ -176,9 +178,8 @@ async function enrichNoShows(
       });
     }
   }
-  return rows.map((r) => ({
-    ...(r as NoShowCase),
-    ...(byId.get(r.schedule_id) ?? {
+  return rows.map((r) => {
+    const details = byId.get(r.schedule_id) ?? {
       date: null,
       startTime: null,
       endTime: null,
@@ -186,8 +187,38 @@ async function enrichNoShows(
       learnerPhone: null,
       instructorName: null,
       lessonNumber: null,
-    }),
-  }));
+    };
+    const snapshot =
+      r.class_snapshot &&
+      typeof r.class_snapshot === "object" &&
+      !Array.isArray(r.class_snapshot)
+        ? r.class_snapshot
+        : null;
+    return {
+      ...(r as NoShowCase),
+      ...details,
+      // Never attribute an old report to a later replacement instructor.
+      instructorName:
+        typeof snapshot?.instructor_name === "string"
+          ? snapshot.instructor_name
+          : null,
+      ...(snapshot
+        ? {
+            date: typeof snapshot.date === "string" ? snapshot.date : null,
+            startTime:
+              typeof snapshot.start_time === "string"
+                ? snapshot.start_time
+                : null,
+            endTime:
+              typeof snapshot.end_time === "string" ? snapshot.end_time : null,
+            lessonNumber:
+              typeof snapshot.lesson_number === "number"
+                ? snapshot.lesson_number
+                : null,
+          }
+        : {}),
+    };
+  });
 }
 
 type EnrichedFields = {
@@ -239,8 +270,8 @@ export function useNoShowCases(filters?: {
   });
 }
 
-// Past 'booked' lessons that never started (no OTP) — likely instructor
-// no-shows the admin can confirm. Derived, not persisted.
+// Past booked/missed lessons without a start are REVIEW candidates, not proof
+// of instructor responsibility. Close-out never creates a fee/no-show report.
 export function usePotentialInstructorNoShows() {
   return useInfiniteQuery({
     queryKey: ["potential_instructor_no_shows", "infinite"],
@@ -253,7 +284,7 @@ export function usePotentialInstructorNoShows() {
         .select(
           "id, date, start_time, end_time, instructor_id, started_at, status, Instructor(name), Learner(name), Lesson(number), flagged:schedule_no_show()",
         )
-        .eq("status", "booked")
+        .in("status", ["booked", "missed"])
         .is("started_at", null)
         .gte("date", from)
         .lt("date", today())
@@ -316,7 +347,11 @@ export function useResolveNoShow() {
         .eq("id", input.id);
       if (error) throw error;
     },
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["no_show_cases"] }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["no_show_cases"] });
+      qc.invalidateQueries({ queryKey: ["trainer-coverage"] });
+      qc.invalidateQueries({ queryKey: ["trainer-replacements"] });
+    },
   });
 }
 
@@ -335,6 +370,8 @@ export function useFlagInstructorNoShow() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["no_show_cases"] });
       qc.invalidateQueries({ queryKey: ["potential_instructor_no_shows"] });
+      qc.invalidateQueries({ queryKey: ["trainer-coverage"] });
+      qc.invalidateQueries({ queryKey: ["trainer-replacements"] });
     },
   });
 }

@@ -1,3 +1,4 @@
+import { stagedExpectedAmount } from "../_shared/staged-payment.ts";
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.47.10";
 
@@ -40,9 +41,12 @@ function expectedAmountFor(
     amount?: number | null;
     installment1_amount?: number | null;
     installment2_amount?: number | null;
+    payment_plan?: string | null;
+    amount_paid?: number | null;
   } | null,
   installmentType?: string,
 ): number | null {
+  if (enrollment?.payment_plan === "staged") return stagedExpectedAmount(enrollment, installmentType);
   const total = Math.round(Number(enrollment?.amount) || 0);
   if (total <= 0) return null;
   const inst1 =
@@ -69,11 +73,16 @@ function assertAmountMatchesEnrollment(
     amount?: number | null;
     installment1_amount?: number | null;
     installment2_amount?: number | null;
+    payment_plan?: string | null;
+    amount_paid?: number | null;
   } | null,
   installmentType?: string,
 ): void {
   const expected = expectedAmountFor(enrollment, installmentType);
-  if (expected !== null && Math.abs(Math.round(amount) - expected) > 1) {
+  const mismatch = enrollment?.payment_plan === "staged"
+    ? Math.abs(Math.round(amount * 100) - Math.round(Number(expected) * 100)) > 0
+    : Math.abs(Math.round(amount) - Number(expected)) > 1;
+  if (expected !== null && mismatch) {
     throw new Error(
       `Amount mismatch: this enrollment requires ₹${expected}, not ₹${Math.round(
         amount,
@@ -184,8 +193,8 @@ serve(async (req) => {
 
   try {
     const supabaseClient = createClient(
-      Deno.env.get("MY_SUPABASE_URL") ?? "",
-      Deno.env.get("MY_SUPABASE_SERVICE_ROLE_KEY") ?? "",
+      Deno.env.get("MY_SUPABASE_URL") || Deno.env.get("SUPABASE_URL") || "",
+      Deno.env.get("MY_SUPABASE_SERVICE_ROLE_KEY") || Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "",
     );
 
     const {
@@ -278,6 +287,26 @@ serve(async (req) => {
       }
     }
 
+    // Resolve the exact course enrollment before recording the payment so
+    // callbacks and admin reporting retain the correct enrollment association.
+    // Older links without an enrollment ID keep the existing latest-course lookup.
+    const courseEnrollment = await (async () => {
+      if (paymentType !== "course" || !courseId) return null;
+      let query = supabaseClient.from("enrollment").select("*")
+        .eq("learner_id", learnerId).eq("course_id", courseId);
+      if (enrollmentId) query = query.eq("id", enrollmentId);
+      const { data, error } = await query
+        .order("created_at", { ascending: false }).limit(1).maybeSingle();
+      if (error) throw error;
+      if (enrollmentId && !data) throw new Error("The selected course enrollment was not found.");
+      return data;
+    })();
+
+    if (courseEnrollment?.payment_plan === "staged") {
+      assertAmountMatchesEnrollment(amount, courseEnrollment, installmentType);
+      if (isDemoUpgrade) throw new Error("This course already has an agreed price.");
+    }
+
     // 1b. Licence service paid through its link: validate it BEFORE the payment
     // row exists, so a bad request leaves no orphan pending payment.
     let licenceEnrollment: LicenceEnrollmentLike | null = null;
@@ -300,6 +329,7 @@ serve(async (req) => {
       .insert([
         {
           learner_id: learnerId,
+          enrollment_id: courseEnrollment?.id ?? enrollmentId ?? null,
           amount,
           email,
           phone,
@@ -347,17 +377,7 @@ serve(async (req) => {
     // 3. Update related records based on payment type
     if (paymentType === "course" && courseId) {
       // Check for existing enrollment
-      const { data: existingEnrollment, error: enrollmentQueryError } =
-        await supabaseClient
-          .from("enrollment")
-          .select("*")
-          .eq("learner_id", learnerId)
-          .eq("course_id", courseId)
-          .order("created_at", { ascending: false })
-          .limit(1)
-          .maybeSingle();
-
-      if (enrollmentQueryError) throw enrollmentQueryError;
+      const existingEnrollment = courseEnrollment;
 
       if (existingEnrollment) {
         if (existingEnrollment.payment_status === "full_paid") {

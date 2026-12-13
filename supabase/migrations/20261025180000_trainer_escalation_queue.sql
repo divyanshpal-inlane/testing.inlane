@@ -1,0 +1,4 @@
+-- Historical version retained as an intentional no-op.
+-- No General/L1/L2/L3 queue projection, owner lookup, deadline calculation or
+-- associated service-role function grant is installed.
+-- Existing coverage and manual No Replacement workflows remain.

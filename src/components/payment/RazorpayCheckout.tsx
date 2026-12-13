@@ -1,5 +1,5 @@
 import { Loader2 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -40,8 +40,14 @@ export function RazorpayCheckout({
   const [status, setStatus] = useState<
     "creating" | "checkout" | "verifying" | "success" | "error"
   >("creating");
+  // Prevent React StrictMode double-mount or parent re-renders from creating
+  // two pending payment rows / Razorpay orders for a single checkout open.
+  const initiatedRef = useRef(false);
 
   useEffect(() => {
+    if (initiatedRef.current) return;
+    initiatedRef.current = true;
+
     const initiatePayment = async () => {
       setStatus("creating");
 

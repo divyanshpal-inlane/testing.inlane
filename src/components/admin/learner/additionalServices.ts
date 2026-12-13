@@ -7,6 +7,7 @@ import {
 } from "@/lib/licenceLabel";
 import { supabase } from "@/lib/supabaseClient";
 
+import { stagedPaymentPlan } from "../../../../supabase/functions/_shared/staged-payment";
 import { PREDEFINED_COURSES } from "./CreateLearnerDialog";
 import { ENROLLMENT_SELECT, EnrollmentRecord } from "./enrollmentActions";
 import { copyText, logPaymentLink } from "./paymentTrace";
@@ -293,7 +294,7 @@ export function buildEnrollmentLink(
   if (e.case_type === "rto_only") {
     // A licence service is one fixed fee on one enrollment; the link names it.
     return {
-      url: `${BASE_URL}/payment?phone=${phone}&enrollment=${e.id}`,
+      url: `${BASE_URL}/payment?phone=${encodeURIComponent(phone || "")}&enrollment=${e.id}`,
       amount: e.amount || 0,
       hours: 1,
     };
@@ -313,11 +314,12 @@ export function buildEnrollmentLink(
     };
   }
   const due =
-    e.payment_status === "half_paid"
+    stagedPaymentPlan(e)?.nextAmount ??
+    (e.payment_status === "half_paid"
       ? e.installment2_amount || 0
-      : e.installment1_amount || e.amount || 0;
+      : e.installment1_amount || e.amount || 0);
   return {
-    url: `${BASE_URL}/payment?phone=${phone}${type === "demo" ? "&type=demo" : ""}&enrollment=${e.id}`,
+    url: `${BASE_URL}/payment?phone=${encodeURIComponent(phone || "")}${type === "demo" ? "&type=demo" : ""}&enrollment=${e.id}`,
     amount: due,
     hours: e.Courses?.duration ?? 1,
   };
@@ -350,7 +352,7 @@ export function buildServiceLink(args: {
   enrollmentId: string;
   topup?: { hours: number; total: number };
 }): string {
-  const base = `${BASE_URL}/payment?phone=${args.phone}`;
+  const base = `${BASE_URL}/payment?phone=${encodeURIComponent(args.phone || "")}`;
   const topup = args.topup
     ? `&type=topup&hours=${args.topup.hours}&amount=${args.topup.total}`
     : "";

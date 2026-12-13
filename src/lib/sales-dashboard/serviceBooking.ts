@@ -2,6 +2,8 @@
 // services (an enrollment) into a prefilled tentative booking on the Sales
 // Dashboard. Pure helpers only (no React, no Supabase) so they are unit tested.
 
+import type { BookingPreferences } from "./bookingPreferences";
+
 export type PaymentStatusValue = "unpaid" | "half_paid" | "full_paid";
 
 /** What the dashboard needs to start booking classes for a service. */
@@ -11,6 +13,8 @@ export interface BookingIntent {
   /** As stored on the learner (any of the 10-digit / 91.. / +91.. forms). */
   phone: string;
   email?: string;
+  pickupLocation?: string | null;
+  preferredSchedule?: BookingPreferences | null;
   /** The enrollment this booking is for; saved on every class of the booking. */
   enrollmentId: string;
   /** "Beginner Course", "Top-up classes (4)"... shown on the slot and banner. */

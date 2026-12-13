@@ -143,7 +143,8 @@ test("another agent can edit an unpaid slot (becomes half paid) and the creator 
           .eq("instructor_id", DP)
           .eq("date", DATE);
         const td = (data ?? [])[0]?.tentative_details as
-          Record<string, string> | undefined;
+          | Record<string, string>
+          | undefined;
         return td
           ? `${td.name}|${td.payment_status}|${td.sales_agent}|${(data ?? []).length}`
           : "none";

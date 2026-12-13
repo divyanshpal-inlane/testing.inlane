@@ -11,6 +11,7 @@ import {
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 
+import { ScheduleChangeReason } from "@/components/scheduling/ScheduleChangeReason";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -30,6 +31,8 @@ import {
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "@/components/ui/use-toast";
+import { usePhoneVisibility } from "@/context/phone-visibility-context";
+import type { ChangeReason } from "@/lib/scheduling/operations";
 import { useCurrentAdmin } from "@/queries/adminPermissions";
 import {
   AffectedLesson,
@@ -44,6 +47,7 @@ import {
   useReviewLeaveRequest,
   useRevokeLeave,
 } from "@/queries/leave";
+import { maskPhoneNumber } from "@/utils/phoneMasking";
 
 const STATUS_STYLE: Record<LeaveStatus, string> = {
   pending: "bg-amber-100 text-amber-800 border-amber-200",
@@ -73,7 +77,11 @@ function AffectedLessonRow({
   lesson: AffectedLesson;
   onLeaveInstructorId: string;
 }) {
-  const { data: candidates, isLoading } = useReplacementCandidates({
+  const {
+    data: candidates,
+    isLoading,
+    error,
+  } = useReplacementCandidates({
     scheduleId: lesson.scheduleId,
     date: lesson.date,
     startTime: lesson.startTime,
@@ -82,6 +90,10 @@ function AffectedLessonRow({
     onLeaveInstructorId,
   });
   const reassign = useReassignLesson();
+  const [reason, setReason] = useState<ChangeReason>({
+    reasonCode: "trainer_unavailable",
+    responsibleParty: "instructor",
+  });
   const { toast } = useToast();
 
   const assign = async (newInstructorId: string, name: string | null) => {
@@ -89,6 +101,8 @@ function AffectedLessonRow({
       await reassign.mutateAsync({
         scheduleId: lesson.scheduleId,
         newInstructorId,
+        expected: lesson.expected,
+        reason,
       });
       toast({ title: `Reassigned to ${name ?? "instructor"}` });
     } catch (e) {
@@ -118,8 +132,13 @@ function AffectedLessonRow({
         {lesson.learnerArea ? ` · ${lesson.learnerArea}` : ""}
       </div>
 
+      <ScheduleChangeReason value={reason} onChange={setReason} reassignment />
       <div className="mt-2">
-        {isLoading ? (
+        {error ? (
+          <p role="alert" className="text-xs text-red-700">
+            Replacement search failed: {error.message}
+          </p>
+        ) : isLoading ? (
           <span className="flex items-center gap-1 text-xs text-muted-foreground">
             <Loader2 className="h-3 w-3 animate-spin" /> Finding replacements…
           </span>
@@ -143,7 +162,7 @@ function AffectedLessonRow({
                 {c.name ?? "Instructor"}
                 {c.sameArea && (
                   <span className="ml-1 rounded bg-emerald-100 px-1 text-[9px] text-emerald-700">
-                    same area
+                    verified area
                   </span>
                 )}
               </Button>
@@ -163,6 +182,7 @@ function ReviewDialog({
   onClose: () => void;
 }) {
   const { data: admin } = useCurrentAdmin();
+  const { canViewUnmaskedPhoneNumbers } = usePhoneVisibility();
   const review = useReviewLeaveRequest();
   const revoke = useRevokeLeave();
   const { data: affected, isLoading: lessonsLoading } =
@@ -222,7 +242,9 @@ function ReviewDialog({
           </DialogTitle>
           <DialogDescription>
             {fmtRange(request)}
-            {request.instructorPhone ? ` · ${request.instructorPhone}` : ""}
+            {request.instructorPhone
+              ? ` · ${canViewUnmaskedPhoneNumbers ? request.instructorPhone : maskPhoneNumber(request.instructorPhone)}`
+              : ""}
           </DialogDescription>
         </DialogHeader>
 
@@ -325,6 +347,7 @@ function ReviewDialog({
 
 export default function LeaveManagement() {
   const [statusFilter, setStatusFilter] = useState<LeaveStatus | "all">("all");
+  const { canViewUnmaskedPhoneNumbers } = usePhoneVisibility();
   const {
     data,
     error,
@@ -493,7 +516,10 @@ export default function LeaveManagement() {
                     </div>
                     {r.instructorPhone && (
                       <div className="mt-0.5 flex items-center gap-1 text-[11px] text-muted-foreground">
-                        <Phone className="h-3 w-3" /> {r.instructorPhone}
+                        <Phone className="h-3 w-3" />{" "}
+                        {canViewUnmaskedPhoneNumbers
+                          ? r.instructorPhone
+                          : maskPhoneNumber(r.instructorPhone)}
                       </div>
                     )}
                   </div>

@@ -22,6 +22,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 
 import Form14Generator from "@/components/admin/Form14Generator";
+import {
+  CustomerPaymentReceipts,
+  ReceiptCustomerDetails,
+} from "@/components/admin/learner/CustomerPaymentReceipts";
+import { ManualPaymentDialog } from "@/components/admin/learner/ManualPaymentDialog";
+import { OnboardingFlowEditor } from "@/components/admin/learner/OnboardingFlowEditor";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -52,6 +58,7 @@ import { supabase } from "@/lib/supabaseClient";
 import { uuid } from "@/lib/uuid";
 import {
   EnrollmentPlanAuditChange,
+  IssueReceipt,
   LEARNER_ISSUE_PAGE_SIZE,
   LearnerIssueFilter,
   useCreateEnrollmentAdmin,
@@ -69,6 +76,8 @@ import {
 import { useCurrentUser } from "@/queries/userManagement";
 import { Database } from "@/types/database.types";
 import { googleMapsLoader } from "@/utils/googleMaps";
+
+import { stagedPaymentPlan } from "../../../supabase/functions/_shared/staged-payment";
 
 type Learner = Database["public"]["Tables"]["Learner"]["Row"];
 type Enrollment = Database["public"]["Tables"]["enrollment"]["Row"];
@@ -308,7 +317,10 @@ export default function LearnerIssueFixer() {
     Math.ceil(totalCount / LEARNER_ISSUE_PAGE_SIZE),
   );
   const { data: schedules } = useLearnerSchedulesAdmin({
-    learnerId: selectedLearnerId ?? undefined,
+    learnerId:
+      selectedLearnerId && !selectedLearnerId.startsWith("receipt:")
+        ? selectedLearnerId
+        : undefined,
   });
 
   // A fix or deletion can remove the last result from the current page.
@@ -350,14 +362,16 @@ export default function LearnerIssueFixer() {
       const enrollments = learner.enrollment || [];
       const payments = learner.payment || [];
       // Don't include schedule check here since we don't have schedule data for all learners
-      const issues = detectIssues(learner, enrollments, payments, 0, false);
+      const issues = learner.receipt_only
+        ? []
+        : detectIssues(learner, enrollments, payments, 0, false);
       return { ...learner, enrollments, payments, issues };
     });
   }, [learnersData]);
 
   // Current learner's issues (with schedule count - include schedule check)
   const currentIssues = useMemo(() => {
-    if (!selectedLearner) return [];
+    if (!selectedLearner || selectedLearner.receipt_only) return [];
     return detectIssues(
       selectedLearner,
       selectedLearner.enrollment || [],
@@ -381,7 +395,7 @@ export default function LearnerIssueFixer() {
             <Wrench className="h-5 w-5 text-primary" />
             <h1 className="text-lg font-semibold">Learner Issue Fixer</h1>
           </div>
-          <div className="ml-auto">
+          <div className="ml-auto flex items-center gap-2">
             <Button
               variant="outline"
               size="sm"
@@ -580,6 +594,8 @@ export default function LearnerIssueFixer() {
                 <DataEditor
                   key={selectedLearner.id}
                   learner={selectedLearner}
+                  receiptOnly={selectedLearner.receipt_only}
+                  receipts={selectedLearner.receipts}
                   enrollments={selectedLearner.enrollment || []}
                   payments={selectedLearner.payment || []}
                   schedules={schedules || []}
@@ -601,8 +617,12 @@ function DataEditor({
   payments,
   schedules,
   onDeleteSuccess,
+  receiptOnly = false,
+  receipts = [],
 }: {
   learner: Learner;
+  receiptOnly?: boolean;
+  receipts?: IssueReceipt[];
   enrollments: Enrollment[];
   payments: Payment[];
   schedules: any[];
@@ -615,10 +635,17 @@ function DataEditor({
           <TabsTrigger value="learner" className="text-xs">
             Learner
           </TabsTrigger>
-          <TabsTrigger value="enrollment" className="text-xs">
+          <TabsTrigger
+            disabled={receiptOnly}
+            value="enrollment"
+            className="text-xs"
+          >
             Enrollment
           </TabsTrigger>
-          <TabsTrigger value="plan" className="text-xs">
+          <TabsTrigger disabled={receiptOnly} value="flow" className="text-xs">
+            Flow
+          </TabsTrigger>
+          <TabsTrigger disabled={receiptOnly} value="plan" className="text-xs">
             Plan &amp; Link
           </TabsTrigger>
           <TabsTrigger value="payment" className="text-xs">
@@ -627,7 +654,11 @@ function DataEditor({
           <TabsTrigger value="schedules" className="text-xs">
             Schedules ({schedules.length})
           </TabsTrigger>
-          <TabsTrigger value="danger" className="text-xs text-red-600">
+          <TabsTrigger
+            disabled={receiptOnly}
+            value="danger"
+            className="text-xs text-red-600"
+          >
             Danger Zone
           </TabsTrigger>
         </TabsList>
@@ -635,27 +666,53 @@ function DataEditor({
 
       <ScrollArea className="flex-1">
         <TabsContent value="learner" className="m-0 p-3">
-          <LearnerEditor learner={learner} />
+          {receiptOnly ? (
+            <ReceiptCustomerDetails customer={learner} />
+          ) : (
+            <LearnerEditor learner={learner} />
+          )}
         </TabsContent>
 
         <TabsContent value="enrollment" className="m-0 p-3">
-          <EnrollmentEditor enrollments={enrollments} learnerId={learner.id} />
+          {!receiptOnly && (
+            <EnrollmentEditor
+              enrollments={enrollments}
+              learnerId={learner.id}
+            />
+          )}
+        </TabsContent>
+
+        <TabsContent value="flow" className="m-0 p-3">
+          {!receiptOnly && (
+            <OnboardingFlowEditor
+              learner={learner}
+              enrollments={enrollments as never}
+            />
+          )}
         </TabsContent>
 
         <TabsContent value="plan" className="m-0 p-3">
-          <PaymentPlanEditor
-            learner={learner}
-            enrollments={enrollments}
-            payments={payments}
-          />
+          {!receiptOnly && (
+            <PaymentPlanEditor
+              learner={learner}
+              enrollments={enrollments}
+              payments={payments}
+            />
+          )}
         </TabsContent>
 
         <TabsContent value="payment" className="m-0 p-3">
-          <PaymentEditor
-            payments={payments}
-            enrollments={enrollments}
-            learnerId={learner.id}
-          />
+          <CustomerPaymentReceipts receipts={receipts} />
+          {!receiptOnly &&
+            (receipts.length === 0 ||
+              payments.length > 0 ||
+              enrollments.length > 0) && (
+              <PaymentEditor
+                payments={payments}
+                enrollments={enrollments}
+                learnerId={learner.id}
+              />
+            )}
         </TabsContent>
 
         <TabsContent value="schedules" className="m-0 p-3">
@@ -663,13 +720,15 @@ function DataEditor({
         </TabsContent>
 
         <TabsContent value="danger" className="m-0 p-3">
-          <DangerZone
-            learner={learner}
-            enrollmentsCount={enrollments.length}
-            paymentsCount={payments.length}
-            schedulesCount={schedules.length}
-            onDeleteSuccess={onDeleteSuccess}
-          />
+          {!receiptOnly && (
+            <DangerZone
+              learner={learner}
+              enrollmentsCount={enrollments.length}
+              paymentsCount={payments.length}
+              schedulesCount={schedules.length}
+              onDeleteSuccess={onDeleteSuccess}
+            />
+          )}
         </TabsContent>
       </ScrollArea>
     </Tabs>
@@ -1960,8 +2019,25 @@ function PaymentEditor({
   const updateEnrollmentMutation = useUpdateEnrollmentAdmin();
   const createPaymentMutation = useCreatePaymentAdmin();
   const { toast } = useToast();
-  const payment = payments[0];
   const enrollment = enrollments[0];
+  const staged = stagedPaymentPlan(enrollment);
+  const payment = staged
+    ? payments.find((p) => p.id === enrollment?.payment_id)
+    : payments[0];
+  const [recordPaymentOpen, setRecordPaymentOpen] = useState(false);
+
+  // Totals must come from the course price and every completed payment — not
+  // from the newest payment row (a second installment used to overwrite it).
+  const completedPayments = payments.filter((p) => p.status === "completed");
+  const courseTotal =
+    Number(enrollment?.amount) ||
+    Number(payment?.total_amount) ||
+    Number(payment?.amount) ||
+    0;
+  const amountPaid = completedPayments.length
+    ? completedPayments.reduce((sum, p) => sum + Number(p.amount || 0), 0)
+    : Number(payment?.amount) || 0;
+  const remainingAmount = Math.max(0, courseTotal - amountPaid);
 
   // Get course info from the linked Courses table (primary source)
   const linkedCourse = (enrollment as any)?.Courses;
@@ -2052,6 +2128,10 @@ function PaymentEditor({
     paymentType: "half" | "full" | "remaining",
   ) => {
     try {
+      if (staged) {
+        setRecordPaymentOpen(true);
+        return;
+      }
       const isFullPayment =
         paymentType === "full" || paymentType === "remaining";
       const lessonsToUnlock = isFullPayment
@@ -2182,7 +2262,7 @@ function PaymentEditor({
       )}
 
       {/* Show Cash Payment Options ONLY if not fully paid */}
-      {!isFullyPaid && (
+      {!isFullyPaid && !staged && (
         <div className="rounded-lg border border-blue-200 bg-blue-50 p-3">
           <p className="mb-2 text-xs font-medium text-blue-800">
             {hasNoPayment ? "Record Cash Payment" : "Record Remaining Payment"}
@@ -2248,29 +2328,77 @@ function PaymentEditor({
         </div>
       )}
 
+      {staged && enrollment && (
+        <div className="space-y-2 rounded-lg border p-3 text-sm">
+          <p>Course total: ₹{enrollment.amount}</p>
+          <p>
+            Paid: ₹{staged.paid} · Balance: ₹{staged.balance}
+          </p>
+          {staged.balance > 0 && (
+            <Button size="sm" onClick={() => setRecordPaymentOpen(true)}>
+              Record payment · ₹{staged.nextAmount}
+            </Button>
+          )}
+          <ManualPaymentDialog
+            open={recordPaymentOpen}
+            onOpenChange={setRecordPaymentOpen}
+            learnerId={learnerId}
+            enrollmentId={enrollment.id}
+            orderLabel={linkedCourse?.name || "Course"}
+            amountDue={staged.nextAmount}
+          />
+        </div>
+      )}
+
       {/* Payment Details (read-only info) */}
       {payment && (
         <div className="space-y-1 rounded-lg bg-gray-50 p-3 text-xs">
           <p>
-            <strong>Payment ID:</strong> {payment.id}
-          </p>
-          <p>
-            <strong>Created:</strong>{" "}
-            {new Date(payment.created_at).toLocaleString()}
-          </p>
-          <p>
-            <strong>Amount Paid:</strong> ₹{payment.amount}
+            <strong>Amount Paid:</strong> ₹
+            {amountPaid.toLocaleString("en-IN")}
           </p>
           <p>
             <strong>Total Amount:</strong> ₹
-            {payment.total_amount || payment.amount}
+            {courseTotal.toLocaleString("en-IN")}
           </p>
           <p>
-            <strong>Type:</strong> {payment.payment_type}
+            <strong>Remaining Amount:</strong> ₹
+            {remainingAmount.toLocaleString("en-IN")}
           </p>
           <p>
             <strong>Reference:</strong> {payment.gateway_reference || "N/A"}
           </p>
+        </div>
+      )}
+
+      {/* Every payment on this account, oldest first */}
+      {payments.length > 0 && (
+        <div className="space-y-2 rounded-lg border p-3 text-xs">
+          <p className="font-medium">Payments ({payments.length})</p>
+          {[...payments]
+            .sort(
+              (a, b) =>
+                new Date(a.created_at).getTime() -
+                new Date(b.created_at).getTime(),
+            )
+            .map((p) => (
+              <div key={p.id} className="space-y-1 rounded border bg-white p-2">
+                <p>
+                  <strong>₹{Number(p.amount || 0).toLocaleString("en-IN")}</strong>{" "}
+                  · {p.status} · {p.payment_type}
+                </p>
+                <p>
+                  <strong>Payment ID:</strong> {p.id}
+                </p>
+                <p>
+                  <strong>Created:</strong>{" "}
+                  {new Date(p.created_at).toLocaleString()}
+                </p>
+                <p>
+                  <strong>Reference:</strong> {p.gateway_reference || "N/A"}
+                </p>
+              </div>
+            ))}
         </div>
       )}
     </div>

@@ -1,0 +1,3 @@
+-- Historical version retained as an intentional no-op.
+-- No level-owner delivery context or in-app payload generator is installed.
+-- Normal committed learner/trainer reassignment notifications are unaffected.

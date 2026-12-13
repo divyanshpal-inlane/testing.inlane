@@ -17,6 +17,7 @@ import {
   LL_STAGES,
   LLPhaseKey,
   llSegregationRouteLabel,
+  llStageLabel,
   llStagePhase,
 } from "@/constants/llPipeline";
 import { supabase } from "@/lib/supabaseClient";
@@ -31,6 +32,14 @@ export interface LLApplication {
   learner_id: string;
   status: string;
   services: string[];
+  service_required: string | null;
+  vehicle_type: string | null;
+  other_service_details: string | null;
+  customer_confirmed_at: string | null;
+  customer_confirmation_version: string | null;
+  lifecycle_state: "active" | "on_hold" | "cx_dropped_off" | "refunded" | "closed_lost" | "cancelled";
+  do_not_contact: boolean;
+  contact_suppression_reason: string | null;
   ll_type: "with_classes" | "direct_dl" | null;
   application_number: string | null;
   application_date: string | null;
@@ -97,6 +106,8 @@ export interface LLPipelineEvent {
   from_status: string | null;
   to_status: string | null;
   actor_name: string | null;
+  actor_id: string | null;
+  actor_phone: string | null;
   note: string | null;
   changes: { field: string; label: string; old: unknown; new: unknown }[];
   created_at: string;
@@ -128,6 +139,7 @@ export interface LLPipelineFilters {
 }
 
 export const LL_PIPELINE_PAGE_SIZE = 15;
+const LL_PIPELINE_EXPORT_PAGE_SIZE = 500;
 
 /** Swap inverted local-date bounds so filters stay inclusive. */
 export function normalizeLLPipelineFilters(
@@ -308,35 +320,8 @@ async function fetchLLApplicationsPage(opts: {
   const { page, signal } = opts;
   const filters = normalizeLLPipelineFilters(opts.filters);
   const from = (page - 1) * LL_PIPELINE_PAGE_SIZE;
-  const buildQuery = (head = false) => {
-    // The SQL function returns the table type, preserving Learner embedding.
-    // Search, exact count and the 15-row range use a single database request.
-    let q = sb.rpc(
-      "get_ll_pipeline_applications",
-      {
-        search_term: filters.search.trim(),
-        search_routes: llPipelineSearchRoutes(filters.search),
-      },
-      { count: "exact", head },
-    );
-
-    q = q.select("*, Learner(id, name, phone, email, area)");
-    q = applyLLPipelineStatusFilter(
-      q,
-      filters.phases,
-      filters.escalationsOnly,
-      filters.stages,
-    );
-    q = applyLLRoutesFilter(q, filters.routes);
-    if (filters.dateFrom) {
-      // Local-date aware bounds (IST) so a date filter includes the whole day.
-      q = q.gte(filters.dateField, `${filters.dateFrom}T00:00:00+05:30`);
-    }
-    if (filters.dateTo) {
-      q = q.lte(filters.dateField, `${filters.dateTo}T23:59:59+05:30`);
-    }
-    return q.abortSignal(signal);
-  };
+  const buildQuery = (head = false) =>
+    buildLLApplicationsQuery(filters, head).abortSignal(signal);
 
   const { data, error, count } = await buildQuery()
     .order("updated_at", { ascending: false })
@@ -362,6 +347,155 @@ async function fetchLLApplicationsPage(opts: {
     data: (data ?? []) as unknown as LLApplication[],
     total: count ?? 0,
   };
+}
+
+/** Build the same filtered query for the list and its full-result export. */
+function buildLLApplicationsQuery(filters: LLPipelineFilters, head = false) {
+  // The SQL function returns the table type, preserving Learner embedding.
+  let q = sb.rpc(
+    "get_ll_pipeline_applications",
+    {
+      search_term: filters.search.trim(),
+      search_routes: llPipelineSearchRoutes(filters.search),
+    },
+    { count: "exact", head },
+  );
+
+  q = q.select("*, Learner(id, name, phone, email, area)");
+  q = applyLLPipelineStatusFilter(
+    q,
+    filters.phases,
+    filters.escalationsOnly,
+    filters.stages,
+  );
+  q = applyLLRoutesFilter(q, filters.routes);
+  if (filters.dateFrom) {
+    q = q.gte(filters.dateField, `${filters.dateFrom}T00:00:00+05:30`);
+  }
+  if (filters.dateTo) {
+    q = q.lte(filters.dateField, `${filters.dateTo}T23:59:59+05:30`);
+  }
+  return q;
+}
+
+/** Fetch all matching applications in bounded pages for CSV export. */
+export async function fetchLLApplicationsForExport(
+  rawFilters: LLPipelineFilters,
+): Promise<LLApplication[]> {
+  const filters = normalizeLLPipelineFilters(rawFilters);
+  const applications: LLApplication[] = [];
+
+  for (let from = 0; ; from += LL_PIPELINE_EXPORT_PAGE_SIZE) {
+    const { data, error } = await buildLLApplicationsQuery(filters)
+      .order("id", { ascending: true })
+      .range(from, from + LL_PIPELINE_EXPORT_PAGE_SIZE - 1);
+    if (error) throw error;
+
+    const page = (data ?? []) as unknown as LLApplication[];
+    applications.push(...page);
+    if (page.length < LL_PIPELINE_EXPORT_PAGE_SIZE) break;
+  }
+
+  return applications;
+}
+
+/** Convert pipeline applications to spreadsheet-safe CSV. */
+export function llApplicationsToCSV(applications: LLApplication[]): string {
+  const headers = [
+    "Application ID",
+    "Learner ID",
+    "Learner Name",
+    "Phone",
+    "Email",
+    "Area",
+    "Current Stage",
+    "Current Phase",
+    "Stage Entered At",
+    "Services",
+    "LL Type",
+    "Route",
+    "Escalated",
+    "Escalation Reason",
+    "Application Number",
+    "Application Date",
+    "Scrutiny Approved Date",
+    "Scrutiny Expiry Date",
+    "LL Number",
+    "LL Issue Date",
+    "LL Expiry Date",
+    "LL Maturity Date",
+    "DL Application Number",
+    "DL Application Date",
+    "DL Preferred Date",
+    "DL Preferred RTO",
+    "DL Test Date",
+    "DL Test Time",
+    "DL Test RTO",
+    "DL Test RTO Address",
+    "DL Number",
+    "DL Expiry Date",
+    "DL Dispatch ETA",
+    "DL Tracking Reference",
+    "Rejection Reason",
+    "Created At",
+    "Last Updated At",
+  ];
+
+  const escape = (value: unknown) => {
+    if (value == null) return "";
+    let text = Array.isArray(value) ? value.join("; ") : String(value);
+    // Prevent spreadsheet formula execution from user-entered fields.
+    if (/^[\t\r ]*[=+@-]/.test(text)) text = `'${text}`;
+    if (/[",\n\r]/.test(text)) return `"${text.replace(/"/g, '""')}"`;
+    return text;
+  };
+
+  const rows = applications.map((application) => {
+    const phase = LL_PHASES.find(
+      (candidate) => candidate.key === llStagePhase(application.status),
+    )?.label;
+    return [
+      application.id,
+      application.learner_id,
+      application.Learner?.name,
+      application.Learner?.phone,
+      application.Learner?.email,
+      application.Learner?.area,
+      llStageLabel(application.status),
+      phase,
+      application.status_changed_at,
+      application.services,
+      application.ll_type,
+      llSegregationRouteLabel(application.batch_code),
+      application.escalated ? "Yes" : "No",
+      application.escalation_reason,
+      application.application_number,
+      application.application_date,
+      application.scrutiny_approved_date,
+      application.scrutiny_expiry_date,
+      application.ll_number,
+      application.ll_issue_date,
+      application.ll_expiry_date,
+      application.ll_matures_at,
+      application.dl_application_number,
+      application.dl_application_date,
+      application.dl_preferred_date,
+      application.dl_preferred_rto,
+      application.dl_test_date,
+      application.dl_test_time,
+      application.dl_test_rto,
+      application.dl_test_rto_address,
+      application.dl_number,
+      application.dl_expiry_date,
+      application.dl_dispatch_eta,
+      application.dl_tracking_ref,
+      application.rejection_reason,
+      application.created_at,
+      application.updated_at,
+    ];
+  });
+
+  return [headers, ...rows].map((row) => row.map(escape).join(",")).join("\n");
 }
 
 /** Only the active tab's current 15-row page is fetched, never accumulated. */
@@ -507,6 +641,157 @@ export function useLLPipelineEvents(applicationId: string | null) {
   });
 }
 
+export interface LLPipelineSheetMetadata {
+  events: LLPipelineEvent[];
+  documentsSubmittedAt: string | null;
+  classCompletion: string | null;
+}
+
+/** Related records used by the spreadsheet-style RTO data view. */
+export function useLLPipelineSheetMetadata(
+  applications: LLApplication[],
+  enabled: boolean,
+) {
+  const applicationIds = applications.map((application) => application.id);
+  const learnerIds = [
+    ...new Set(applications.map((application) => application.learner_id)),
+  ];
+
+  return useQuery({
+    queryKey: ["ll-pipeline-sheet-metadata", applicationIds],
+    queryFn: async (): Promise<Record<string, LLPipelineSheetMetadata>> => {
+      if (applicationIds.length === 0) return {};
+
+      const eventRows: LLPipelineEvent[] = [];
+      for (let from = 0; ; from += 500) {
+        const { data, error } = await sb
+          .from("ll_pipeline_events")
+          .select(
+            "id, application_id, event_type, from_status, to_status, actor_name, note, changes, created_at",
+          )
+          .in("application_id", applicationIds)
+          .eq("event_type", "status_change")
+          .in("to_status", [
+            "appointment_booked",
+            "rto_application_generated",
+            "submitted_at_rto",
+            "ll_test_passed",
+            "ll_test_failed",
+            "dl_test_passed",
+            "dl_test_failed",
+          ])
+          .order("created_at", { ascending: true })
+          .range(from, from + 499);
+        if (error) throw error;
+        const page = (data ?? []) as unknown as LLPipelineEvent[];
+        eventRows.push(...page);
+        if (page.length < 500) break;
+      }
+
+      const documentRows: {
+        application_id: string;
+        doc_type: string;
+        created_at: string;
+      }[] = [];
+      for (let from = 0; ; from += 500) {
+        const { data, error } = await sb
+          .from("ll_documents")
+          .select("application_id, doc_type, created_at")
+          .in("application_id", applicationIds)
+          .order("created_at", { ascending: true })
+          .range(from, from + 499);
+        if (error) throw error;
+        const page = (data ?? []) as typeof documentRows;
+        documentRows.push(...page);
+        if (page.length < 500) break;
+      }
+
+      const { data: enrollmentRows, error: enrollmentError } = await sb
+        .from("enrollment")
+        .select(
+          "learner_id, course_id, progress, created_at, Courses(total_lessons, duration)",
+        )
+        .in("learner_id", learnerIds)
+        .in("status", ["active", "completed"])
+        .order("created_at", { ascending: false });
+      if (enrollmentError) throw enrollmentError;
+
+      // `completed_count` is returned by learner-list RPCs, not stored on
+      // enrollment. Derive it from the existing Schedule rows instead.
+      const completedCounts = new Map<string, number>();
+      for (let from = 0; ; from += 500) {
+        const { data, error } = await sb
+          .from("Schedule")
+          .select("learner_id")
+          .in("learner_id", learnerIds)
+          .eq("status", "completed")
+          .range(from, from + 499);
+        if (error) throw error;
+        const page = (data ?? []) as { learner_id: string }[];
+        for (const schedule of page) {
+          completedCounts.set(
+            schedule.learner_id,
+            (completedCounts.get(schedule.learner_id) ?? 0) + 1,
+          );
+        }
+        if (page.length < 500) break;
+      }
+
+      const result: Record<string, LLPipelineSheetMetadata> = {};
+      const eventsByApplication = new Map<string, LLPipelineEvent[]>();
+      for (const event of eventRows) {
+        const list = eventsByApplication.get(event.application_id) ?? [];
+        list.push(event);
+        eventsByApplication.set(event.application_id, list);
+      }
+
+      const documentsByApplication = new Map<string, string>();
+      for (const document of documentRows) {
+        if (document.doc_type === "ll_card" || document.doc_type === "dl_card")
+          continue;
+        documentsByApplication.set(
+          document.application_id,
+          document.created_at,
+        );
+      }
+
+      const completionByLearner = new Map<string, string>();
+      for (const enrollment of enrollmentRows ?? []) {
+        const total =
+          enrollment.Courses?.total_lessons ??
+          enrollment.Courses?.duration ??
+          enrollment.progress?.total_hours;
+        const isCourse =
+          !!enrollment.course_id ||
+          ["course", "custom"].includes(enrollment.progress?.type);
+        if (
+          !isCourse ||
+          !total ||
+          completionByLearner.has(enrollment.learner_id)
+        )
+          continue;
+        completionByLearner.set(
+          enrollment.learner_id,
+          `${completedCounts.get(enrollment.learner_id) ?? 0}/${total}`,
+        );
+      }
+
+      for (const application of applications) {
+        result[application.id] = {
+          events: eventsByApplication.get(application.id) ?? [],
+          documentsSubmittedAt:
+            documentsByApplication.get(application.id) ?? null,
+          classCompletion:
+            completionByLearner.get(application.learner_id) ?? null,
+        };
+      }
+      return result;
+    },
+    enabled: enabled && applicationIds.length > 0,
+    staleTime: 30 * 1000,
+  });
+}
+
 /** Learner search for the "New Application" dialog. */
 export function useLLLearnerSearch(term: string) {
   return useQuery({
@@ -539,6 +824,8 @@ async function appendEvent(event: {
   from_status?: string | null;
   to_status?: string | null;
   actor_name?: string | null;
+  actor_id?: string | null;
+  actor_phone?: string | null;
   note?: string | null;
   changes?: { field: string; label: string; old: unknown; new: unknown }[];
 }) {
@@ -581,10 +868,14 @@ export function useCreateLLApplication() {
       learnerId,
       services,
       actorName,
+      actorId,
+      actorPhone,
     }: {
       learnerId: string;
       services: string[];
       actorName?: string | null;
+      actorId?: string | null;
+      actorPhone?: string | null;
     }) => {
       const existing = await findActiveLLApplication(learnerId);
       if (existing) return { kind: "existing" as const, application: existing };
@@ -609,6 +900,8 @@ export function useCreateLLApplication() {
         event_type: "status_change",
         to_status: "payment_received",
         actor_name: actorName,
+        actor_id: actorId,
+        actor_phone: actorPhone,
         note: "Application created",
       });
       return { kind: "created" as const, id: data.id as string };
@@ -725,6 +1018,7 @@ export function useUpdateLLStatus() {
       note,
       actorName,
       actorId,
+      actorPhone,
       extraFields,
     }: {
       application: LLApplication;
@@ -733,6 +1027,7 @@ export function useUpdateLLStatus() {
       actorName?: string | null;
       /** Admin user id — stored on the timeline for stronger audit. */
       actorId?: string | null;
+      actorPhone?: string | null;
       /** Fields to persist together with the transition (e.g. ll_type, escalated). */
       extraFields?: Partial<LLApplication>;
     }) => {
@@ -785,6 +1080,8 @@ export function useUpdateLLStatus() {
         from_status: application.status,
         to_status: toStatus,
         actor_name: actorName,
+        actor_id: actorId,
+        actor_phone: actorPhone,
         note: note ?? null,
         changes: actorId
           ? [{ field: "actor_id", label: "Actor ID", old: null, new: actorId }]
@@ -835,12 +1132,14 @@ export function useRevertLLStatus() {
       reason,
       actorName,
       actorId,
+      actorPhone,
     }: {
       application: LLApplication;
       toStatus: string;
       reason: string;
       actorName?: string | null;
       actorId?: string | null;
+      actorPhone?: string | null;
     }) => {
       const trimmed = reason.trim();
       if (!trimmed) {
@@ -870,6 +1169,8 @@ export function useRevertLLStatus() {
         from_status: application.status,
         to_status: toStatus,
         actor_name: actorName,
+        actor_id: actorId,
+        actor_phone: actorPhone,
         note: trimmed,
         changes: [
           ...(actorId
@@ -956,11 +1257,15 @@ export function useUploadLLCard() {
       application,
       file,
       actorName,
+      actorId,
+      actorPhone,
       docType = "ll_card",
     }: {
       application: LLApplication;
       file: File;
       actorName?: string | null;
+      actorId?: string | null;
+      actorPhone?: string | null;
       docType?: "ll_card" | "dl_card";
     }) => {
       const ext = file.name.split(".").pop()?.toLowerCase() || "pdf";
@@ -997,6 +1302,8 @@ export function useUploadLLCard() {
         learner_id: application.learner_id,
         event_type: "note",
         actor_name: actorName,
+        actor_id: actorId,
+        actor_phone: actorPhone,
         note: `${docType === "dl_card" ? "DL" : "LL"} card uploaded — customer can now download it`,
       });
     },
@@ -1019,12 +1326,16 @@ export function useReviewLLDocument() {
       status,
       rejectionReason,
       actorName,
+      actorId,
+      actorPhone,
       docLabel,
     }: {
       doc: LLDocument;
       status: "approved" | "rejected";
       rejectionReason?: string;
       actorName?: string | null;
+      actorId?: string | null;
+      actorPhone?: string | null;
       docLabel: string;
     }) => {
       const { error } = await sb
@@ -1043,6 +1354,8 @@ export function useReviewLLDocument() {
         learner_id: doc.learner_id,
         event_type: "note",
         actor_name: actorName,
+        actor_id: actorId,
+        actor_phone: actorPhone,
         note:
           status === "approved"
             ? `Document approved: ${docLabel}`
@@ -1079,12 +1392,16 @@ export function useAdminReplaceLLDocument() {
       doc,
       file,
       actorName,
+      actorId,
+      actorPhone,
       docLabel,
     }: {
       application: LLApplication;
       doc: LLDocument;
       file: File;
       actorName?: string | null;
+      actorId?: string | null;
+      actorPhone?: string | null;
       docLabel: string;
     }) => {
       if (doc.status !== "rejected") {
@@ -1130,6 +1447,8 @@ export function useAdminReplaceLLDocument() {
         learner_id: application.learner_id,
         event_type: "note",
         actor_name: actorName,
+        actor_id: actorId,
+        actor_phone: actorPhone,
         note: `Document replaced by RTO team: ${docLabel} — ${file.name}`,
       });
 
@@ -1167,6 +1486,8 @@ export function useAdminReplaceLLDocument() {
             from_status: "docs_rejected",
             to_status: "docs_submitted",
             actor_name: actorName,
+            actor_id: actorId,
+            actor_phone: actorPhone,
             note: "All rejected documents were replaced by the RTO team",
           });
 
@@ -1195,6 +1516,8 @@ export function useAdminReplaceLLDocument() {
             from_status: "docs_submitted",
             to_status: "docs_under_review",
             actor_name: actorName,
+            actor_id: actorId,
+            actor_phone: actorPhone,
             note: "RTO team replacement submitted — documents returned to review",
           });
         }
@@ -1220,10 +1543,14 @@ export function useUpdateLLFields() {
       application,
       fields,
       actorName,
+      actorId,
+      actorPhone,
     }: {
       application: LLApplication;
       fields: Partial<LLApplication>;
       actorName?: string | null;
+      actorId?: string | null;
+      actorPhone?: string | null;
     }) => {
       const changes = Object.entries(fields)
         .filter(
@@ -1271,6 +1598,8 @@ export function useUpdateLLFields() {
         learner_id: application.learner_id,
         event_type: "field_update",
         actor_name: actorName,
+        actor_id: actorId,
+        actor_phone: actorPhone,
         changes,
       });
     },

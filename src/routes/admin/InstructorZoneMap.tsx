@@ -5,6 +5,7 @@ import {
   Check,
   ChevronLeft,
   Download,
+  History,
   Layers,
   Loader2,
   MapPin,
@@ -26,6 +27,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
+import NotificationHistoryDialog from "@/components/admin/NotificationHistoryDialog";
 import {
   DistanceMeasure,
   type MeasureFrom,
@@ -34,6 +36,7 @@ import { MAP_PANEL_CLASS } from "@/components/instructor-zones/mapPanel";
 import { ServiceAreaEditor } from "@/components/instructor-zones/ServiceAreaEditor";
 import { drawServiceAreaMask } from "@/components/instructor-zones/serviceAreaMask";
 import type { ZoneCoordinate } from "@/components/instructor-zones/types";
+import { useInstructorRoster } from "@/components/instructor-zones/useInstructorRoster";
 import { usePlacesAutocomplete } from "@/components/instructor-zones/usePlacesAutocomplete";
 import {
   arraysEqual,
@@ -43,6 +46,8 @@ import {
   openRing,
   useZoneHistory,
 } from "@/components/instructor-zones/useZoneHistory";
+import { ZoneHistoryPanel } from "@/components/instructor-zones/ZoneHistoryPanel";
+import { ZoneHistoryTimeline } from "@/components/instructor-zones/ZoneHistoryTimeline";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -60,10 +65,14 @@ import {
   INSTRUCTOR_STATUSES,
   type InstructorStatus,
   instructorStatusMeta,
-  resolveInstructorStatus,
 } from "@/constants/instructorStatus";
+import { useAuth } from "@/context/auth-context";
 import { isCompanyInstructor } from "@/lib/sales-dashboard/company-instructors";
 import { pointInPolygon } from "@/lib/sales-dashboard/kml";
+import {
+  fetchZoneHistory,
+  type ZoneActor,
+} from "@/lib/sales-dashboard/zone-history";
 import {
   deleteZoneById,
   fetchDbZones,
@@ -72,9 +81,19 @@ import {
   invalidateDbZoneCache,
   updateZoneById,
 } from "@/lib/sales-dashboard/zones-db";
-import { supabase } from "@/lib/supabaseClient";
+import { matchesTrainerQuery } from "@/lib/trainer-reallocation/queue";
 import { cn } from "@/lib/utils";
+import { useCurrentAdmin } from "@/queries/adminPermissions";
+import { useCurrentUser } from "@/queries/userManagement";
 import { googleMapsLoader } from "@/utils/googleMaps";
+
+// Suspended/Offboarded instructors are managed in Schedule Management's
+// overview, not on this map. Their records and saved zones remain intact.
+const MAP_INSTRUCTOR_STATUSES = INSTRUCTOR_STATUSES.filter(
+  ({ value }) => value !== "suspended" && value !== "offboarded",
+);
+const isMapInstructorStatus = (status: InstructorStatus | undefined) =>
+  MAP_INSTRUCTOR_STATUSES.some(({ value }) => value === (status ?? "active"));
 
 const FALLBACK_CENTER: ZoneCoordinate = { lat: 12.9716, lng: 77.5946 };
 const DEFAULT_ZOOM = 11;
@@ -141,29 +160,6 @@ function colorFor(instructorId: string): string {
   return PALETTE[h % PALETTE.length];
 }
 
-/**
- * Coerces a legacy `Instructor.latitude/longitude` pair into a coordinate.
- *
- * Returns null unless BOTH values are finite numbers inside valid lat/lng
- * ranges. These columns predate validation, so a single bad row would
- * otherwise throw inside the Maps API rather than being skipped.
- */
-function toZoneCoordinate(lat: unknown, lng: unknown): ZoneCoordinate | null {
-  if (typeof lat !== "number" || typeof lng !== "number") return null;
-  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
-  if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return null;
-  return { lat, lng };
-}
-
-interface RosterRow {
-  id_instructor: string;
-  name: string;
-  latitude: unknown;
-  longitude: unknown;
-  status: unknown;
-  enabled: unknown;
-}
-
 function ringsEqual(
   a: ZoneCoordinate[] | null,
   b: ZoneCoordinate[] | null,
@@ -190,8 +186,8 @@ function centroidOf(ring: ZoneCoordinate[]): ZoneCoordinate {
  *
  * Renders NOTHING for `active`, and for an unknown status. That is deliberate:
  * this chip sits on every one of ~130 sidebar rows, so badging the default state
- * would fill the list with "Active" and bury the two tags that actually tell an
- * admin something — on-break and inactive both mean the boundary is NOT a live
+ * would fill the list with "Active" and bury the unavailable-state tags that tell
+ * an admin something — unavailable statuses mean the boundary is NOT a live
  * service area, which is the whole reason the sidebar needs them.
  *
  * The title carries the consequence, not just the state, so an admin hovering a
@@ -204,9 +200,9 @@ function ZoneStatusTag({ status }: { status?: InstructorStatus }) {
     <span
       data-zone-status={status}
       title={
-        status === "inactive"
-          ? "Inactive — off the road. This service area is hidden on the map and never used for matching."
-          : "On break — temporarily off the road. This service area is shown as an outline only."
+        status === "on_break"
+          ? "On break — temporarily off the road. This service area is shown as an outline only."
+          : `${meta.label} — unavailable for matching. The stored service area is retained.`
       }
       className={cn(
         "shrink-0 rounded px-1 text-[10px] font-medium",
@@ -219,6 +215,7 @@ function ZoneStatusTag({ status }: { status?: InstructorStatus }) {
 }
 
 export default function InstructorZoneMap() {
+  const { user } = useAuth();
   const navigate = useNavigate();
   const { toast } = useToast();
   const queryClient = useQueryClient();
@@ -235,10 +232,11 @@ export default function InstructorZoneMap() {
   const [showNonService, setShowNonService] = useState(true);
 
   /**
-   * Which instructor statuses are SHOWN, as three independent toggles.
+   * Which instructor statuses are SHOWN, as independent toggles.
    *
-   * All three start on, so the sidebar and map list every Instructor out of the
-   * box. Turning one off removes that status from the sidebar lists AND from the
+   * Active starts on; On Break and Inactive can be revealed with their toggles.
+   * Suspended and Offboarded are not offered here. Turning a status off removes
+   * it from the sidebar lists AND from the
    * drawn overlays, so an admin can answer "show me only who is available right
    * now" without the on-break outlines getting in the way.
    *
@@ -246,22 +244,28 @@ export default function InstructorZoneMap() {
    * next to the rough toggle, because the zone memos below read it and `useState`
    * results are in the temporal dead zone until their line executes.
    *
-   * Inactive instructors are now a normal view filter: their polygons ARE drawn
-   * (and their rows listed) unless "Inactive" is switched off. This is a
+   * Inactive instructors are a normal view filter: their polygons are drawn
+   * (and their rows listed) when "Inactive" is switched on. This is a
    * display concern only — inactive instructors are still excluded from sales
    * and customer booking by the availability engine, independent of anything
    * toggled here.
    */
-  // Active shows by default; On Break and Inactive start off (so the map isn't
-  // cluttered with instructors who can't be booked), but the admin can switch
-  // either back on at any time via the sidebar toggles.
+  // Keep the complete canonical record and main's active-only initial view.
+  // Only the three operational map statuses have visibility switches.
   const [statusFilter, setStatusFilter] = useState<
     Record<InstructorStatus, boolean>
-  >({ active: true, on_break: false, inactive: false });
+  >({
+    active: true,
+    on_break: false,
+    inactive: false,
+    suspended: false,
+    offboarded: false,
+  });
 
   /** True when this instructor's status is currently visible to the admin. */
   const statusVisible = useCallback(
-    (status: InstructorStatus | undefined) => statusFilter[status ?? "active"],
+    (status: InstructorStatus | undefined) =>
+      isMapInstructorStatus(status) && statusFilter[status ?? "active"],
     [statusFilter],
   );
 
@@ -309,68 +313,14 @@ export default function InstructorZoneMap() {
     void queryClient.invalidateQueries({ queryKey: ["service-area-layer"] });
   }, [queryClient]);
 
-  const { data: instructors = [] } = useQuery({
-    queryKey: ["instructor-zone-roster"],
-    queryFn: async (): Promise<
-      {
-        id: string;
-        name: string;
-        company: boolean;
-        status: InstructorStatus;
-        lat: number | null;
-        lng: number | null;
-      }[]
-    > => {
-      // Deliberately not selecting `is_company_instructor`: until migration
-      // 20260929_100000 is applied PostgREST rejects the whole select. The name
-      // list in company-instructors.ts covers the pre-migration case.
-      //
-      // latitude/longitude are safe to select — they predate this feature and
-      // are already read by the booking engine's haversine fallback. They are
-      // the instructor's RESIDENCE, which is a real address and is frequently
-      // outside the service polygon it sits beside; they are never used to
-      // derive or centre that polygon. They are nullable, so an instructor
-      // without them still loads; toZoneCoordinate just drops those from the
-      // marker layer.
-      //
-      // status/enabled drive the active / on-break / inactive behaviour below.
-      const { data, error } = await supabase
-        .from("Instructor")
-        .select("id_instructor, name, latitude, longitude, status, enabled");
-      if (error) throw error;
-      return (
-        (data ?? [])
-          .map((r) => r as unknown as RosterRow)
-          .filter((r) => typeof r.id_instructor === "string")
-          .map((r) => ({
-            r,
-            status: resolveInstructorStatus({
-              status: typeof r.status === "string" ? r.status : null,
-              enabled: typeof r.enabled === "boolean" ? r.enabled : null,
-            }),
-            point: toZoneCoordinate(r.latitude, r.longitude),
-          }))
-          // Every instructor is listed, whatever their status: Ops needs to see
-          // that an inactive person still HAS a drawn area (so they can judge
-          // what reactivating them would restore), and that an on-break person's
-          // boundary is intact before it comes back into service. What their
-          // status changes is the DRAWING, further down — an inactive polygon is
-          // withheld from the map entirely and an on-break one is outline-only.
-          // Nothing is deleted either way, so flipping the status back restores
-          // the area exactly as it was. `enabled` is only consulted as a fallback
-          // for rows written before the status column existed.
-          .map(({ r, status, point }) => ({
-            id: r.id_instructor,
-            name: (r.name ?? "").trim() || "Unnamed",
-            company: isCompanyInstructor(r.name),
-            status,
-            lat: point?.lat ?? null,
-            lng: point?.lng ?? null,
-          }))
-          .sort((a, b) => a.name.localeCompare(b.name))
-      );
-    },
-  });
+  const { data: instructors = [] } = useInstructorRoster();
+  const mapRoster = useMemo(
+    () =>
+      instructors.filter((instructor) =>
+        isMapInstructorStatus(instructor.status),
+      ),
+    [instructors],
+  );
 
   /** Instructor id -> resolved status, for polygon/marker styling. */
   const statusById = useMemo(() => {
@@ -419,9 +369,9 @@ export default function InstructorZoneMap() {
    * verified polygon stayed on screen alongside the rough ones. Filtering to
    * exactly one kind is what makes it legible for the Ops review it exists for.
    *
-   * The statusFilter (Active / On break / Inactive) now gates ALL visibility.
-   * All three default ON, so inactive polygons are drawn by default. Toggling
-   * "Inactive" off hides them — this is the explicit control the user requested.
+   * The status filter gates visibility for Active, On Break and Inactive.
+   * Suspended and Offboarded are always hidden here; their stored polygons
+   * remain available to metadata/editing code and are never deleted.
    */
   const zones = useMemo(
     () =>
@@ -501,8 +451,12 @@ export default function InstructorZoneMap() {
    * currently on screen.
    */
   const roughCount = useMemo(
-    () => allRosterZones.filter((z) => z.isRough).length,
-    [allRosterZones],
+    () =>
+      allRosterZones.filter(
+        (z) =>
+          z.isRough && isMapInstructorStatus(statusById.get(z.instructorId)),
+      ).length,
+    [allRosterZones, statusById],
   );
 
   /** Instructors with no usable lat/lng — drives the marker-mode hint. */
@@ -525,6 +479,30 @@ export default function InstructorZoneMap() {
   }, [instructors, zoneByInstructor]);
 
   const zonesQueryKey = ["instructor-zones"] as const;
+
+  // ------------------------------------------------------------- identity ----
+  // The audit trail records WHO changed a polygon. Resolved once here and passed
+  // into every zone write, so a save never waits on a session lookup inside the
+  // history helper.
+  const { data: currentAdmin } = useCurrentAdmin();
+  const { data: currentUser } = useCurrentUser();
+  const zoneActor = useMemo<ZoneActor>(() => {
+    if (currentAdmin?.id) {
+      return {
+        id: `admin:${currentAdmin.id}`,
+        name: currentAdmin.name || "Admin",
+        role: "admin",
+      };
+    }
+    if (currentUser?.id) {
+      return {
+        id: `user:${currentUser.id}`,
+        name: currentUser.name || "Team member",
+        role: "user",
+      };
+    }
+    return { id: null, name: "Unknown user", role: "unknown" };
+  }, [currentAdmin, currentUser]);
 
   const saveZone = useMutation({
     mutationFn: async (payload: {
@@ -556,6 +534,7 @@ export default function InstructorZoneMap() {
           coordinates: closeRing(payload.ring),
           rawName: payload.name,
           isRough: payload.isRough,
+          actor: zoneActor,
         });
       }
       return insertZone({
@@ -563,6 +542,7 @@ export default function InstructorZoneMap() {
         coordinates: closeRing(payload.ring),
         rawName: payload.name,
         isRough: payload.isRough,
+        actor: zoneActor,
       });
     },
     onSuccess: (saved) => {
@@ -592,16 +572,18 @@ export default function InstructorZoneMap() {
         return next;
       });
       void queryClient.invalidateQueries({ queryKey: ["instructor-zones"] });
+      void queryClient.invalidateQueries({ queryKey: ["zone-history"] });
     },
   });
 
   const deleteZone = useMutation({
     mutationFn: async (zoneId: string) => {
-      await deleteZoneById(zoneId);
+      await deleteZoneById(zoneId, { actor: zoneActor });
     },
     onSuccess: () => {
       invalidateDbZoneCache();
       void queryClient.invalidateQueries({ queryKey: zonesQueryKey });
+      void queryClient.invalidateQueries({ queryKey: ["zone-history"] });
     },
   });
 
@@ -631,6 +613,7 @@ export default function InstructorZoneMap() {
       const saved = await updateZoneById({
         zoneId: params.zoneId,
         isRough: false,
+        actor: zoneActor,
       });
       return saved;
     },
@@ -648,6 +631,7 @@ export default function InstructorZoneMap() {
         return next[at].isRough || showRoughPolygons ? next : list;
       });
       void queryClient.invalidateQueries({ queryKey: zonesQueryKey });
+      void queryClient.invalidateQueries({ queryKey: ["zone-history"] });
       toast({
         title: "Polygon promoted",
         description: `${saved.name} is now a verified service area.`,
@@ -675,6 +659,7 @@ export default function InstructorZoneMap() {
       const saved = await updateZoneById({
         zoneId: params.zoneId,
         isRough: true,
+        actor: zoneActor,
       });
       return saved;
     },
@@ -692,6 +677,7 @@ export default function InstructorZoneMap() {
         return next[at].isRough && showRoughPolygons ? next : list;
       });
       void queryClient.invalidateQueries({ queryKey: zonesQueryKey });
+      void queryClient.invalidateQueries({ queryKey: ["zone-history"] });
       toast({
         title: "Polygon demoted",
         description: `${saved.name} is now a rough boundary.`,
@@ -717,6 +703,10 @@ export default function InstructorZoneMap() {
   const [showPolygons, setShowPolygons] = useState(true);
   const [showMarkers, setShowMarkers] = useState(true);
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  /** Page-level view: the map, or the combined change-history tab. */
+  const [viewMode, setViewMode] = useState<"map" | "history">("map");
+  /** Which panel the selected-instructor card shows. */
+  const [cardTab, setCardTab] = useState<"details" | "history">("details");
 
   /**
    * Whether "Instructor markers" draws the real `Instructor.latitude/longitude`
@@ -792,6 +782,7 @@ export default function InstructorZoneMap() {
    * is stated explicitly in the editor rather than inferred.
    */
   const [editingIsRough, setEditingIsRough] = useState(false);
+  const [savedIsRough, setSavedIsRough] = useState(false);
   /** The persisted ring this edit started from; the target for Cancel. */
   const [savedDraft, setSavedDraft] = useState<ZoneCoordinate[] | null>(null);
   /** Mirrors the live ring for `dirty`, without waiting for a React commit. */
@@ -943,7 +934,9 @@ export default function InstructorZoneMap() {
   const editingIdRef = useRef<string | null>(editingId);
   editingIdRef.current = editingId;
 
-  const dirty = !ringsEqual(draft, savedDraft);
+  const dirty =
+    !ringsEqual(draft, savedDraft) ||
+    (!!editingId && editingIsRough !== savedIsRough);
   // ----------------------------------------------------------------- map ----
 
   useEffect(() => {
@@ -1060,6 +1053,7 @@ export default function InstructorZoneMap() {
 
         const selected = z.instructorId === selectedId;
         const color = colorFor(z.instructorId);
+        const highlightColor = selected ? SELECTED_STROKE : color;
         const onBreak = statusById.get(z.instructorId) === "on_break";
         // Outline-only for both non-serviceable cases, and for different
         // reasons: a rough polygon has not been verified, and an on-break
@@ -1076,7 +1070,7 @@ export default function InstructorZoneMap() {
           polygon = new ML.Polygon({
             paths: z.ring,
             map,
-            strokeColor: selected ? SELECTED_STROKE : color,
+            strokeColor: highlightColor,
             strokeWeight: selected ? 3 : 2,
             fillColor: selected ? SELECTED_FILL : color,
             fillOpacity: outlineOnly ? 0 : selected ? 0.3 : 0.18,
@@ -1106,7 +1100,7 @@ export default function InstructorZoneMap() {
             dash = new ML.Polyline({
               path: [...z.ring, z.ring[0]],
               map,
-              strokeColor: selected ? SELECTED_STROKE : color,
+              strokeColor: highlightColor,
               strokeWeight: selected ? 3 : 2,
               strokeOpacity: 0.95,
               clickable: !firstDrawActive && !measureOn,
@@ -1164,6 +1158,8 @@ export default function InstructorZoneMap() {
       }
     }
   }, [
+    instructors,
+    statusVisible,
     mapInstance,
     mapsLib,
     zones,
@@ -1407,6 +1403,7 @@ export default function InstructorZoneMap() {
       // unless the admin deliberately promotes it. A brand-new draw defaults to
       // a real service area — that is the common case on this screen.
       setEditingIsRough(existing ? existing.isRough : false);
+      setSavedIsRough(existing ? existing.isRough : false);
       setSavedDraft(initial);
       setDraft(initial);
       setSelectedId(id);
@@ -1723,7 +1720,7 @@ export default function InstructorZoneMap() {
          * so a name-keyed assertion can pass against the wrong person's row.
          */
         hiddenInactive: { instructorId: string; name: string }[];
-        /** Instructors the sidebar lists, whatever their status. */
+        /** Full roster metadata, including statuses excluded from the map UI. */
         roster: {
           instructorId: string;
           name: string;
@@ -1978,6 +1975,8 @@ export default function InstructorZoneMap() {
     zoneHistory.reset(initial);
     setDraft(initial);
     setSavedDraft(initial);
+    setEditingIsRough(persisted?.isRough ?? false);
+    setSavedIsRough(persisted?.isRough ?? false);
   }, [editingId, zoneByInstructor, zoneHistory]);
 
   const commit = useCallback(() => {
@@ -2098,17 +2097,25 @@ export default function InstructorZoneMap() {
     () =>
       listedZones.filter(
         (z) =>
-          (!q || z.name.toLowerCase().includes(q)) &&
+          (!q ||
+            matchesTrainerQuery(
+              {
+                id: z.instructorId,
+                name: z.name,
+                status: statusById.get(z.instructorId) ?? "active",
+              },
+              q,
+            )) &&
           (!locationMatchedIds || locationMatchedIds.has(z.instructorId)),
       ),
-    [listedZones, q, locationMatchedIds],
+    [listedZones, q, locationMatchedIds, statusById],
   );
   const matchedRoster = useMemo(
     () =>
       instructors.filter(
         (i) =>
           statusVisible(i.status) &&
-          (!q || i.name.toLowerCase().includes(q)) &&
+          (!q || matchesTrainerQuery(i, q)) &&
           (!locationMatchedIds || locationMatchedIds.has(i.id)),
       ),
     [instructors, q, locationMatchedIds, statusVisible],
@@ -2140,7 +2147,8 @@ export default function InstructorZoneMap() {
    * it defensively rather than pretending it is always present.
    */
   const selectedCard = useMemo(() => {
-    if (!selectedId) return null;
+    if (!selectedId || !isMapInstructorStatus(statusById.get(selectedId)))
+      return null;
     const zone = zoneByInstructor.get(selectedId);
     const roster = instructors.find((i) => i.id === selectedId);
     return {
@@ -2160,6 +2168,16 @@ export default function InstructorZoneMap() {
           : null,
     };
   }, [selectedId, zoneByInstructor, instructors, statusById]);
+
+  // Per-instructor audit trail for the info card's History tab. Lazily loaded:
+  // nothing is fetched until the admin opens the tab, and only the latest 50
+  // entries are shown here (the combined tab paginates the full log).
+  const selectedHistory = useQuery({
+    queryKey: ["zone-history", "instructor", selectedId],
+    queryFn: () => fetchZoneHistory(selectedId as string, 50),
+    enabled: Boolean(selectedId) && cardTab === "history",
+    staleTime: 15_000,
+  });
 
   const selectZone = (id: string, fit = true) => {
     setSelectedId(id);
@@ -2235,6 +2253,12 @@ export default function InstructorZoneMap() {
     });
   }, [selectedId]);
 
+  // A new selection always opens on Details, never on the previous instructor's
+  // history.
+  useEffect(() => {
+    setCardTab("details");
+  }, [selectedId]);
+
   return (
     <div className="flex h-full w-full flex-col overflow-hidden">
       {/* Header bar. Uses the app's own theme tokens rather than the Google
@@ -2242,7 +2266,7 @@ export default function InstructorZoneMap() {
           the layout (menu / title / search / overflow), not the colour. Search
           lives here rather than in the sidebar so it stays reachable while the
           layer list is collapsed. */}
-      <header className="z-30 flex shrink-0 items-center gap-2 border-b bg-background px-3 py-2 shadow-sm">
+      <header className="z-30 flex shrink-0 flex-wrap items-center gap-2 border-b bg-background px-3 py-2 shadow-sm sm:flex-nowrap">
         <Button
           variant="ghost"
           size="icon"
@@ -2267,7 +2291,46 @@ export default function InstructorZoneMap() {
         </Button>
         <h1 className="shrink-0 text-lg font-bold">Instructor Service Zones</h1>
 
-        <div className="relative ml-1 flex min-w-0 max-w-xl flex-1 items-center">
+        {/* Page tabs. The map stays mounted underneath the history tab (it is
+            hidden with an overlay, not unmounted) so returning to it does not
+            re-initialise Google Maps or drop the current selection. */}
+        <div
+          className="ml-1 flex shrink-0 rounded-md border p-0.5 text-xs"
+          role="tablist"
+          aria-label="Instructor Service Zones view"
+        >
+          {(["map", "history"] as const).map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              role="tab"
+              aria-selected={viewMode === mode}
+              data-testid={`zone-view-${mode}`}
+              onClick={() => setViewMode(mode)}
+              className={cn(
+                "flex items-center gap-1 rounded px-2.5 py-1 font-medium capitalize transition-colors",
+                viewMode === mode
+                  ? "bg-primary text-primary-foreground"
+                  : "hover:bg-accent",
+              )}
+            >
+              {mode === "history" ? <History className="h-3.5 w-3.5" /> : null}
+              {mode === "map" ? "Map" : "History"}
+            </button>
+          ))}
+        </div>
+
+        {/* Always mounted, even on the History tab. Hiding it with `invisible`
+            keeps the header's DOM and exact height identical, so switching tabs
+            can never resize the bar. It also removes the input from the tab
+            order and the accessibility tree. */}
+        <div
+          className={cn(
+            "relative ml-1 flex min-w-0 max-w-xl flex-1 items-center max-sm:order-last max-sm:basis-full",
+            viewMode === "history" && "invisible",
+          )}
+          aria-hidden={viewMode === "history"}
+        >
           <Search className="pointer-events-none absolute left-2 h-4 w-4 shrink-0 text-muted-foreground" />
           <Input
             ref={setSearchInputEl}
@@ -2300,6 +2363,8 @@ export default function InstructorZoneMap() {
             Go
           </Button>
         </div>
+
+        {user?.id && <NotificationHistoryDialog />}
 
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
@@ -2337,7 +2402,7 @@ export default function InstructorZoneMap() {
         </DropdownMenu>
       </header>
 
-      <div className="flex min-h-0 flex-1 overflow-hidden">
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
         {/* ---------------------------------------------------------- sidebar */}
         {/*
         Collapsed renders nothing at all rather than `w-0 overflow-hidden`.
@@ -2364,15 +2429,15 @@ export default function InstructorZoneMap() {
                     Instructor Zone Map
                   </h2>
                   <p className="text-xs text-muted-foreground">
-                    {/* Counted from `zoneByInstructor`, not `zones`. `zones` is
-                      the drawn set, so this number used to drop every time Ops
-                      toggled rough polygons on, and again for each instructor
-                      marked inactive — the same answer, two different numbers,
-                      for a field that means "how many instructors have an area".
-                      `zoneByInstructor` is status- and mode-agnostic, which is
-                      what "mapped" should mean here. */}
-                    {zoneByInstructor.size} of {instructors.length} instructors
-                    mapped
+                    {/* Inventory of the three map statuses. Existence comes
+                        from zoneByInstructor, not the currently drawn set, so
+                        rough/status visibility switches cannot change it. */}
+                    {
+                      mapRoster.filter((instructor) =>
+                        zoneByInstructor.has(instructor.id),
+                      ).length
+                    }{" "}
+                    of {mapRoster.length} instructors mapped
                   </p>
                 </div>
                 <Button
@@ -2392,7 +2457,7 @@ export default function InstructorZoneMap() {
                     <Input
                       value={query}
                       onChange={(e) => setQuery(e.target.value)}
-                      placeholder="Filter instructors"
+                      placeholder="Filter instructors by name, ID or status"
                       aria-label="Filter instructors"
                     />
                     {/* Location filter, directly below the text filter so the two
@@ -2667,21 +2732,14 @@ export default function InstructorZoneMap() {
                         matching.
                       </p>
                     ) : null}
-                    {/* Status filters. Three independent toggles rather than a
-                single "hide inactive" switch, because Ops review questions are
-                per-status: "who is on break", "who has left". Each shows its
-                own live count, which also makes the control self-describing
-                instead of a blank switch that changes an unrelated list.
-
-                These only gate what is LISTED and DRAWN. They never write to
-                Instructor, and switching "Inactive" on can never put an
-                inactive polygon on the map — that exclusion is unconditional in
-                `allRosterZones`. */}
+                    {/* View-only filters for the three map statuses. Suspended
+                        and Offboarded live in the Schedule Management overview;
+                        no status switch writes to Instructor or its zones. */}
                     <div className="mt-1 space-y-1 border-t pt-2">
                       <p className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
                         Show instructors by status
                       </p>
-                      {INSTRUCTOR_STATUSES.map(({ value: status }) => {
+                      {MAP_INSTRUCTOR_STATUSES.map(({ value: status }) => {
                         const count = instructors.filter(
                           (i) => i.status === status,
                         ).length;
@@ -3150,7 +3208,7 @@ export default function InstructorZoneMap() {
 
           {selectedCard ? (
             <div
-              className="absolute bottom-6 left-3 z-10 w-72 rounded-md border bg-background p-3 shadow-md"
+              className="absolute bottom-6 left-3 z-10 w-80 rounded-md border bg-background p-3 shadow-md"
               data-testid="info-card"
             >
               <div className="flex items-start justify-between gap-2">
@@ -3198,25 +3256,70 @@ export default function InstructorZoneMap() {
                   <X className="h-3.5 w-3.5" />
                 </Button>
               </div>
-              <dl className="mt-2 space-y-0.5 text-xs">
-                <div className="flex justify-between gap-2">
-                  <dt className="text-muted-foreground">Registered address</dt>
-                  <dd className="text-right">
-                    {selectedCard.rosterLabel ?? "Not on file"}
-                  </dd>
-                </div>
-                {selectedCard.description ? (
+              <div
+                className="mt-2 flex rounded-md border p-0.5 text-[11px]"
+                role="tablist"
+                aria-label="Instructor details or change history"
+              >
+                {(["details", "history"] as const).map((tab) => (
+                  <button
+                    key={tab}
+                    type="button"
+                    role="tab"
+                    aria-selected={cardTab === tab}
+                    data-testid={`info-card-tab-${tab}`}
+                    onClick={() => setCardTab(tab)}
+                    className={cn(
+                      "flex-1 rounded px-2 py-1 font-medium capitalize transition-colors",
+                      cardTab === tab
+                        ? "bg-primary text-primary-foreground"
+                        : "hover:bg-accent",
+                    )}
+                  >
+                    {tab === "details"
+                      ? "Details"
+                      : selectedHistory.data?.entries.length
+                        ? `History (${selectedHistory.data.entries.length})`
+                        : "History"}
+                  </button>
+                ))}
+              </div>
+              {cardTab === "details" ? (
+                <dl className="mt-2 space-y-0.5 text-xs">
                   <div className="flex justify-between gap-2">
-                    <dt className="shrink-0 text-muted-foreground">Notes</dt>
-                    <dd
-                      className="truncate text-right"
-                      title={selectedCard.description}
-                    >
-                      {selectedCard.description}
+                    <dt className="text-muted-foreground">
+                      Registered address
+                    </dt>
+                    <dd className="text-right">
+                      {selectedCard.rosterLabel ?? "Not on file"}
                     </dd>
                   </div>
-                ) : null}
-              </dl>
+                  {selectedCard.description ? (
+                    <div className="flex justify-between gap-2">
+                      <dt className="shrink-0 text-muted-foreground">Notes</dt>
+                      <dd
+                        className="truncate text-right"
+                        title={selectedCard.description}
+                      >
+                        {selectedCard.description}
+                      </dd>
+                    </div>
+                  ) : null}
+                </dl>
+              ) : (
+                <div className="mt-2" data-testid="info-card-history">
+                  <ZoneHistoryTimeline
+                    entries={selectedHistory.data?.entries ?? []}
+                    isLoading={selectedHistory.isLoading}
+                    available={selectedHistory.data?.available ?? true}
+                    emptyHint={
+                      selectedCard.hasZone
+                        ? "No changes recorded for this instructor yet."
+                        : "This instructor has no service area yet."
+                    }
+                  />
+                </div>
+              )}
               <div className="mt-2 flex gap-2">
                 {/* One action, not two. There is no "Redraw" for an existing
                     area: an Ops-drawn boundary is reshaped in place, and offering
@@ -3303,7 +3406,7 @@ export default function InstructorZoneMap() {
                   ) : (
                     <>
                       <AlertTriangle className="mr-1.5 h-3.5 w-3.5" />
-                      Make rough polygon
+                      Make Rough Polygon
                     </>
                   )}
                 </Button>
@@ -3414,6 +3517,26 @@ export default function InstructorZoneMap() {
             </div>
           ) : null}
         </div>
+
+        {/* Combined, all-instructor audit trail. Rendered as an overlay so the
+            map/list below stay mounted (see the header tab comment). */}
+        {viewMode === "history" ? (
+          <div
+            className="absolute inset-0 z-40 overflow-hidden bg-background"
+            data-testid="zone-history-panel"
+          >
+            <ZoneHistoryPanel
+              instructors={instructors.map((i) => ({
+                id: i.id,
+                name: i.name,
+              }))}
+              onOpenInstructor={(id) => {
+                setViewMode("map");
+                selectZone(id);
+              }}
+            />
+          </div>
+        ) : null}
       </div>
     </div>
   );

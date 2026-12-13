@@ -19,10 +19,12 @@ import { supabase } from "@/lib/supabaseClient";
 import { usePaymentGatewayMode } from "@/queries/appSettings";
 import { useCourses } from "@/queries/payment";
 
+import { stagedPaymentPlan } from "../../../supabase/functions/_shared/staged-payment";
 import {
   GatewaySelectionDialog,
   PaymentGateway,
 } from "./GatewaySelectionDialog";
+import { paymentPhoneFromQuery } from "./paymentPhone";
 import { RazorpayCheckout } from "./RazorpayCheckout";
 
 type CourseSelectionType =
@@ -36,6 +38,9 @@ type CourseSelectionType =
   | "licence";
 
 interface PaymentDetails {
+  paymentPlan?: string | null;
+  amountPaid?: number;
+  balanceAmount?: number;
   amount: number;
   email: string;
   phone: string;
@@ -120,7 +125,7 @@ function PaymentPage() {
 
   useEffect(() => {
     const fetchLearnerDetails = async () => {
-      const phone = searchParams.get("phone");
+      const phone = paymentPhoneFromQuery(searchParams.get("phone"));
       const urlType = searchParams.get("type");
       if (phone && phone !== "undefined" && phone !== "null") {
         try {
@@ -144,7 +149,7 @@ function PaymentPage() {
           let enrollmentQuery = supabase
             .from("enrollment")
             .select(
-              "id, course_id, amount, payment_status, status, unlocked_lessons, installment_mode, installment1_amount, installment2_amount, progress, case_type, vehicle_type, two_wheeler_requirement, four_wheeler_requirement",
+              "id, course_id, amount, amount_paid, payment_plan, payment_status, status, unlocked_lessons, installment_mode, installment1_amount, installment2_amount, progress, case_type, vehicle_type, two_wheeler_requirement, four_wheeler_requirement",
             )
             .eq("learner_id", learner.id);
           if (requestedEnrollmentId) {
@@ -167,7 +172,7 @@ function PaymentPage() {
             let retryQuery = supabase
               .from("enrollment")
               .select(
-                "id, course_id, amount, payment_status, status, unlocked_lessons, installment_mode, installment1_amount, installment2_amount, progress",
+                "id, course_id, amount, amount_paid, payment_plan, payment_status, status, unlocked_lessons, installment_mode, installment1_amount, installment2_amount, progress",
               )
               .eq("learner_id", learner.id);
             if (requestedEnrollmentId) {
@@ -369,12 +374,15 @@ function PaymentPage() {
             course = courseData;
           }
 
-          // Check if this is a second installment payment by looking for a completed first installment payment
-          let isSecondInstallment = false;
+          // The enrollment determines the installment even when RLS hides the
+          // previous payment row from the public payment link.
+          const staged = stagedPaymentPlan(enrollment);
+          const isSecondInstallment = staged
+            ? staged.installmentType === "second_half"
+            : enrollment?.payment_status === "half_paid";
           let parentPaymentId = null;
 
-          if (enrollment?.payment_status === "half_paid") {
-            // Check if there's a completed first installment payment
+          if (isSecondInstallment) {
             const { data: firstPayments, error: paymentsError } = await supabase
               .from("payment")
               .select("id, status")
@@ -386,8 +394,6 @@ function PaymentPage() {
 
             // console.log("First installment payments:", firstPayments, paymentsError);
             if (!paymentsError && firstPayments && firstPayments.length > 0) {
-              // If there's a completed first installment payment, this is a second installment
-              isSecondInstallment = true;
               parentPaymentId = firstPayments[0].id;
             }
           }
@@ -416,12 +422,17 @@ function PaymentPage() {
             installment2Amount = roundPrice(enrollment.installment2_amount);
           }
 
+          if (staged) {
+            installment1Amount = staged.firstDue;
+            installment2Amount = staged.balance - staged.firstDue;
+          }
+
           // Set the correct amount based on installment type
           // console.log("isSecondInstallment and option:", isSecondInstallment, paymentOption, installment1Amount, installmentMode);
           const paymentAmount = isSecondInstallment
             ? installment2Amount
             : paymentOption === "full"
-              ? totalAmount
+              ? (staged?.balance ?? totalAmount)
               : installment1Amount;
 
           console.log("Installment amounts:", {
@@ -454,6 +465,9 @@ function PaymentPage() {
                       ? "full"
                       : "first_half",
                   totalAmount: totalAmount,
+                  paymentPlan: enrollment?.payment_plan,
+                  amountPaid: staged?.paid,
+                  balanceAmount: staged?.balance,
                   totalHours: isCustom
                     ? (customHours ?? prev.totalHours)
                     : prev.totalHours,
@@ -469,7 +483,8 @@ function PaymentPage() {
             setPaymentOption("installment");
           } else if (
             // possible values "full" | "installment" | "second_half" | "first_half"
-            installmentMode != "full"
+            installmentMode != "full" &&
+            (!staged || !isPrefilled)
           ) {
             // If enrollment was created with installment mode, default to that
             setPaymentOption("installment");
@@ -519,7 +534,7 @@ function PaymentPage() {
     };
 
     fetchLearnerDetails();
-  }, [searchParams, paymentOption]);
+  }, [searchParams, paymentOption, isPrefilled]);
 
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const { name, value } = e.target;
@@ -552,7 +567,9 @@ function PaymentPage() {
         prev.installment1Amount || roundPrice(totalAmount / 2);
 
       const newAmount =
-        paymentOption === "full" ? totalAmount : installment1Amount;
+        paymentOption === "full"
+          ? (prev.balanceAmount ?? totalAmount)
+          : installment1Amount;
 
       // Only update if amount actually changed to prevent loops
       if (
@@ -727,7 +744,10 @@ function PaymentPage() {
       finalAmount = 10;
       finalInstallmentType = "full";
     } else if (paymentDetails.installmentType !== "second_half") {
-      finalAmount = paymentOption === "full" ? totalAmount : installment1Amount;
+      finalAmount =
+        paymentOption === "full"
+          ? (paymentDetails.balanceAmount ?? totalAmount)
+          : installment1Amount;
       finalInstallmentType = paymentOption === "full" ? "full" : "first_half";
     }
 
@@ -908,7 +928,9 @@ function PaymentPage() {
     searchParams.get("type") === "reschedule" ? "reschedule" : "course";
 
   const isSecondInstallment = paymentDetails.installmentType === "second_half";
-  const displayAmount = paymentDetails.totalAmount || paymentDetails.amount;
+  const displayAmount =
+    paymentDetails.balanceAmount ??
+    (paymentDetails.totalAmount || paymentDetails.amount);
   const firstInstallmentAmount =
     paymentDetails.installment1Amount || roundPrice(displayAmount / 2);
   const secondInstallmentAmount =
@@ -1458,14 +1480,22 @@ function PaymentPage() {
                     onValueChange={(value: "full" | "installment") =>
                       setPaymentOption(value)
                     }
-                    disabled={isPrefilled || isSecondInstallment}
+                    disabled={
+                      (isPrefilled &&
+                        paymentDetails.paymentPlan !== "staged") ||
+                      isSecondInstallment
+                    }
                   >
                     <SelectTrigger>
                       <SelectValue placeholder="Select payment option" />
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value="full">
-                        Pay full amount (₹{displayAmount})
+                        Pay{" "}
+                        {paymentDetails.paymentPlan === "staged"
+                          ? "remaining"
+                          : "full"}{" "}
+                        amount (₹{displayAmount})
                       </SelectItem>
                       <SelectItem value="installment">
                         Pay in installments (₹{firstInstallmentAmount} now + ₹
@@ -1481,6 +1511,13 @@ function PaymentPage() {
                   )}
                 </div>
               )}
+            {paymentDetails.paymentPlan === "staged" && (
+              <p className="text-sm">
+                Course total: ₹{paymentDetails.totalAmount} · Paid: ₹
+                {paymentDetails.amountPaid} · Balance: ₹
+                {paymentDetails.balanceAmount}
+              </p>
+            )}
             {isSecondInstallment && (
               <Alert className="border-blue-200 bg-blue-50">
                 <AlertDescription>
@@ -1538,6 +1575,8 @@ function PaymentPage() {
                 disabled={
                   isLoading ||
                   !termsPolicyAccepted ||
+                  (paymentDetails.paymentPlan === "staged" &&
+                    paymentDetails.balanceAmount === 0) ||
                   (courseSelectionType === "licence" &&
                     licence?.paid === true) ||
                   // A prefilled course is locked by the admin — its course /

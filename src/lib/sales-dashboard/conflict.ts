@@ -31,7 +31,7 @@ export function classifySlotConflict(
   const blocks = blocksIndex.get(instrId)?.get(date) ?? [];
   const bufferPhones: (string | null)[] = [];
   for (const b of blocks) {
-    if (b.status === "cancelled" || b.status === "rejected") continue;
+    if (["cancelled", "rejected", "missed"].includes(b.status)) continue;
     const direct = b.startMinute < endMinute && startMinute < b.endMinute;
     if (direct) return { kind: "direct" };
     const buffered =

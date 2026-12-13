@@ -1,3 +1,4 @@
+import { catalogueCharge as catalogueChargeFor, stagedExpectedAmount } from "../_shared/staged-payment.ts";
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.47.10";
 
@@ -40,9 +41,12 @@ function expectedAmountFor(
     amount?: number | null;
     installment1_amount?: number | null;
     installment2_amount?: number | null;
+    payment_plan?: string | null;
+    amount_paid?: number | null;
   } | null,
   installmentType?: string,
 ): number | null {
+  if (enrollment?.payment_plan === "staged") return stagedExpectedAmount(enrollment, installmentType);
   const total = Math.round(Number(enrollment?.amount) || 0);
   if (total <= 0) return null;
   const inst1 =
@@ -69,17 +73,34 @@ function assertAmountMatchesEnrollment(
     amount?: number | null;
     installment1_amount?: number | null;
     installment2_amount?: number | null;
+    payment_plan?: string | null;
+    amount_paid?: number | null;
   } | null,
   installmentType?: string,
 ): void {
   const expected = expectedAmountFor(enrollment, installmentType);
-  if (expected !== null && Math.abs(Math.round(amount) - expected) > 1) {
+  const mismatch = enrollment?.payment_plan === "staged"
+    ? Math.abs(Math.round(amount * 100) - Math.round(Number(expected) * 100)) > 0
+    : Math.abs(Math.round(amount) - Number(expected)) > 1;
+  if (expected !== null && mismatch) {
     throw new Error(
       `Amount mismatch: this enrollment requires ₹${expected}, not ₹${Math.round(
         amount,
       )}.`,
     );
   }
+}
+
+/**
+ * Every stored format of the same number. The database holds 10-digit,
+ * 91-prefixed and +91-prefixed phones, so an exact match can miss an existing
+ * customer and create a duplicate learner for the same person.
+ */
+function phoneFormats(phone: string): string[] {
+  const digits = String(phone || "").replace(/\D/g, "");
+  const last10 = digits.slice(-10);
+  if (last10.length !== 10) return [phone];
+  return [last10, `91${last10}`, `+91${last10}`];
 }
 
 /**
@@ -137,8 +158,8 @@ serve(async (req) => {
 
   try {
     const supabaseClient = createClient(
-      Deno.env.get("MY_SUPABASE_URL") ?? "",
-      Deno.env.get("MY_SUPABASE_SERVICE_ROLE_KEY") ?? "",
+      Deno.env.get("MY_SUPABASE_URL") || Deno.env.get("SUPABASE_URL") || "",
+      Deno.env.get("MY_SUPABASE_SERVICE_ROLE_KEY") || Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "",
     );
 
     const razorpayKeyId = Deno.env.get("RAZORPAY_KEY_ID") ?? "";
@@ -196,12 +217,12 @@ serve(async (req) => {
           .eq("id", learnerId);
       }
     } else {
-      // Lookup by phone
+      // Lookup by phone, in every stored format so one customer keeps one record.
       const { data: existingLearners, error: learnerQueryError } =
         await supabaseClient
           .from("Learner")
           .select()
-          .eq("phone", phone)
+          .in("phone", phoneFormats(phone))
           .order("created_at", { ascending: false })
           .limit(1);
 
@@ -230,6 +251,79 @@ serve(async (req) => {
       }
     }
 
+    // Resolve the exact course enrollment before recording the payment so
+    // callbacks and admin reporting retain the correct enrollment association.
+    // Older links without an enrollment ID keep the existing latest-course lookup.
+    const courseEnrollment = await (async () => {
+      if (paymentType !== "course" || !courseId) return null;
+      let query = supabaseClient.from("enrollment").select("*")
+        .eq("learner_id", learnerId).eq("course_id", courseId);
+      if (enrollmentId) query = query.eq("id", enrollmentId);
+      const { data, error } = await query
+        .order("created_at", { ascending: false }).limit(1).maybeSingle();
+      if (error) throw error;
+      if (enrollmentId && !data) throw new Error("The selected course enrollment was not found.");
+      return data;
+    })();
+
+    if (courseEnrollment?.payment_plan === "staged") {
+      assertAmountMatchesEnrollment(amount, courseEnrollment, installmentType);
+      if (isDemoUpgrade) throw new Error("This course already has an agreed price.");
+    }
+
+    // A brand-new course enrollment is priced from the Courses table, never from
+    // the browser. The amount is checked with the same rule as the staged path,
+    // so a tampered or stale price is rejected before an order is created.
+    let cataloguePrice: number | null = null;
+    let catalogueTotal: number | null = null;
+    let catalogueCharge: number | null = null;
+    let catalogueHours: number | null = null;
+    if (paymentType === "course" && courseId && !courseEnrollment) {
+      const { data: courseRow, error: coursePriceError } = await supabaseClient
+        .from("Courses")
+        .select("price, duration")
+        .eq("id", courseId)
+        .maybeSingle();
+      if (coursePriceError) throw coursePriceError;
+      cataloguePrice = Math.round(Number(courseRow?.price) || 0);
+      if (cataloguePrice <= 0) {
+        throw new Error("This course has no price set. Please contact support.");
+      }
+      catalogueHours =
+        courseRow?.duration && Number(courseRow.duration) > 0
+          ? Math.round(Number(courseRow.duration))
+          : null;
+      // A demo upgrade is a course purchase with the demo fee credited. Sum the
+      // learner's own demo payments here instead of trusting the browser total.
+      let demoCredit = 0;
+      if (isDemoUpgrade) {
+        const { data: demoRows, error: demoCreditError } = await supabaseClient
+          .from("payment")
+          .select("amount")
+          .eq("learner_id", learnerId)
+          .eq("payment_type", "demo")
+          .in("status", ["completed", "upgraded"]);
+        if (demoCreditError) throw demoCreditError;
+        demoCredit = (demoRows ?? []).reduce(
+          (sum, row) => sum + (Number(row.amount) || 0),
+          0,
+        );
+      }
+      catalogueTotal = Math.max(0, cataloguePrice - demoCredit);
+      if (catalogueTotal <= 0) {
+        throw new Error("Nothing is due on this course. Please contact support.");
+      }
+      const expectedCharge = catalogueChargeFor(catalogueTotal, installmentType);
+      // Exact comparison, like the staged path: a browser amount that differs by
+      // even one paisa is rejected.
+      if (Math.abs(Math.round(amount * 100) - expectedCharge * 100) > 0) {
+        throw new Error(
+          `Amount mismatch: this course requires ₹${expectedCharge}, not ₹${Math.round(amount)}.`,
+        );
+      }
+      catalogueCharge = expectedCharge;
+    }
+
     // 1b. Licence service paid through its link: validate it BEFORE the payment
     // row exists, so a bad request leaves no orphan pending payment.
     let licenceEnrollment: LicenceEnrollmentLike | null = null;
@@ -252,12 +346,17 @@ serve(async (req) => {
       .insert([
         {
           learner_id: learnerId,
-          amount,
+          // A brand-new course is charged the catalogue price, not the browser's.
+          amount: catalogueCharge ?? amount,
           email,
           phone,
           payment_type: paymentType,
           status: "pending",
           name,
+          // Direct link to the enrollment when the caller supplied one. This is
+          // the reverse of enrollment.payment_id and lets payment completion
+          // still find the enrollment if the order-time enrollment update fails.
+          enrollment_id: courseEnrollment?.id ?? enrollmentId ?? null,
           installment_type: installmentType,
           installment1_amount: installment1Amount,
           installment2_amount: installment2Amount,
@@ -299,17 +398,7 @@ serve(async (req) => {
 
     // 3. Handle enrollment records (same logic as process-payment)
     if (paymentType === "course" && courseId) {
-      const { data: existingEnrollment, error: enrollmentQueryError } =
-        await supabaseClient
-          .from("enrollment")
-          .select("*")
-          .eq("learner_id", learnerId)
-          .eq("course_id", courseId)
-          .order("created_at", { ascending: false })
-          .limit(1)
-          .maybeSingle();
-
-      if (enrollmentQueryError) throw enrollmentQueryError;
+      const existingEnrollment = courseEnrollment;
 
       if (existingEnrollment) {
         if (existingEnrollment.payment_status === "full_paid") {
@@ -332,7 +421,7 @@ serve(async (req) => {
           installmentType,
         );
 
-        await supabaseClient
+        const { error: enrollmentUpdateError } = await supabaseClient
           .from("enrollment")
           .update({
             payment_id: paymentRecord.id,
@@ -351,36 +440,35 @@ serve(async (req) => {
             amount: existingEnrollment.amount || enrollmentTotal,
           })
           .eq("id", existingEnrollment.id);
+        // Previously ignored. A failed link left the payment orphaned and
+        // payment completion could not find the enrollment.
+        if (enrollmentUpdateError) throw enrollmentUpdateError;
       } else {
-        // Unlock lessons for a first-half payment based on the course's actual
-        // duration (hours), not a fixed 10-hour assumption.
-        let courseHours = 10;
-        const { data: courseRow } = await supabaseClient
-          .from("Courses")
-          .select("duration")
-          .eq("id", courseId)
-          .maybeSingle();
-        if (courseRow?.duration && courseRow.duration > 0) {
-          courseHours = courseRow.duration;
-        }
+        // Price and hours come from the catalogue lookup above; a first-half
+        // payment still unlocks lessons from the course's real duration.
+        const courseHours = catalogueHours ?? 10;
 
-        await supabaseClient.from("enrollment").insert([
-          {
-            learner_id: learnerId,
-            course_id: courseId,
-            payment_id: paymentRecord.id,
-            status: "pending",
-            payment_status: "pending",
-            installment_mode: installmentType,
-            installment1_amount: installment1Amount,
-            installment2_amount: installment2Amount,
-            amount: enrollmentTotal,
-            unlocked_lessons:
-              installmentType === "first_half"
+        const { error: enrollmentInsertError } = await supabaseClient
+          .from("enrollment")
+          .insert([
+            {
+              learner_id: learnerId,
+              course_id: courseId,
+              payment_id: paymentRecord.id,
+              status: "pending",
+              payment_status: "pending",
+              installment_mode: installmentType,
+              installment1_amount: installment1Amount,
+              installment2_amount: installment2Amount,
+              // Catalogue price (less any demo credit), not the browser's totalAmount.
+              amount: catalogueTotal ?? cataloguePrice ?? enrollmentTotal,
+              unlocked_lessons:
+                installmentType === "first_half"
                 ? getHalfPaymentLessons(courseHours)
                 : [],
           },
         ]);
+        if (enrollmentInsertError) throw enrollmentInsertError;
       }
     }
 
@@ -622,7 +710,7 @@ serve(async (req) => {
 
     // 4. Create Razorpay order
     const razorpayOrderData = {
-      amount: Math.round(amount * 100), // Razorpay expects amount in paise
+      amount: Math.round((catalogueCharge ?? amount) * 100), // Razorpay expects amount in paise
       currency: "INR",
       receipt: `ORD-${paymentRecord.id}`,
       notes: {

@@ -187,7 +187,11 @@ function leadDateMs(lead: Record<string, unknown>): number {
 function stageRank(lead: Record<string, unknown>): number {
   const stage = (str(lead[LEAD_STAGE_FIELD]) ?? "").toLowerCase();
   if (!stage) return 0;
-  if (/\b(closed\s*lost|lost|junk|not\s*interested|invalid|duplicate|dnp|dead)\b/.test(stage))
+  if (
+    /\b(closed\s*lost|lost|junk|not\s*interested|invalid|duplicate|dnp|dead)\b/.test(
+      stage,
+    )
+  )
     return 0;
   return 1;
 }
@@ -547,93 +551,6 @@ async function lookupLearnerLead(leadId: string, by: LookupBy) {
   };
 }
 
-// Resolve a Cratio lead's "Lead Stage" for display as a small tag next to a
-// learner's payment status (Learner Management / Customer Details) and next to
-// each row of the "New requests pending" queue. Tries phone first (the id
-// those screens actually have); falls back to e-mail only when no phone
-// matched anything, per the product ask ("track user in cratio CRM from
-// phone, if no phone number found find by [email]"). Never throws — a CRM
-// hiccup must not block either screen, so callers get `found:false` instead.
-async function resolveLeadStage(
-  phone: string | undefined,
-  email: string | undefined,
-): Promise<{ found: boolean; stage?: string }> {
-  const p = (phone ?? "").trim();
-  const e = (email ?? "").trim();
-  try {
-    if (p) {
-      const byPhone = await fetchLead(p, "phone");
-      if (byPhone.configured && byPhone.found && byPhone.lead) {
-        return { found: true, stage: byPhone.lead.stage };
-      }
-    }
-    if (e) {
-      const byEmail = await fetchLead(e, "email");
-      if (byEmail.configured && byEmail.found && byEmail.lead) {
-        return { found: true, stage: byEmail.lead.stage };
-      }
-    }
-  } catch (err) {
-    console.error("[instructor-slot-booking] lead stage lookup failed:", err);
-  }
-  return { found: false };
-}
-
-// Single lookup, for the Customer Details / Learner Management payment tag.
-async function lookupLeadStage(phone?: string, email?: string) {
-  if (!CRATIO_LOOKUP_URL || !CRATIO_TOKEN) {
-    return { configured: false, found: false, stage: null };
-  }
-  const result = await resolveLeadStage(phone, email);
-  return { configured: true, found: result.found, stage: result.stage ?? null };
-}
-
-// Batch lookup for a page of rows (e.g. "New requests pending"), so the list
-// does not issue one request per row sequentially from the browser. Capped to
-// keep one call from hammering Cratio's 2 req/s limit; extra entries are
-// simply skipped (not an error) and the caller can page further if needed.
-// Lowered from an earlier 40 -- a full page of "New requests pending" (often
-// 30+) issuing that many sequential Cratio calls, each eligible for
-// searchCratio's own rate-limit retry/backoff, risked running past the edge
-// function's own timeout and coming back with NO tags for the whole list
-// (unlike the single-row lookup on Customer Details, which always finishes).
-const LEAD_STAGE_BATCH_LIMIT = 25;
-// Cratio allows only 2 requests/sec per key. Pace requests proactively at
-// ~1.9 req/s (520ms between calls, still under the cap) instead of firing as
-// fast as possible and reacting only after a 429-like "API Request Limit
-// Reached" response -- that reactive path costs a full round trip plus a
-// 700ms+ backoff per throttled item, which is what was pushing a 30+ row
-// batch toward the timeout.
-const CRATIO_BATCH_PACING_MS = 520;
-type StageQuery = { key: string; phone?: string; email?: string };
-async function lookupLeadStagesBatch(raw: unknown) {
-  if (!CRATIO_LOOKUP_URL || !CRATIO_TOKEN) {
-    return { configured: false, stages: {} };
-  }
-  const items: StageQuery[] = (Array.isArray(raw) ? raw : [])
-    .map((v): StageQuery | null => {
-      const o = (v ?? {}) as Record<string, unknown>;
-      const key = str(o.key);
-      if (!key) return null;
-      return { key, phone: str(o.phone), email: str(o.email) };
-    })
-    .filter((v): v is StageQuery => v !== null)
-    .slice(0, LEAD_STAGE_BATCH_LIMIT);
-
-  const stages: Record<string, { found: boolean; stage: string | null }> = {};
-  // Sequential, not parallel, and explicitly paced (see CRATIO_BATCH_PACING_MS
-  // above). searchCratio's own rate-limit retry/backoff stays as a fallback.
-  for (let i = 0; i < items.length; i++) {
-    const item = items[i];
-    const result = await resolveLeadStage(item.phone, item.email);
-    stages[item.key] = { found: result.found, stage: result.stage ?? null };
-    if (i < items.length - 1) {
-      await new Promise((r) => setTimeout(r, CRATIO_BATCH_PACING_MS));
-    }
-  }
-  return { configured: true, stages };
-}
-
 // --- slot validation --------------------------------------------------------
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -652,7 +569,62 @@ type ExistingBlock = {
   start_time: string;
   end_time: string;
   tentative_details?: { name?: string } | null;
+  status?: string | null;
+  booking_id?: string | null;
+  booking?:
+    { created_at?: string | null } | { created_at?: string | null }[] | null;
 };
+
+// `app_settings.booking_flow.hold_minutes` -- the SAME config key the Sales
+// Dashboard reads client-side (src/lib/sales-dashboard/config.ts) and the
+// "booking-expire-holds" pg_cron job (every 5 minutes) reads to flip a stale
+// pending_payment hold's Schedule.status to 'cancelled'. Defaulting to 30
+// matches that cron function's own fallback.
+async function getHoldMinutes(): Promise<number> {
+  try {
+    const { data } = await supabase
+      .from("app_settings")
+      .select("value")
+      .eq("key", "booking_flow")
+      .maybeSingle();
+    const raw = (data?.value as Record<string, unknown> | null)?.hold_minutes;
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : 30;
+  } catch {
+    return 30;
+  }
+}
+
+// A pending_payment hold whose BOOKING (not the Schedule row itself) is older
+// than hold_minutes is already dead in every sense that matters -- the Sales
+// Dashboard already shows it as a free, bookable slot the instant this is
+// true (isExpiredHold in src/lib/sales-dashboard/availability.ts), computed
+// live in the browser. Until now, Instructor Management (this file) only ever
+// saw the raw DB status, which does not flip to 'cancelled' until the
+// "booking-expire-holds" cron next runs (up to 5 minutes later) -- so the two
+// screens disagreed about the same slot for up to 5 minutes. Computing the
+// same "is this stale" truth here, live, on every read, closes that gap
+// without having to wait for or depend on the cron.
+function isStaleBookingHold(
+  status: string | null | undefined,
+  bookingCreatedAt: string | null | undefined,
+  holdMinutes: number,
+): boolean {
+  if (status !== "pending_payment" || !bookingCreatedAt) return false;
+  const createdMs = new Date(bookingCreatedAt).getTime();
+  if (!Number.isFinite(createdMs)) return false;
+  return Date.now() - createdMs > holdMinutes * 60 * 1000;
+}
+
+function bookingCreatedAt(block: {
+  booking?:
+    { created_at?: string | null } | { created_at?: string | null }[] | null;
+}): string | null {
+  const b = block.booking;
+  if (!b) return null;
+  const row = Array.isArray(b) ? b[0] : b;
+  return row?.created_at ?? null;
+}
 
 function toMinutes(t: string): number {
   const [h, m] = t.split(":").map(Number);
@@ -736,19 +708,32 @@ async function fetchBlocks(
   instructorId: string,
   minDate: string,
   maxDate: string,
+  holdMinutes: number,
 ) {
   const excluded = await excludedScheduleStatuses();
   const { data, error } = await supabase
     .from("Schedule")
-    .select("id, date, start_time, end_time, tentative_details")
+    .select(
+      "id, date, start_time, end_time, tentative_details, status, booking_id, booking:booking_id(created_at)",
+    )
     .gte("date", minDate)
     .lte("date", maxDate)
     .eq("instructor_id", instructorId)
     // A removed lesson (cancelled/rejected) is not on the calendar, so it must
-    // not block a new booking — matching the delete dialog's promise that "the
-    // time will be freed". Mirrors the DB exclusion constraint.
+    // not block a new booking. Mirrors the DB exclusion constraint.
     .not("status", "in", excludeStatusFilter(excluded));
-  return { data: (data ?? []) as ExistingBlock[], error };
+  if (error) return { data: [] as ExistingBlock[], error };
+  const rows = (data ?? []) as ExistingBlock[];
+  // A pending_payment hold whose booking has gone stale does not block the
+  // slot, instead of waiting for the 5-minute cron to catch up.
+  const live = rows.filter((row) => {
+    if (row.status === "cancelled" || row.status === "rejected") return false;
+    if (isStaleBookingHold(row.status, bookingCreatedAt(row), holdMinutes)) {
+      return false;
+    }
+    return true;
+  });
+  return { data: live, error: null };
 }
 
 function conflictFor(slot: SlotInput, blocks: ExistingBlock[]) {
@@ -789,10 +774,12 @@ async function validateSlots(instructorId: string, rawSlots: unknown) {
   const minDate = dates.reduce((a, b) => (a < b ? a : b));
   const maxDate = dates.reduce((a, b) => (a > b ? a : b));
 
+  const holdMinutes = await getHoldMinutes();
   const { data: blocks, error } = await fetchBlocks(
     instructorId,
     minDate,
     maxDate,
+    holdMinutes,
   );
   if (error) {
     console.error(
@@ -854,6 +841,7 @@ async function fetchSchedules(instructorId: string, canSeePhones: boolean) {
         Lesson(id, number),
         Instructor(id_instructor, name),
         Courses(id, name, total_lessons),
+        booking:booking_id(created_at),
         learner:learner_id(id, name, phone, pick_up_location, address_lat, address_lng)`,
       )
       .eq("instructor_id", instructorId)
@@ -875,8 +863,32 @@ async function fetchSchedules(instructorId: string, canSeePhones: boolean) {
     if (page.length < SCHEDULE_PAGE_SIZE) break;
   }
 
+  // Report the same LIVE truth the Sales Dashboard already computes
+  // client-side (isExpiredHold): a pending_payment hold whose booking is
+  // older than hold_minutes is reported as cancelled here too, instead of
+  // the raw DB status, which only catches up once the "booking-expire-holds"
+  // cron next runs (every 5 minutes). This is a reporting override only --
+  // the DB row itself is untouched; the cron remains the row's eventual,
+  // authoritative write.
+  const holdMinutes = await getHoldMinutes();
+
   const sanitized = rows.map((row) => {
-    const { tentative_details: details, learner, ...rest } = row;
+    const {
+      tentative_details: details,
+      learner,
+      booking,
+      ...rest
+    } = row as {
+      tentative_details?: unknown;
+      learner?: unknown;
+      booking?:
+        | { created_at?: string | null }
+        | { created_at?: string | null }[]
+        | null;
+      status?: string | null;
+      booking_id?: string | null;
+      [key: string]: unknown;
+    };
     let safeDetails = details;
     if (!canSeePhones && details && typeof details === "object") {
       const d = details as Record<string, unknown>;
@@ -887,7 +899,19 @@ async function fetchSchedules(instructorId: string, canSeePhones: boolean) {
       const l = learner as Record<string, unknown>;
       safeLearner = l.phone ? { ...l, phone: maskPhone(l.phone) } : l;
     }
-    return { ...rest, learner: safeLearner, tentative_details: safeDetails };
+    const status = isStaleBookingHold(
+      rest.status as string | null | undefined,
+      bookingCreatedAt({ booking }),
+      holdMinutes,
+    )
+      ? "cancelled"
+      : rest.status;
+    return {
+      ...rest,
+      status,
+      learner: safeLearner,
+      tentative_details: safeDetails,
+    };
   });
 
   return { rows: sanitized };
@@ -967,10 +991,12 @@ async function createTentativeSchedules(body: {
 
   // Pre-flight overlap check gives a named conflict and avoids a partial
   // multi-row insert. The DB exclusion constraint remains the source of truth.
+  const holdMinutes = await getHoldMinutes();
   const { data: blocks, error: blockError } = await fetchBlocks(
     instructorId,
     minDate,
     maxDate,
+    holdMinutes,
   );
   if (blockError) {
     console.error(
@@ -1057,10 +1083,12 @@ async function updateTentativeSchedule(body: {
   if (!existing) return { error: "Schedule not found", code: "NOT_FOUND" };
 
   const instructorId = (existing as { instructor_id: string }).instructor_id;
+  const holdMinutes = await getHoldMinutes();
   const { data: blocks, error: blockError } = await fetchBlocks(
     instructorId,
     slot.date,
     slot.date,
+    holdMinutes,
   );
   if (blockError) {
     console.error(
@@ -1286,9 +1314,6 @@ serve(async (req) => {
       id?: string;
       slot?: Record<string, unknown>;
       details?: Record<string, unknown>;
-      phone?: string;
-      email?: string;
-      items?: unknown;
     };
     try {
       body = await req.json();
@@ -1312,27 +1337,6 @@ serve(async (req) => {
         return json(400, { success: false, error: "Lead ID is required" });
       }
       const result = await lookupLearnerLead(leadId, parseBy(body.by));
-      return json(200, { success: true, ...result });
-    }
-
-    if (action === "lookupStage") {
-      const phone = String(body.phone ?? "").trim();
-      const email = String(body.email ?? "").trim();
-      if (!phone && !email) {
-        return json(400, {
-          success: false,
-          error: "phone or email is required",
-        });
-      }
-      const result = await lookupLeadStage(
-        phone || undefined,
-        email || undefined,
-      );
-      return json(200, { success: true, ...result });
-    }
-
-    if (action === "lookupStagesBatch") {
-      const result = await lookupLeadStagesBatch(body.items);
       return json(200, { success: true, ...result });
     }
 

@@ -77,6 +77,13 @@ function scheduleDb(rows, { failPage, waitForLearner } = {}) {
           info.end = end;
           return this;
         },
+        // Supports .not(column, "in", "(a,b)") so the removed-lesson filter is really applied.
+        not(field, op, value) {
+          if (op === "in") {
+            info.notIn = { field, values: value.replace(/^\(|\)$/g, "").split(",") };
+          }
+          return this;
+        },
         abortSignal(signal) {
           info.signal = signal;
           return this;
@@ -89,6 +96,10 @@ function scheduleDb(rows, { failPage, waitForLearner } = {}) {
             return {
               data: rows
                 .filter((r) => r[info.field] === info.id)
+                .filter(
+                  (r) =>
+                    !info.notIn || !info.notIn.values.includes(r[info.notIn.field]),
+                )
                 .slice(info.offset, info.end + 1),
               error: null,
             };

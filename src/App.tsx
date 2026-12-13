@@ -1,5 +1,10 @@
 import { GoogleOAuthProvider } from "@react-oauth/google";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  MutationCache,
+  QueryCache,
+  QueryClient,
+  QueryClientProvider,
+} from "@tanstack/react-query";
 import { APIProvider } from "@vis.gl/react-google-maps";
 import React, { Suspense } from "react";
 import {
@@ -46,8 +51,10 @@ import {
   ProtectedLearnerRoute,
 } from "@/context/auth-context";
 import { PhoneVisibilityProvider } from "@/context/phone-visibility-context";
+import { handlePossibleSessionExpiry } from "@/lib/sessionExpiry";
 import AdminHome from "@/routes/admin/AdminHome";
 import AdminManagement from "@/routes/admin/AdminManagement";
+import ChangeLog from "@/routes/admin/ChangeLog";
 import ComplianceForms from "@/routes/admin/ComplianceForms";
 import DLTestDates from "@/routes/admin/DLTestDates";
 import DLTestSlots from "@/routes/admin/DLTestSlots";
@@ -71,6 +78,7 @@ import LessonAlertDashboard from "@/routes/admin/LessonAlertDashboard";
 import LessonsDashboard from "@/routes/admin/LessonsDashboard";
 import LLCustomerMigration from "@/routes/admin/LLCustomerMigration";
 import LLPipeline from "@/routes/admin/LLPipeline";
+import LLPipelineOperations from "@/routes/admin/LLPipelineOperations";
 import SalesDashboard from "@/routes/admin/SalesDashboard";
 import AdminSchedules from "@/routes/admin/schedules";
 import AdminSettings from "@/routes/admin/Settings";
@@ -81,6 +89,7 @@ import UploadLL from "@/routes/createSchedule/uploadLL";
 import Fees from "@/routes/fees";
 import FunnelCarCommerce from "@/routes/funnelOnboarding/CarCommerce";
 import FunnelLicenceUpload from "@/routes/funnelOnboarding/LicenceUpload";
+import FunnelRequestRejected from "@/routes/funnelOnboarding/RequestRejected";
 import FunnelSignature from "@/routes/funnelOnboarding/Signature";
 import Home from "@/routes/home";
 import InstructorAuth from "@/routes/InstructorAuth";
@@ -121,6 +130,14 @@ const queryClient = new QueryClient({
       refetchOnWindowFocus: false,
     },
   },
+  // Surfaces a single "Session expired" toast for ANY query/mutation that
+  // fails with an auth-shaped error, app-wide -- see src/lib/sessionExpiry.ts.
+  queryCache: new QueryCache({
+    onError: handlePossibleSessionExpiry,
+  }),
+  mutationCache: new MutationCache({
+    onError: handlePossibleSessionExpiry,
+  }),
 });
 
 const Schedule = React.lazy(() => import("@/routes/schedule"));
@@ -170,6 +187,7 @@ export default function App() {
                   <Route path="car-commerce" element={<FunnelCarCommerce />} />
                   <Route path="signature" element={<FunnelSignature />} />
                   <Route path="licence" element={<FunnelLicenceUpload />} />
+                  <Route path="rejected" element={<FunnelRequestRejected />} />
                 </Route>
                 <Route
                   path="/"
@@ -183,6 +201,10 @@ export default function App() {
                 >
                   <Route index element={<Navigate to="/home" replace />} />
                   <Route path="home" element={<Home />} />
+                  <Route
+                    path="trainer-decisions"
+                    element={<Navigate to="/home" replace />}
+                  />
                   <Route
                     path="prep"
                     element={
@@ -428,6 +450,7 @@ export default function App() {
                     element={<LearnerLLDetails />}
                   />
                   <Route path="ll-pipeline" element={<LLPipeline />} />
+                  <Route path="ll-pipeline-operations" element={<LLPipelineOperations />} />
                   <Route path="dl-test-slots" element={<DLTestSlots />} />
                   <Route path="dl-test-dates" element={<DLTestDates />} />
                   <Route path="learner-details" element={<LearnerDetails />} />
@@ -464,6 +487,7 @@ export default function App() {
                     element={<InstructorOnboardingPage />}
                   />
                   <Route path="settings" element={<AdminSettings />} />
+                  <Route path="change-log" element={<ChangeLog />} />
                   <Route
                     path="admin-management"
                     element={<AdminManagement />}

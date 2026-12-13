@@ -99,6 +99,9 @@ export default function RescheduleConfirmationSheet({
           lesson_ids: selectedSchedules
             .filter((s) => s.lessonId)
             .map((lesson) => lesson.lessonId!),
+          original_schedule_ids: selectedSchedules
+            .filter((s) => s.lessonId)
+            .map((s) => Number(s.id)),
           payment_id: payment.id,
           type: "reschedule",
         })

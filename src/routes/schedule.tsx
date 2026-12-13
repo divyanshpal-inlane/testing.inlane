@@ -211,7 +211,7 @@ export default function Schedule() {
                         onClick={() => {
                           if (isDemoEnrollment) {
                             navigate(
-                              `/payment?phone=${learner?.phone}&type=demo`,
+                              `/payment?phone=${encodeURIComponent(learner?.phone || "")}&type=demo`,
                             );
                           } else {
                             const topupHours = Math.max(
@@ -224,7 +224,7 @@ export default function Schedule() {
                                 .length,
                             );
                             navigate(
-                              `/payment?phone=${learner?.phone}&type=topup&hours=${topupHours}`,
+                              `/payment?phone=${encodeURIComponent(learner?.phone || "")}&type=topup&hours=${topupHours}`,
                             );
                           }
                         }}
@@ -235,7 +235,10 @@ export default function Schedule() {
                       <Button
                         variant="link"
                         onClick={() => {
-                          if (lesson.status && lesson.status != "completed") {
+                          if (
+                            lesson.status &&
+                            !["completed", "missed"].includes(lesson.status)
+                          ) {
                             navigate(`/reschedule/${lesson?.lesson?.id}`);
                           } else {
                             alert("Lesson already completed");
@@ -244,7 +247,7 @@ export default function Schedule() {
                         disabled={
                           !lesson ||
                           !lesson.lesson ||
-                          lesson.status === "completed"
+                          ["completed", "missed"].includes(lesson.status ?? "")
                         }
                       >
                         Reschedule
@@ -481,7 +484,9 @@ export default function Schedule() {
                         variant="link"
                         className="h-auto p-0 text-primary"
                         onClick={() =>
-                          navigate(`/payment?phone=${learner?.phone}`)
+                          navigate(
+                            `/payment?phone=${encodeURIComponent(learner?.phone || "")}`,
+                          )
                         }
                       >
                         Pay remaining amount
@@ -590,7 +595,11 @@ export default function Schedule() {
                   <Button
                     variant="link"
                     className="h-auto p-0 text-primary"
-                    onClick={() => navigate(`/payment?phone=${learner?.phone}`)}
+                    onClick={() =>
+                      navigate(
+                        `/payment?phone=${encodeURIComponent(learner?.phone || "")}`,
+                      )
+                    }
                   >
                     Pay remaining amount
                   </Button>

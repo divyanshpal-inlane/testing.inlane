@@ -90,30 +90,16 @@ export default function RescheduleSelector({
       <ScrollArea className="h-[calc(100vh-300px)]">
         <div className="space-y-2">
           {groupedSchedules
-            ?.filter((group) => {
-              // Keep groups that have at least one valid, non-completed schedule
-              return group.schedules.some((schedule) => {
-                const now = new Date();
-                const scheduleDateTime = new Date(
-                  `${group.date}T${schedule.startTime}`,
-                );
-                return (
-                  scheduleDateTime > now && schedule.status !== "completed"
-                );
-              });
-            })
-            .map((group) => ({
+            ?.map((group: GroupedSchedule) => ({
               ...group,
-              schedules: group.schedules.filter((schedule) => {
-                const now = new Date();
-                const scheduleDateTime = new Date(
-                  `${group.date}T${schedule.startTime}`,
-                );
-                return (
-                  scheduleDateTime > now && schedule.status !== "completed"
-                );
-              }),
+              schedules: group.schedules.filter(
+                (schedule: Schedule) =>
+                  new Date(`${group.date}T${schedule.startTime}+05:30`) >
+                    new Date() &&
+                  !["completed", "missed"].includes(schedule.status ?? ""),
+              ),
             }))
+            .filter((group: GroupedSchedule) => group.schedules.length > 0)
             .map((group) => (
               <Card key={group.date} className="overflow-hidden">
                 <CardContent className="p-4">

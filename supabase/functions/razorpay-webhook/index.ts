@@ -1,6 +1,7 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.47.10";
 import { completePayment } from "../_shared/complete-payment.ts";
+import { verifyCapturedRazorpayPayment } from "../_shared/razorpay-capture.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -95,8 +96,8 @@ serve(async (req) => {
     }
 
     const supabaseClient = createClient(
-      Deno.env.get("MY_SUPABASE_URL") ?? "",
-      Deno.env.get("MY_SUPABASE_SERVICE_ROLE_KEY") ?? "",
+      Deno.env.get("MY_SUPABASE_URL") || Deno.env.get("SUPABASE_URL") || "",
+      Deno.env.get("MY_SUPABASE_SERVICE_ROLE_KEY") || Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "",
     );
 
     const razorpayOrderId = paymentEntity.order_id as string;
@@ -104,7 +105,7 @@ serve(async (req) => {
 
     const { data: paymentRow, error: lookupError } = await supabaseClient
       .from("payment")
-      .select("id, status, gateway_reference")
+      .select("id, status, gateway_reference, amount")
       .or(
         `gateway_reference.eq.${razorpayOrderId},gateway_reference.eq.${razorpayPaymentId}`,
       )
@@ -128,6 +129,21 @@ serve(async (req) => {
     }
 
     if (event === "payment.captured" || event === "order.paid") {
+      // The webhook signature proves the event came from Razorpay. It does not
+      // prove the money was captured. Confirm the order, amount and captured
+      // status with Razorpay before crediting the payment.
+      if (paymentRow.status !== "completed") {
+        const keyId = Deno.env.get("RAZORPAY_KEY_ID") ?? "";
+        const keySecret = Deno.env.get("RAZORPAY_KEY_SECRET") ?? "";
+        if (!keyId || !keySecret) throw new Error("Razorpay credentials not configured");
+        await verifyCapturedRazorpayPayment({
+          orderId: razorpayOrderId,
+          paymentId: razorpayPaymentId,
+          amountRupees: Number(paymentRow.amount),
+          keyId,
+          keySecret,
+        });
+      }
       const result = await completePayment(
         supabaseClient,
         paymentRow.id,
@@ -145,12 +161,11 @@ serve(async (req) => {
 
     if (event === "payment.failed") {
       if (paymentRow.status !== "completed") {
+        // Keep the order reference. Overwriting it with the failed payment id
+        // breaks the order-to-payment link that a retry and later reports use.
         await supabaseClient
           .from("payment")
-          .update({
-            status: "failed",
-            gateway_reference: razorpayPaymentId,
-          })
+          .update({ status: "failed" })
           .eq("id", paymentRow.id);
       }
       return new Response(

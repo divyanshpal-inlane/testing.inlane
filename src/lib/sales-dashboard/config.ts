@@ -6,6 +6,16 @@
 // treated as NOT configured (enabled:false) so booking fails closed instead of
 // silently running on a value that doesn't exist in the DB.
 
+/**
+ * The Sales Dashboard grid covers the whole day. booking_flow's
+ * slot_start / slot_end are NOT a booking rule here: the only things that make a
+ * slot unbookable are another booking, its travel-gap buffer, and the
+ * instructor's own unavailability. (slot_start / slot_end still apply to the
+ * learner-facing booking flow.)
+ */
+export const SALES_GRID_START = "00:00";
+export const SALES_GRID_END = "24:00";
+
 export interface BookingFlowConfig {
   enabled: boolean;
   gateway: string;
@@ -13,12 +23,6 @@ export interface BookingFlowConfig {
   max_slots_per_booking: number;
   booking_days_ahead: number;
   view_days_ahead: number | null;
-  // Optional dashboard-only setting: how far (km) outside an instructor's
-  // service polygon still counts as "nearby" in a location search. Not part of
-  // the required set, so a missing/invalid value never disables booking.
-  nearby_radius_km: number | null;
-  // Optional: max nearby instructors added to a location search (closest first).
-  nearby_max_results: number | null;
   excluded_schedule_statuses: string[] | null;
   slotStart: string;
   slotEnd: string;
@@ -59,15 +63,6 @@ export function readBookingFlowConfig(raw: unknown): BookingFlowConfig {
   const slotDurationMinutes = intInRange(v.slot_duration_minutes, 15, 240);
   const instructor_gap_minutes = intInRange(v.instructor_gap_minutes, 0, 240);
   const view_days_ahead = intInRange(v.view_days_ahead, 1, 730);
-  const nearby_max_results = intInRange(v.nearby_max_results, 1, 50);
-  const nearbyRaw = Number(v.nearby_radius_km);
-  const nearby_radius_km =
-    v.nearby_radius_km != null &&
-    Number.isFinite(nearbyRaw) &&
-    nearbyRaw > 0 &&
-    nearbyRaw <= 50
-      ? nearbyRaw
-      : null;
   const excluded_schedule_statuses =
     Array.isArray(v.excluded_schedule_statuses) &&
     v.excluded_schedule_statuses.length > 0 &&
@@ -118,8 +113,6 @@ export function readBookingFlowConfig(raw: unknown): BookingFlowConfig {
     female_instructor_mode: female_instructor_mode ?? "off",
     installment_modes: installment_modes ?? [],
     view_days_ahead,
-    nearby_radius_km,
-    nearby_max_results,
     excluded_schedule_statuses,
   };
 }

@@ -1,0 +1,4 @@
+-- Historical version retained as an intentional no-op.
+-- Final case metadata is defined without SLA calculations directly in
+-- 20261018220000_complete_phase1_coverage_operations.sql. No follow-up
+-- replacement or data cleanup is needed for the revised migration sequence.

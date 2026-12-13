@@ -12,6 +12,7 @@ import {
   EyeOff,
   Gauge,
   Handshake,
+  History,
   LayoutGrid,
   LifeBuoy,
   ListChecks,
@@ -65,15 +66,17 @@ import {
 import { useCurrentUser } from "@/queries/userManagement";
 
 // Map permission keys to feature configs
-const featureConfig: Record<
-  PermissionKey,
-  {
-    title: string;
-    description: string;
-    icon: typeof UserPlus;
-    link: string;
-    color: string;
-  }
+const featureConfig: Partial<
+  Record<
+    PermissionKey,
+    {
+      title: string;
+      description: string;
+      icon: typeof UserPlus;
+      link: string;
+      color: string;
+    }
+  >
 > = {
   game_analytics: {
     title: "Game Analytics",
@@ -125,6 +128,13 @@ const featureConfig: Record<
     icon: ClipboardList,
     link: "/admin/ll-pipeline",
     color: "text-cyan-600",
+  },
+  ll_pipeline_operations: {
+    title: "LL/DL Operations",
+    description: "Daily pipeline view, follow-up tasks, meetings and alerts",
+    icon: ClipboardList,
+    link: "/admin/ll-pipeline-operations",
+    color: "text-indigo-600",
   },
   post_ll_applications: {
     title: "Post-LL Applications",
@@ -195,6 +205,13 @@ const featureConfig: Record<
     icon: Settings,
     link: "/admin/settings",
     color: "text-gray-600",
+  },
+  change_log: {
+    title: "Change Log",
+    description: "Audit trail of changes made by admins and team members",
+    icon: History,
+    link: "/admin/change-log",
+    color: "text-slate-500",
   },
   team_feedback: {
     title: "Team Feedback",
@@ -469,7 +486,6 @@ export default function AdminHome() {
 
   // Get permissions based on user type
   let userPermissions: PermissionKey[] = [];
-  let isUserSuperAdmin = false;
   let isUserAdmin = false;
   let displayName = "";
 
@@ -477,7 +493,7 @@ export default function AdminHome() {
     // Team member takes precedence - use their specific permissions
     userPermissions = (currentUser?.permissions || []).filter((perm) => {
       // Validate that permission exists in featureConfig
-      const isValid = !!featureConfig[perm];
+      const isValid = !!ADMIN_PERMISSIONS[perm];
       if (!isValid) {
         console.warn(`[AdminHome] Invalid permission ignored: "${perm}"`);
       }
@@ -494,7 +510,6 @@ export default function AdminHome() {
     );
   } else if (isAdmin) {
     userPermissions = currentAdmin?.permissions || [];
-    isUserSuperAdmin = currentAdmin?.is_super_admin || false;
     isUserAdmin = currentAdmin?.is_admin || false;
     displayName = currentAdmin?.name || "Admin";
     console.log("[AdminHome] Using Admin permissions:", userPermissions);

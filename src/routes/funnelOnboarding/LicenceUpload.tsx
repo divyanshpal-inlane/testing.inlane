@@ -10,6 +10,11 @@ import ImagePopup from "@/components/ui/imagePopup";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useCurrentFunnelLearnerStatus } from "@/lib/funnelLearnerFlow";
+import {
+  licenceDocumentName,
+  needsLicenceApplication,
+} from "@/lib/funnelLicenceStep";
+import { FUNNEL_REJECTED_ROUTE } from "@/lib/funnelRejection";
 import { clearLicenceResubmission } from "@/lib/licence-resubmission";
 import {
   useLearner,
@@ -241,7 +246,17 @@ export default function FunnelLicenceUpload() {
     return <Navigate to="/funnel-onboarding/signature" replace />;
   }
 
-  if (learner.has_a_DL === false) {
+  // A learner who may be on the LL path (has_a_DL === false) waits for the answer they gave on the website, so an LL
+  // holder never sees the application form for a split second.
+  if (learner.has_a_DL === false && status.loading) {
+    return (
+      <div className="flex h-full items-center justify-center p-6">
+        Loading...
+      </div>
+    );
+  }
+
+  if (needsLicenceApplication(learner.has_a_DL, status.licenceStatus)) {
     return (
       <FunnelRtoOnboarding
         learnerId={learner.id}
@@ -250,12 +265,19 @@ export default function FunnelLicenceUpload() {
     );
   }
 
-  const licenceName = "Driving Licence (DL)";
+  const licenceName = licenceDocumentName(status.licenceStatus);
 
   return (
     <div className="flex h-full w-full flex-col rounded-md">
       <StepHeader
-        onBack={() => navigate("/funnel-onboarding/signature")}
+        onBack={() =>
+          // A rejected learner came here from the rejected page: go back to it, not to the signature step.
+          navigate(
+            status.requestRejected
+              ? FUNNEL_REJECTED_ROUTE
+              : "/funnel-onboarding/signature",
+          )
+        }
         title={
           status.resubmissionRequested
             ? `Please re-upload your ${licenceName}`

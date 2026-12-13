@@ -312,7 +312,7 @@ export async function fetchInstructorMatrixPage(opts: {
       .in("instructor_id", instructorIds)
       .gte("date", from)
       .lte("date", to)
-      .not("status", "in", "(paused,pending_payment)")
+      .not("status", "in", "(paused,pending_payment,missed)")
       .order("id", { ascending: true })
       .range(scheduleOffset, scheduleOffset + MATRIX_SCHEDULE_BATCH_SIZE - 1);
     if (signal) query = query.abortSignal(signal);

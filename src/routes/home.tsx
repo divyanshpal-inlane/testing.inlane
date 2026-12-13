@@ -57,6 +57,11 @@ import {
 } from "@/components/ui/tooltip";
 import { LESSON_CONTENT } from "@/constants/Lesson";
 import { SALES_PHONE_TEL, telHref } from "@/constants/support";
+import {
+  FunnelApprovedBanner,
+  FunnelAwaitingApproval,
+} from "@/components/learner/FunnelRequestStatus";
+import { useFunnelRequestStatus } from "@/lib/funnelRequestStatus";
 import { nextLearnerScheduleSetupRoute } from "@/lib/learner-schedule-onboarding";
 import {
   learnerHomeExperience,
@@ -126,6 +131,8 @@ export default function Home() {
   const { data: myLLApplication, isLoading: isLLApplicationLoading } =
     useMyLLApplication(learner?.id);
 
+  // Website-purchase classes: waiting for Ops approval / approved and booked (a Sales-origin learner has neither).
+  const funnelRequest = useFunnelRequestStatus(learner?.id);
   const [showPolicyModal, setShowPolicyModal] = useState(false);
   const { data: scheduleRequests, isLoading: scheduleRequestsLoading } =
     useLearnerRescheduleRequests(learner?.id);
@@ -200,6 +207,7 @@ export default function Home() {
     isServiceEnrollmentFetching ||
     preferencesLoading ||
     scheduledLessonsLoading ||
+    funnelRequest.loading ||
     isLLApplicationLoading
   ) {
     return <div>Loading...</div>;
@@ -219,6 +227,16 @@ export default function Home() {
           preferencesError?.message ||
           scheduledLessonsError?.message}
       </p>
+    );
+  }
+
+  // A paid website request that Ops has not approved yet: say so, instead of the generic "Set up your lessons".
+  if (funnelRequest.phase === "awaiting_approval") {
+    return (
+      <div className="flex min-h-screen flex-col">
+        <LearnerHomeHeader learnerName={learner?.name} />
+        <FunnelAwaitingApproval status={funnelRequest} />
+      </div>
     );
   }
 
@@ -822,7 +840,11 @@ export default function Home() {
               <Button
                 variant="link"
                 className="h-auto p-0 text-primary"
-                onClick={() => navigate(`/payment?phone=${learner?.phone}`)}
+                onClick={() =>
+                  navigate(
+                    `/payment?phone=${encodeURIComponent(learner?.phone || "")}`,
+                  )
+                }
               >
                 Pay remaining amount
               </Button>
@@ -1119,6 +1141,9 @@ export default function Home() {
         className="scrollbar-none flex h-[calc(100vh-50px)] flex-col overflow-y-auto p-4 pb-20"
         style={{ scrollbarWidth: "none" }}
       >
+        {funnelRequest.phase === "approved" && (
+          <FunnelApprovedBanner status={funnelRequest} />
+        )}
         {/* Course Progress Card */}
         {/* Post-LL journey surface: DL-test states for learners who moved on
             to classes, or the 30-day LL-expiry warning. */}
@@ -1156,7 +1181,9 @@ export default function Home() {
                     <Button
                       className="w-full bg-amber-600 hover:bg-amber-700"
                       onClick={() =>
-                        navigate(`/payment?phone=${learner?.phone}&type=demo`)
+                        navigate(
+                          `/payment?phone=${encodeURIComponent(learner?.phone || "")}&type=demo`,
+                        )
                       }
                     >
                       Pay ₹1 Now

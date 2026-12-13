@@ -82,7 +82,7 @@ function PaymentStatusCard() {
     : null;
 
   const buildPaymentUrl = () => {
-    const base = `/payment?phone=${learner?.phone}`;
+    const base = `/payment?phone=${encodeURIComponent(learner?.phone || "")}`;
     if (!pendingPayment) return base;
     if (pendingPayment.payment_type === "demo") return `${base}&type=demo`;
     if (pendingPayment.payment_type === "topup") {

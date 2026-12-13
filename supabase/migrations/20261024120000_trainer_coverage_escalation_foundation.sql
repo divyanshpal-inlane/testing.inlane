@@ -1,0 +1,5 @@
+-- Historical version retained as an intentional no-op.
+-- Level-based routing is not part of the final implementation. Do not create
+-- its owner table, case-level columns, routing-only Admin UUID candidate key,
+-- foreign keys, trigger, indexes, RLS or service-role grants.
+-- Normal Admin/User authorization, coverage cases and audit remain unchanged.

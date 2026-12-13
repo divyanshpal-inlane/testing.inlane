@@ -48,6 +48,12 @@ export const ADMIN_PERMISSIONS = {
       "End-to-end RTO application tracking: docs, call, scrutiny, LL/DL tests, delivery",
     route: "/admin/ll-pipeline",
   },
+  ll_pipeline_operations: {
+    key: "ll_pipeline_operations",
+    label: "LL/DL Operations",
+    description: "Monitor stagnation, meetings, follow-ups and automation settings",
+    route: "/admin/ll-pipeline-operations",
+  },
   post_ll_applications: {
     key: "post_ll_applications",
     label: "Post-LL Applications",
@@ -111,6 +117,13 @@ export const ADMIN_PERMISSIONS = {
     label: "Settings",
     description: "Configure payment gateways and app settings",
     route: "/admin/settings",
+  },
+  change_log: {
+    key: "change_log",
+    label: "Change Log",
+    description:
+      "Audit trail of changes made by admins and team members across the app",
+    route: "/admin/change-log",
   },
   team_feedback: {
     key: "team_feedback",

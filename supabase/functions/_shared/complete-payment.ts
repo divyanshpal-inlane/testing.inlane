@@ -41,11 +41,213 @@ async function getDemoLessonOffset(
   return Math.min(demoPayments?.length ?? 0, Math.max(0, totalHours - 1));
 }
 
+async function computeUnlockTargets(
+  supabaseClient: SupabaseClient,
+  enrollment: any,
+  paymentType: string,
+  learnerId: string,
+): Promise<{ halfUnlock: number[]; fullUnlock: number[]; remainingLessons: number }> {
+  if (paymentType === "custom") {
+    const totalHours = enrollment.progress?.total_hours || 10;
+    const purchasedLessons = Math.min(Math.ceil(totalHours / 1), 10);
+    const customDemoSkip = await getDemoLessonOffset(
+      supabaseClient,
+      learnerId,
+      purchasedLessons,
+    );
+    const remainingLessons = Math.max(1, purchasedLessons - customDemoSkip);
+    return {
+      halfUnlock: getHalfPaymentLessons(remainingLessons),
+      fullUnlock: Array.from({ length: remainingLessons }, (_, i) => i + 1),
+      remainingLessons,
+    };
+  }
+
+  let totalCourseLessons = enrollment.progress?.total_hours || 10;
+  if (enrollment.course_id) {
+    const { data: courseRow } = await supabaseClient
+      .from("Courses")
+      .select("total_lessons, duration")
+      .eq("id", enrollment.course_id)
+      .maybeSingle();
+    totalCourseLessons =
+      courseRow?.total_lessons || courseRow?.duration || totalCourseLessons;
+  }
+  const demoSkip = await getDemoLessonOffset(
+    supabaseClient,
+    learnerId,
+    totalCourseLessons,
+  );
+  const remainingLessons = Math.max(1, totalCourseLessons - demoSkip);
+  return {
+    halfUnlock: getHalfPaymentLessons(remainingLessons).map((n) => n + demoSkip),
+    fullUnlock: Array.from(
+      { length: remainingLessons },
+      (_, i) => i + 1 + demoSkip,
+    ),
+    remainingLessons,
+  };
+}
+
 export interface CompletePaymentResult {
   alreadyCompleted: boolean;
   paymentId: string;
   paymentType: string;
   learnerId: string;
+}
+
+/**
+ * Resolve the enrollment a payment belongs to.
+ *
+ * The order-creation step normally writes enrollment.payment_id, but that
+ * write is not guaranteed: create-razorpay-order used to ignore its error, and
+ * a failure left the payment and the enrollment unlinked. completePayment then
+ * marked the payment completed but could not find the enrollment, and every
+ * later retry returned "already completed" without repairing it.
+ *
+ * Prefer payment.enrollment_id, then fall back to enrollment.payment_id.
+ */
+async function findEnrollmentForPayment(
+  supabaseClient: SupabaseClient,
+  payment: { id: string; enrollment_id?: string | null },
+): Promise<any | null> {
+  if (payment.enrollment_id) {
+    const { data, error } = await supabaseClient
+      .from("enrollment")
+      .select("*")
+      .eq("id", payment.enrollment_id)
+      .maybeSingle();
+    if (error) throw error;
+    if (data) return data;
+  }
+
+  const { data, error } = await supabaseClient
+    .from("enrollment")
+    .select("*")
+    .eq("payment_id", payment.id)
+    .order("created_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (error) throw error;
+  return data;
+}
+
+/**
+ * Repair a payment that is already marked `completed` but whose enrollment was
+ * never updated (the historical "paid but Payment Tracker still pending" lag).
+ *
+ * Idempotent and side-effect free: it only links/activates the enrollment and
+ * aligns payment_status/unlocked_lessons. It never sends messages and never
+ * creates scheduling requests, so it is safe to run on every webhook/verify
+ * retry.
+ */
+async function reconcileCompletedPayment(
+  supabaseClient: SupabaseClient,
+  payment: {
+    id: string;
+    learner_id: string;
+    enrollment_id?: string | null;
+    payment_type: string | null;
+    installment_type: string | null;
+  },
+): Promise<void> {
+  const paymentType = payment.payment_type || "course";
+  if (!["course", "custom", "demo", "topup"].includes(paymentType)) return;
+
+  const enrollment = await findEnrollmentForPayment(supabaseClient, payment);
+  if (!enrollment) {
+    console.error("Reconcile: no enrollment found for payment", payment.id);
+    return;
+  }
+
+  // Cumulative course payments are reconciled atomically by the payment ledger
+  // trigger, including retries. A callback's installment label must not replace
+  // the saved quote, paid total, or lesson entitlement.
+  if (enrollment.payment_plan === "staged") return;
+
+  const patch: Record<string, unknown> = {};
+  if (enrollment.payment_id !== payment.id) patch.payment_id = payment.id;
+  if (enrollment.status !== "active") patch.status = "active";
+
+  if (paymentType === "course" && isLicenceEnrollment(enrollment)) {
+    // A retry of a licence-only payment must never create driving lessons.
+    if (enrollment.payment_status !== "full_paid") {
+      patch.payment_status = "full_paid";
+    }
+  } else if (paymentType === "demo") {
+    if (enrollment.payment_status !== "full_paid") {
+      patch.payment_status = "full_paid";
+    }
+    if (
+      !Array.isArray(enrollment.unlocked_lessons) ||
+      enrollment.unlocked_lessons.length === 0
+    ) {
+      patch.unlocked_lessons = [1];
+    }
+  } else if (paymentType === "topup") {
+    if (enrollment.payment_status !== "full_paid") {
+      patch.payment_status = "full_paid";
+    }
+    if (
+      !Array.isArray(enrollment.unlocked_lessons) ||
+      enrollment.unlocked_lessons.length === 0
+    ) {
+      const hours =
+        enrollment.progress?.total_hours ||
+        Math.max(1, Math.round(Number(enrollment.amount) || 1));
+      patch.unlocked_lessons = Array.from(
+        { length: hours },
+        (_, i) => i + 1,
+      );
+    }
+  } else {
+    const installment = payment.installment_type || "full";
+    const expected = installment === "first_half" ? "half_paid" : "full_paid";
+    // Never downgrade a fully paid enrollment.
+    if (
+      enrollment.payment_status !== "full_paid" &&
+      enrollment.payment_status !== expected
+    ) {
+      patch.payment_status = expected;
+    }
+
+    const effectiveStatus =
+      (patch.payment_status as string | undefined) || enrollment.payment_status;
+    const expectsFullUnlock =
+      effectiveStatus === "full_paid" ||
+      installment === "full" ||
+      installment === "second_half";
+    const currentUnlocked: number[] = Array.isArray(enrollment.unlocked_lessons)
+      ? enrollment.unlocked_lessons
+      : [];
+
+    if (expectsFullUnlock || currentUnlocked.length === 0) {
+      const { halfUnlock, fullUnlock } = await computeUnlockTargets(
+        supabaseClient,
+        enrollment,
+        paymentType,
+        payment.learner_id,
+      );
+      if (expectsFullUnlock) {
+        const missingFull = fullUnlock.some(
+          (lessonNum) => !currentUnlocked.includes(lessonNum),
+        );
+        if (missingFull) {
+          patch.unlocked_lessons = fullUnlock;
+        }
+      } else {
+        patch.unlocked_lessons = halfUnlock;
+      }
+    }
+  }
+
+  if (Object.keys(patch).length > 0) {
+    const { error } = await supabaseClient
+      .from("enrollment")
+      .update(patch)
+      .eq("id", enrollment.id);
+    if (error) throw error;
+  }
 }
 
 /**
@@ -74,6 +276,7 @@ export async function completePayment(
       amount,
       installment_type,
       status,
+      enrollment_id,
       Learner (
         phone
       )
@@ -87,6 +290,9 @@ export async function completePayment(
   }
 
   if (payment.status === "completed") {
+    // A previous attempt marked the payment completed but may have failed
+    // before updating the enrollment. Repair it and return.
+    await reconcileCompletedPayment(supabaseClient, payment);
     return {
       alreadyCompleted: true,
       paymentId,
@@ -95,12 +301,26 @@ export async function completePayment(
     };
   }
 
-  const { error: updateError } = await supabaseClient
+  // Claim the completion atomically. Only one caller (browser verify, webhook,
+  // admin recovery) may run the downstream updates; a concurrent caller loses
+  // the claim and reconciles instead of double-applying them.
+  const { data: claimed, error: claimError } = await supabaseClient
     .from("payment")
     .update({ status: "completed", gateway_reference: gatewayReference })
-    .eq("id", paymentId);
+    .eq("id", paymentId)
+    .neq("status", "completed")
+    .select("id");
 
-  if (updateError) throw updateError;
+  if (claimError) throw claimError;
+  if (!claimed || claimed.length === 0) {
+    await reconcileCompletedPayment(supabaseClient, payment);
+    return {
+      alreadyCompleted: true,
+      paymentId,
+      paymentType: payment.payment_type || "course",
+      learnerId: payment.learner_id,
+    };
+  }
 
   const installmentType = payment.installment_type || "full";
   const paymentType = payment.payment_type || "course";
@@ -109,81 +329,62 @@ export async function completePayment(
   // and stop. The course branch below would unlock phantom lessons, rewrite
   // `progress` and open an LL journey.
   let licenceHandled = false;
+  let stagedHandled = false;
   if (paymentType === "course") {
-    const { data: licenceRow, error: licenceQueryError } = await supabaseClient
-      .from("enrollment")
-      .select("id, case_type")
-      .eq("payment_id", paymentId)
-      .maybeSingle();
+    let licenceRow = null;
+    let licenceQueryError: unknown = null;
+    try {
+      licenceRow = await findEnrollmentForPayment(supabaseClient, payment);
+    } catch (err) {
+      licenceQueryError = err;
+      console.error("Licence enrollment lookup failed:", err);
+    }
     // Never let this lookup break an ordinary course payment: on any error
     // fall through to the unchanged course branch below.
-    if (licenceQueryError) {
-      console.error("Licence enrollment lookup failed:", licenceQueryError);
-    }
+    stagedHandled = !licenceQueryError && licenceRow?.payment_plan === "staged";
     if (!licenceQueryError && isLicenceEnrollment(licenceRow)) {
       const { error: licenceUpdateError } = await supabaseClient
         .from("enrollment")
-        .update({ payment_status: "full_paid", status: "active" })
+        .update({
+          payment_id: paymentId,
+          payment_status: "full_paid",
+          status: "active",
+        })
         .eq("id", licenceRow.id);
       if (licenceUpdateError) throw licenceUpdateError;
       licenceHandled = true;
     }
   }
 
-  if (licenceHandled) {
-    // Handled above.
+  if (licenceHandled || stagedHandled) {
+    // Licence handled above; cumulative course balance/access handled by SQL.
   } else if (paymentType === "course") {
-    const { data: enrollment, error: enrollmentQueryError } =
-      await supabaseClient
-        .from("enrollment")
-        .select("*, unlocked_lessons")
-        .eq("payment_id", paymentId)
-        .single();
-    if (enrollmentQueryError) throw enrollmentQueryError;
+    const enrollment = await findEnrollmentForPayment(
+      supabaseClient,
+      payment,
+    );
     if (!enrollment) throw new Error("Enrollment record not found");
 
     let newPaymentStatus = enrollment.payment_status;
     let unlockedLessons = enrollment.unlocked_lessons || [];
 
-    // Course length comes from the actual course row — it was previously
-    // hardcoded to 10, which unlocked phantom lessons for the short specialty
-    // courses (e.g. 2-hour Flyover/Parking).
-    let totalCourseLessons = enrollment.progress?.total_hours || 10;
-    if (enrollment.course_id) {
-      const { data: courseRow } = await supabaseClient
-        .from("Courses")
-        .select("total_lessons, duration")
-        .eq("id", enrollment.course_id)
-        .maybeSingle();
-      totalCourseLessons =
-        courseRow?.total_lessons || courseRow?.duration || totalCourseLessons;
-    }
-
-    // Demo hours already driven stand in for the course's first lessons, so
-    // unlock only what's left (e.g. 2..10 on a 10-lesson course after 1 demo).
-    // Must stay in sync with the same offset in CreateSchedule.
-    const demoSkip = await getDemoLessonOffset(
+    const { halfUnlock, fullUnlock } = await computeUnlockTargets(
       supabaseClient,
+      enrollment,
+      "course",
       payment.learner_id,
-      totalCourseLessons,
-    );
-    const remainingLessons = Math.max(1, totalCourseLessons - demoSkip);
-    const fullUnlock = Array.from(
-      { length: remainingLessons },
-      (_, i) => i + 1 + demoSkip,
     );
 
     if (installmentType === "full") {
       unlockedLessons = fullUnlock;
       newPaymentStatus = "full_paid";
     } else if (installmentType === "first_half") {
-      unlockedLessons = getHalfPaymentLessons(remainingLessons).map(
-        (n) => n + demoSkip,
-      );
+      unlockedLessons = halfUnlock;
       newPaymentStatus = "half_paid";
     } else if (
       installmentType === "second_half" &&
-      enrollment.payment_status === "half_paid"
+      (enrollment.payment_status === "half_paid" ||
+        enrollment.payment_status === "full_paid")
     ) {
       unlockedLessons = fullUnlock;
       newPaymentStatus = "full_paid";
@@ -192,6 +393,7 @@ export async function completePayment(
     const { error: enrollmentError } = await supabaseClient
       .from("enrollment")
       .update({
+        payment_id: paymentId,
         payment_status: newPaymentStatus,
         unlocked_lessons: unlockedLessons,
         status: "active",
@@ -210,13 +412,10 @@ export async function completePayment(
       .eq("payment_id", paymentId);
     if (scheduleError) throw scheduleError;
   } else if (paymentType === "demo") {
-    const { data: enrollment, error: enrollmentQueryError } =
-      await supabaseClient
-        .from("enrollment")
-        .select("*")
-        .eq("payment_id", paymentId)
-        .maybeSingle();
-    if (enrollmentQueryError) throw enrollmentQueryError;
+    const enrollment = await findEnrollmentForPayment(
+      supabaseClient,
+      payment,
+    );
 
     const demoProgress = {
       type: "demo",
@@ -246,6 +445,7 @@ export async function completePayment(
       const { error: enrollmentError } = await supabaseClient
         .from("enrollment")
         .update({
+          payment_id: paymentId,
           payment_status: "full_paid",
           unlocked_lessons: [1],
           status: "active",
@@ -286,13 +486,10 @@ export async function completePayment(
       }
     }
   } else if (paymentType === "topup") {
-    const { data: enrollment, error: enrollmentQueryError } =
-      await supabaseClient
-        .from("enrollment")
-        .select("*")
-        .eq("payment_id", paymentId)
-        .maybeSingle();
-    if (enrollmentQueryError) throw enrollmentQueryError;
+    const enrollment = await findEnrollmentForPayment(
+      supabaseClient,
+      payment,
+    );
 
     const topupHours =
       enrollment?.progress?.total_hours ||
@@ -326,6 +523,7 @@ export async function completePayment(
       const { error: enrollmentError } = await supabaseClient
         .from("enrollment")
         .update({
+          payment_id: paymentId,
           payment_status: "full_paid",
           unlocked_lessons: unlockedLessons,
           status: "active",
@@ -374,59 +572,44 @@ export async function completePayment(
       }
     }
   } else if (paymentType === "custom") {
-    const { data: enrollment, error: enrollmentQueryError } =
-      await supabaseClient
-        .from("enrollment")
-        .select("*")
-        .eq("payment_id", paymentId)
-        .single();
-    if (enrollmentQueryError) throw enrollmentQueryError;
+    const enrollment = await findEnrollmentForPayment(
+      supabaseClient,
+      payment,
+    );
     if (!enrollment) throw new Error("Custom enrollment not found");
 
-    const totalHours = enrollment.progress?.total_hours || 10;
-    const purchasedLessons = Math.min(Math.ceil(totalHours / 1), 10);
-
-    // A custom course is an upgrade target like any other: the demo's price is
-    // credited against it on the payment page, so the demo hour comes off the
-    // hours delivered. progress.total_hours stays at the PURCHASED figure (it
-    // backs the module list and price validation) — only the schedulable count
-    // shrinks. Virtual lessons carry no real lesson numbers, so the hours are
-    // renumbered 1..N rather than offset like a real course's 2..10.
-    const customDemoSkip = await getDemoLessonOffset(
-      supabaseClient,
-      payment.learner_id,
-      purchasedLessons,
-    );
-    const lessonsToUnlock = Math.max(1, purchasedLessons - customDemoSkip);
+    const { halfUnlock, fullUnlock, remainingLessons: lessonsToUnlock } =
+      await computeUnlockTargets(
+        supabaseClient,
+        enrollment,
+        "custom",
+        payment.learner_id,
+      );
     let unlockedLessons = enrollment.unlocked_lessons || [];
     let newPaymentStatus = enrollment.payment_status;
 
     if (installmentType === "full") {
-      unlockedLessons = Array.from(
-        { length: lessonsToUnlock },
-        (_, i) => i + 1,
-      );
+      unlockedLessons = fullUnlock;
       newPaymentStatus = "full_paid";
     } else if (installmentType === "first_half") {
       // Half of the hours actually being delivered, not of the purchased
       // total — otherwise a demo-credited course unlocks an hour it no
       // longer has.
-      unlockedLessons = getHalfPaymentLessons(lessonsToUnlock);
+      unlockedLessons = halfUnlock;
       newPaymentStatus = "half_paid";
     } else if (
       installmentType === "second_half" &&
-      enrollment.payment_status === "half_paid"
+      (enrollment.payment_status === "half_paid" ||
+        enrollment.payment_status === "full_paid")
     ) {
-      unlockedLessons = Array.from(
-        { length: lessonsToUnlock },
-        (_, i) => i + 1,
-      );
+      unlockedLessons = fullUnlock;
       newPaymentStatus = "full_paid";
     }
 
     const { error: enrollmentError } = await supabaseClient
       .from("enrollment")
       .update({
+        payment_id: paymentId,
         payment_status: newPaymentStatus,
         unlocked_lessons: unlockedLessons,
         status: "active",
@@ -486,7 +669,10 @@ export async function completePayment(
   // homepage shows the Fill-LL-Form state and the day-1/day-2 form reminders
   // (ll-flow-reminders) anchor to the payment date. Skipped for learners who
   // already hold an LL/DL or already have an active application.
-  if (!licenceHandled && (paymentType === "course" || paymentType === "custom")) {
+  if (
+    !licenceHandled && !stagedHandled &&
+    (paymentType === "course" || paymentType === "custom")
+  ) {
     try {
       const { data: learnerFlags } = await supabaseClient
         .from("Learner")

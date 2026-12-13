@@ -1,6 +1,7 @@
 import type { useToast } from "@/components/ui/use-toast";
 import { supabase } from "@/lib/supabaseClient";
 
+import { stagedPaymentPlan } from "../../../../supabase/functions/_shared/staged-payment";
 import { logPaymentLink } from "./paymentTrace";
 
 // Enrollment-level actions shared by Learner Management's "Incomplete
@@ -12,6 +13,8 @@ type Toast = ReturnType<typeof useToast>["toast"];
 
 /** The enrollment shape these actions read (as selected by both callers). */
 export interface EnrollmentRecord {
+  payment_plan?: string | null;
+  amount_paid?: number | null;
   id: string;
   learner_id: string;
   course_id: string | null;
@@ -22,7 +25,11 @@ export interface EnrollmentRecord {
   payment_status: string | null;
   payment_id: string | null;
   /** e.g. { type: "topup", total_hours: 4 }; selected by ENROLLMENT_SELECT. */
-  progress?: { type?: string; total_hours?: number } | null;
+  progress?: {
+    type?: string;
+    total_hours?: number;
+    learner_preferences?: unknown;
+  } | null;
   /** classes_only | rto_only | lessons_with_rto (licence services are rto_only). */
   case_type?: string | null;
   vehicle_type?: string | null;
@@ -33,6 +40,7 @@ export interface EnrollmentRecord {
     name: string | null;
     phone: string | null;
     email: string | null;
+    pick_up_location?: string | null;
   } | null;
   Courses: {
     id?: string;
@@ -49,6 +57,8 @@ export interface EnrollmentRecord {
 
 /** Same select the Incomplete Payments card uses (plus what the actions need). */
 export const ENROLLMENT_SELECT = `
+  payment_plan,
+  amount_paid,
   id,
   learner_id,
   course_id,
@@ -64,7 +74,7 @@ export const ENROLLMENT_SELECT = `
   two_wheeler_requirement,
   four_wheeler_requirement,
   created_at,
-  Learner (id, name, phone, email),
+  Learner (id, name, phone, email, pick_up_location),
   Courses (id, name, duration),
   payment (id, amount, installment_type, total_amount, status, payment_type)
 `;
@@ -83,6 +93,8 @@ export function getCourseName(enrollment: EnrollmentRecord): string {
 
 // Helper function to determine payable amount
 export function getPayableAmount(enrollment: EnrollmentRecord): number {
+  const staged = stagedPaymentPlan(enrollment);
+  if (staged) return staged.nextAmount;
   // For demo/custom enrollments, amount may not be in enrollment record
   // Fall back to payment record amount
   const paymentAmount =
@@ -145,7 +157,7 @@ export async function sendEnrollmentPaymentLink(
     );
     typeParam = `&type=topup&hours=${topupHours}`;
   }
-  const paymentLink = `https://inlane-web-app.vercel.app/payment?phone=${learner.phone}${typeParam}&enrollment=${enrollment.id}`;
+  const paymentLink = `https://inlane-web-app.vercel.app/payment?phone=${encodeURIComponent(learner.phone || "")}${typeParam}&enrollment=${enrollment.id}`;
 
   const courseName = getCourseName(enrollment);
   void logPaymentLink({
@@ -220,6 +232,11 @@ export async function saveManualPaidInfo(
   installment1: number | null,
   installment2: number | null,
 ): Promise<"full_paid" | "half_paid"> {
+  if (enrollment.payment_plan === "staged") {
+    throw new Error(
+      "Use Record payment for this course so only the new amount received is credited.",
+    );
+  }
   // Determine payment status based on which installments are paid
   // If both installments paid OR if it's full payment mode -> full_paid
   // If only first installment paid -> half_paid
@@ -306,12 +323,26 @@ export async function deleteLearnerCascade(
     throw new Error("Failed to delete the enrollment record.");
   }
 
+  // reschedule_requests references both learner_id and payment_id with no
+  // delete action, so it must go before payment (and before Learner).
+  const { error: rescheduleDeleteError } = await supabase
+    .from("reschedule_requests")
+    .delete()
+    .eq("learner_id", learnerId);
+  if (rescheduleDeleteError) {
+    throw new Error(
+      `Failed to delete reschedule requests: ${rescheduleDeleteError.message}`,
+    );
+  }
+
   const { error: paymentDeleteerror } = await supabase
     .from("payment")
     .delete()
     .eq("learner_id", learnerId);
   if (paymentDeleteerror) {
-    throw new Error("Failed to delete the payment record.");
+    throw new Error(
+      `Failed to delete the payment record: ${paymentDeleteerror.message}`,
+    );
   }
 
   const { error: learnerDeleteError } = await supabase
@@ -319,7 +350,9 @@ export async function deleteLearnerCascade(
     .delete()
     .eq("id", learnerId);
   if (learnerDeleteError) {
-    throw new Error("Failed to delete the learner record.");
+    throw new Error(
+      `Failed to delete the learner record: ${learnerDeleteError.message}`,
+    );
   }
 
   // Optional: remove from Admin, should not be required if learner does not

@@ -15,8 +15,19 @@
 import { useQuery } from "@tanstack/react-query";
 
 import { useUser } from "@/context/auth-context";
+import {
+  type FunnelLicenceStatus,
+  needsLicenceApplication,
+  parseFunnelLicenceStatus,
+} from "@/lib/funnelLicenceStep";
+import {
+  FUNNEL_REJECTED_ROUTE,
+  parseFunnelRejection,
+} from "@/lib/funnelRejection";
 import { supabase } from "@/lib/supabaseClient";
 import { getAllPhoneFormats } from "@/utils/phoneNormalization";
+
+export const FUNNEL_LICENCE_ROUTE = "/funnel-onboarding/licence";
 
 export interface FunnelLearnerStatus {
   /** This learner has at least one funnel-origin enrollment — the one existing, project-wide marker. */
@@ -27,10 +38,17 @@ export interface FunnelLearnerStatus {
   /** An Ops reject (review-booking) is asking for a fresh licence upload. */
   resubmissionRequested: boolean;
   resubmissionReason: string | null;
+  /** Ops REJECTED this funnel request (Schedule management > Funnel requests): the learner sees the rejected page. */
+  requestRejected: boolean;
+  /** Ops's reason for the rejection, shown to the learner. */
+  rejectionReason: string | null;
   /** Booking-time answer to "Do you have a 4-wheeler driving licence?" —
    * false means they have neither a DL nor an LL yet, so step 3 of
    * onboarding is the in-app RTO/LL application form instead of an upload. */
   hasADL: boolean | null;
+  /** What the learner said about a 4-wheeler licence on the website (dl | ll | none). null = older purchase: the
+   * original has_a_DL rule applies. See lib/funnelLicenceStep.ts. */
+  licenceStatus: FunnelLicenceStatus | null;
   loading: boolean;
 }
 
@@ -41,7 +59,10 @@ const NOT_FUNNEL: FunnelLearnerStatus = {
   licenceUploaded: false,
   resubmissionRequested: false,
   resubmissionReason: null,
+  requestRejected: false,
+  rejectionReason: null,
   hasADL: null,
+  licenceStatus: null,
   loading: false,
 };
 
@@ -60,10 +81,12 @@ export function useFunnelLearnerStatus(
         .maybeSingle();
       if (learnerError) throw learnerError;
 
-      const { data: enrollments, error: enrollError } = await supabase
+      // `funnel_licence_status` is additive DDL not in the generated types yet (same pattern as ll_applications below).
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const { data: enrollments, error: enrollError } = await (supabase as any)
         .from("enrollment")
         .select(
-          "acquired_via_funnel, licence_resubmission_requested_at, licence_resubmission_reason",
+          "acquired_via_funnel, licence_resubmission_requested_at, licence_resubmission_reason, funnel_licence_status",
         )
         .eq("learner_id", learnerId as string)
         .eq("acquired_via_funnel", true)
@@ -73,9 +96,16 @@ export function useFunnelLearnerStatus(
 
       const isFunnelLearner = (enrollments ?? []).length > 0;
       const latest = enrollments?.[0] ?? null;
+      const licenceStatus = parseFunnelLicenceStatus(
+        latest?.funnel_licence_status,
+      );
+      const rejection = parseFunnelRejection(
+        latest?.licence_resubmission_requested_at,
+        latest?.licence_resubmission_reason,
+      );
 
       let licenceUploaded = false;
-      if (learner?.has_a_DL === false) {
+      if (needsLicenceApplication(learner?.has_a_DL, licenceStatus)) {
         // No DL and no LL yet at booking time: "done" means they have
         // actually filled the RTO/LL application in-app, not merely that a
         // row exists — a course+RTO-addon purchase already opens one at
@@ -119,7 +149,10 @@ export function useFunnelLearnerStatus(
         licenceUploaded,
         resubmissionRequested: !!latest?.licence_resubmission_requested_at,
         resubmissionReason: latest?.licence_resubmission_reason ?? null,
+        requestRejected: rejection.rejected,
+        rejectionReason: rejection.reason,
         hasADL: learner?.has_a_DL ?? null,
+        licenceStatus,
       };
     },
   });
@@ -148,6 +181,8 @@ export function nextFunnelOnboardingRoute(
   status: FunnelLearnerStatus,
 ): string | null {
   if (!status.isFunnelLearner) return null;
+  // A rejected funnel request goes to its own page, before anything else (Sales-origin learners never get here).
+  if (status.requestRejected) return FUNNEL_REJECTED_ROUTE;
   if (!status.carCommerceDone) return "/funnel-onboarding/car-commerce";
   if (!status.signatureDone) return "/funnel-onboarding/signature";
   if (status.resubmissionRequested || !status.licenceUploaded) {

@@ -35,8 +35,8 @@ serve(async (req) => {
     }
 
     const supabaseClient = createClient(
-      Deno.env.get("MY_SUPABASE_URL") ?? "",
-      Deno.env.get("MY_SUPABASE_SERVICE_ROLE_KEY") ?? "",
+      Deno.env.get("MY_SUPABASE_URL") || Deno.env.get("SUPABASE_URL") || "",
+      Deno.env.get("MY_SUPABASE_SERVICE_ROLE_KEY") || Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "",
     );
 
     const { paymentId } = (await req.json()) as RecoverRequest;
@@ -102,6 +102,14 @@ serve(async (req) => {
           razorpayPayments: data.items,
         }),
         { headers: { ...corsHeaders, "Content-Type": "application/json" } },
+      );
+    }
+
+    // The order fixes the price. A capture for another amount is not this payment.
+    const expectedPaise = Math.round(Number(payment.amount) * 100);
+    if (Number(captured.amount) !== expectedPaise) {
+      throw new Error(
+        `Captured amount ₹${Number(captured.amount) / 100} does not match the amount due ₹${Number(payment.amount)} for payment ${paymentId}`,
       );
     }
 

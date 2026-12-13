@@ -74,8 +74,8 @@ serve(async (req) => {
   recordTiming("callback-received");
 
   const supabaseClient = createClient(
-    Deno.env.get("MY_SUPABASE_URL") ?? "",
-    Deno.env.get("MY_SUPABASE_SERVICE_ROLE_KEY") ?? "",
+    Deno.env.get("MY_SUPABASE_URL") || Deno.env.get("SUPABASE_URL") || "",
+    Deno.env.get("MY_SUPABASE_SERVICE_ROLE_KEY") || Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "",
   );
 
   const secretKey = Deno.env.get("ORANGE_PG_SECRET_KEY") ?? "";
@@ -247,6 +247,7 @@ serve(async (req) => {
       .select(
         `
         learner_id,
+        enrollment_id,
         payment_type,
         amount,
         installment_type,
@@ -276,6 +277,14 @@ serve(async (req) => {
         // paid and stop. The course branch would unlock phantom lessons and
         // rewrite `progress`. Mirrors _shared/complete-payment.ts.
         let licenceHandled = false;
+        let stagedHandled = false;
+        if (payment.enrollment_id) {
+          const { data: savedCourse, error: savedCourseError } = await supabaseClient
+            .from("enrollment").select("payment_plan")
+            .eq("id", payment.enrollment_id).maybeSingle();
+          if (savedCourseError) throw savedCourseError;
+          stagedHandled = savedCourse?.payment_plan === "staged";
+        }
         if (paymentType === "course") {
           const { data: licenceRow, error: licenceQueryError } =
             await supabaseClient
@@ -286,7 +295,10 @@ serve(async (req) => {
           // Never let this lookup break an ordinary course payment: on any
           // error fall through to the unchanged course branch below.
           if (licenceQueryError) {
-            console.error("Licence enrollment lookup failed:", licenceQueryError);
+            console.error(
+              "Licence enrollment lookup failed:",
+              licenceQueryError,
+            );
           }
           if (!licenceQueryError && isLicenceEnrollment(licenceRow)) {
             const { error: licenceUpdateError } = await supabaseClient
@@ -299,7 +311,7 @@ serve(async (req) => {
           }
         }
 
-        if (licenceHandled) {
+        if (licenceHandled || stagedHandled) {
           // Handled above.
         } else if (paymentType === "course") {
           // Get enrollment record with existing unlocked lessons

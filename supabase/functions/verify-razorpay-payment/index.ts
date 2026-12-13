@@ -1,6 +1,7 @@
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.47.10";
 import { completePayment } from "../_shared/complete-payment.ts";
+import { verifyCapturedRazorpayPayment } from "../_shared/razorpay-capture.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -57,13 +58,14 @@ serve(async (req) => {
 
   try {
     const supabaseClient = createClient(
-      Deno.env.get("MY_SUPABASE_URL") ?? "",
-      Deno.env.get("MY_SUPABASE_SERVICE_ROLE_KEY") ?? "",
+      Deno.env.get("MY_SUPABASE_URL") || Deno.env.get("SUPABASE_URL") || "",
+      Deno.env.get("MY_SUPABASE_SERVICE_ROLE_KEY") || Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "",
     );
 
+    const razorpayKeyId = Deno.env.get("RAZORPAY_KEY_ID") ?? "";
     const razorpayKeySecret = Deno.env.get("RAZORPAY_KEY_SECRET") ?? "";
 
-    if (!razorpayKeySecret) {
+    if (!razorpayKeyId || !razorpayKeySecret) {
       throw new Error("Razorpay credentials not configured");
     }
 
@@ -94,6 +96,31 @@ serve(async (req) => {
     }
 
     console.log("Signature verified successfully");
+
+    // The signature proves Razorpay signed this order and payment. It does not
+    // prove the money was captured. Read both records from Razorpay and check
+    // the order, the amount and the captured status before crediting anything.
+    const { data: paymentRow, error: paymentRowError } = await supabaseClient
+      .from("payment")
+      .select("id, amount, status, gateway_reference")
+      .eq("id", paymentId)
+      .single();
+    if (paymentRowError || !paymentRow) throw new Error("Payment not found");
+
+    if (paymentRow.status !== "completed") {
+      const storedOrder = String(paymentRow.gateway_reference ?? "");
+      // A callback for a different order never belongs to this payment.
+      if (storedOrder.startsWith("order_") && storedOrder !== razorpay_order_id) {
+        throw new Error("This payment does not match the order that was created.");
+      }
+      await verifyCapturedRazorpayPayment({
+        orderId: razorpay_order_id,
+        paymentId: razorpay_payment_id,
+        amountRupees: Number(paymentRow.amount),
+        keyId: razorpayKeyId,
+        keySecret: razorpayKeySecret,
+      });
+    }
 
     const result = await completePayment(
       supabaseClient,

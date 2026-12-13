@@ -10,6 +10,7 @@ import {
 import { useState } from "react";
 
 import { LearnerLLDisplay } from "@/components/admin/LLDisplay";
+import LearnerCustomerDetails from "@/components/scheduling/LearnerCustomerDetails";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -44,7 +45,11 @@ type FunnelSlot = {
 };
 
 type FunnelRequest = {
+  /** Empty for a down-payment card: that customer has no booking. */
   bookingId: string;
+  /** Set for a down-payment card; approve/reject then act on the enrollment. */
+  enrollmentId?: string | null;
+  kind?: "booking" | "down_payment";
   caseType: string;
   totalAmount: number | null;
   installment1Amount: number | null;
@@ -59,6 +64,9 @@ type FunnelRequest = {
      * uploading a file, so licence evidence is an open ll_applications row,
      * not the LL bucket. */
     hasADL: boolean | null;
+    /** "LL" = chose "LL for 4W" on the website: they hold a learner's licence, so their evidence is the uploaded file,
+     * not an application. Absent/null for everyone else (the has_a_DL rule below is unchanged for them). */
+    licenceType?: "LL" | "DL" | null;
   } | null;
   course: { id: string; name: string | null } | null;
   slots: FunnelSlot[];
@@ -280,15 +288,22 @@ function RequestCard({
   request: FunnelRequest;
   actorName: string | null;
   onAction: (
-    bookingId: string,
+    request: FunnelRequest,
     action: "approve" | "reject",
     licenceMissing: boolean,
   ) => void;
 }) {
   const [docsOpen, setDocsOpen] = useState(false);
+  const isDownPayment = request.kind === "down_payment";
   const amount =
     numberOrNull(request.totalAmount) ??
     numberOrNull(request.installment1Amount);
+  // A down-payment customer paid part of the price; Ops must see the balance
+  // they owe, exactly as for a half-paid learner.
+  const paid = numberOrNull(request.installment1Amount);
+  const remaining = isDownPayment
+    ? Math.max(0, (numberOrNull(request.totalAmount) ?? 0) - (paid ?? 0))
+    : null;
 
   // This queue approves the class/slot, so the evidence it needs is the
   // learner's licence: the image the learner app writes to the legacy `LL`
@@ -312,7 +327,7 @@ function RequestCard({
   // booking's approval.
   const hasOpenLLApplication = !!llData?.application;
   const licenceMissing = (fresh: boolean | null = hasLicence) =>
-    request.learner?.hasADL === false
+    request.learner?.hasADL === false && request.learner?.licenceType !== "LL"
       ? !hasOpenLLApplication
       : fresh === false && !!llData && !docsApproved;
 
@@ -323,7 +338,7 @@ function RequestCard({
   // the approve/reject decision is never based on a stale snapshot.
   const handleAction = async (action: "approve" | "reject") => {
     const fresh = await refetchLicence();
-    onAction(request.bookingId, action, licenceMissing(fresh));
+    onAction(request, action, licenceMissing(fresh));
   };
 
   const openDocs = async () => {
@@ -339,7 +354,7 @@ function RequestCard({
             {request.learner?.name || "Unnamed learner"}
           </span>
           <Badge className="bg-amber-100 text-amber-800 hover:bg-amber-100">
-            Tentative
+            {isDownPayment ? "Down payment" : "Tentative"}
           </Badge>
         </CardTitle>
       </CardHeader>
@@ -361,6 +376,15 @@ function RequestCard({
             <span className="font-medium">Amount:</span>{" "}
             {amount != null ? formatINR(amount) : "—"}
           </div>
+          {isDownPayment ? (
+            <div className="rounded-md bg-amber-50 px-2 py-1 sm:col-span-2">
+              <span className="font-medium">Paid:</span>{" "}
+              {paid != null ? formatINR(paid) : "—"}
+              {" · "}
+              <span className="font-medium">Remaining:</span>{" "}
+              {remaining != null ? formatINR(remaining) : "—"}
+            </div>
+          ) : null}
           <div>
             <span className="font-medium">Course:</span>{" "}
             {request.course?.name || "—"}
@@ -395,7 +419,9 @@ function RequestCard({
           </div>
         ) : (
           <p className="text-sm text-gray-500">
-            No slots held for this booking.
+            {isDownPayment
+              ? "No lesson slots yet: this customer paid a down payment because no instructor could be assigned. Ops schedules the classes in New Schedules after approval."
+              : "No slots held for this booking."}
           </p>
         )}
 
@@ -478,6 +504,222 @@ export function useFunnelBookingRequestsList() {
   });
 }
 
+type FunnelDecision = {
+  bookingId: string;
+  decision: "approved" | "rejected";
+  reason: string | null;
+  decidedBy: string | null;
+  decidedAt: string | null;
+  /** Recorded from the booking's state before decisions were logged: the time is approximate. */
+  backfilled: boolean;
+  caseType: string | null;
+  totalAmount: number | null;
+  lessonCount: number;
+  firstLessonDate: string | null;
+  lastLessonDate: string | null;
+  instructors: string[];
+  learner: {
+    id: string | null;
+    name: string | null;
+    phone: string | null;
+    email: string | null;
+  } | null;
+  course: { id: string | null; name: string | null } | null;
+};
+
+/** Every funnel request Ops has already decided (its latest decision), approved or rejected, below the open requests. */
+export function FunnelRequestHistory() {
+  const { data, isLoading, isError, refetch, isFetching } = useQuery({
+    queryKey: ["funnel-request-history"],
+    queryFn: async (): Promise<FunnelDecision[]> => {
+      const { data: result, error } = await supabase.functions.invoke(
+        "review-booking",
+        { body: { action: "history" } },
+      );
+      if (error) throw error;
+      return (result?.history ?? []) as FunnelDecision[];
+    },
+  });
+  const [filter, setFilter] = useState<"all" | "approved" | "rejected">("all");
+  // Double-click a name to open the same "Customer Details" profile used elsewhere in Schedule management.
+  const [profileLearnerId, setProfileLearnerId] = useState<string | null>(null);
+  const rows = (data ?? []).filter(
+    (d) => filter === "all" || d.decision === filter,
+  );
+  const count = (k: "approved" | "rejected") =>
+    (data ?? []).filter((d) => d.decision === k).length;
+
+  return (
+    <Card
+      className="border-gray-200 bg-white"
+      data-testid="funnel-request-history"
+    >
+      <CardHeader className="pb-2">
+        <CardTitle className="flex items-center justify-between gap-2 text-base">
+          <span className="flex items-center gap-2">
+            <span>Past funnel requests</span>
+            {data ? <Badge variant="secondary">{data.length}</Badge> : null}
+          </span>
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={isFetching}
+            onClick={() => refetch()}
+          >
+            <RotateCw
+              className={`mr-1 h-4 w-4 ${isFetching ? "animate-spin" : ""}`}
+            />
+            Refresh
+          </Button>
+        </CardTitle>
+        <div className="flex gap-2 pt-1">
+          {(
+            [
+              ["all", `All (${data?.length ?? 0})`],
+              ["approved", `Approved (${count("approved")})`],
+              ["rejected", `Rejected (${count("rejected")})`],
+            ] as const
+          ).map(([key, label]) => (
+            <Button
+              key={key}
+              size="sm"
+              variant={filter === key ? "default" : "outline"}
+              onClick={() => setFilter(key)}
+            >
+              {label}
+            </Button>
+          ))}
+        </div>
+      </CardHeader>
+      <CardContent>
+        {isLoading ? (
+          <div className="flex items-center gap-2 py-6 text-sm text-gray-500">
+            <Loader2 className="h-5 w-5 animate-spin" /> Loading history…
+          </div>
+        ) : isError ? (
+          <p className="py-4 text-sm text-red-600">
+            Could not load the history. Check that review-booking is deployed
+            and try again.
+          </p>
+        ) : rows.length === 0 ? (
+          <p className="py-4 text-sm text-gray-500">No requests here yet.</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <thead className="border-b text-xs uppercase text-gray-500">
+                <tr>
+                  <th className="py-2 pr-3">Learner</th>
+                  <th className="py-2 pr-3">Phone</th>
+                  <th className="py-2 pr-3">Course</th>
+                  <th className="py-2 pr-3">Instructor</th>
+                  <th className="py-2 pr-3">Lessons</th>
+                  <th className="py-2 pr-3">Amount</th>
+                  <th className="py-2 pr-3">Decision</th>
+                  <th className="py-2 pr-3">Reason</th>
+                  <th className="py-2 pr-3">Decided</th>
+                  <th className="py-2">By</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((d) => (
+                  <tr
+                    key={d.bookingId}
+                    className="border-b align-top last:border-0"
+                    data-testid="funnel-history-row"
+                  >
+                    <td
+                      className={`py-2 pr-3 font-medium ${d.learner?.id ? "cursor-pointer select-none hover:underline" : ""}`}
+                      title={
+                        d.learner?.id
+                          ? "Double-click to open the customer profile"
+                          : undefined
+                      }
+                      data-testid="funnel-history-name"
+                      onDoubleClick={() =>
+                        d.learner?.id && setProfileLearnerId(d.learner.id)
+                      }
+                    >
+                      {d.learner?.name ?? "—"}
+                    </td>
+                    <td className="py-2 pr-3">{d.learner?.phone ?? "—"}</td>
+                    <td className="py-2 pr-3">
+                      {d.course?.name ?? "—"}
+                      {d.caseType ? (
+                        <div className="text-xs text-gray-500">
+                          {CASE_TYPE_LABEL[d.caseType] ?? d.caseType}
+                        </div>
+                      ) : null}
+                    </td>
+                    <td className="py-2 pr-3">
+                      {d.instructors.length > 0
+                        ? d.instructors.join(", ")
+                        : "—"}
+                    </td>
+                    <td className="whitespace-nowrap py-2 pr-3">
+                      {d.lessonCount > 0 ? (
+                        <>
+                          {d.lessonCount}
+                          {d.firstLessonDate ? (
+                            <div className="text-xs text-gray-500">
+                              {formatDate(d.firstLessonDate)}
+                              {d.lastLessonDate &&
+                              d.lastLessonDate !== d.firstLessonDate
+                                ? ` – ${formatDate(d.lastLessonDate)}`
+                                : ""}
+                            </div>
+                          ) : null}
+                        </>
+                      ) : (
+                        "—"
+                      )}
+                    </td>
+                    <td className="whitespace-nowrap py-2 pr-3">
+                      {d.totalAmount != null
+                        ? `₹${Number(d.totalAmount).toLocaleString("en-IN")}`
+                        : "—"}
+                    </td>
+                    <td className="py-2 pr-3">
+                      {d.decision === "approved" ? (
+                        <Badge className="bg-green-100 text-green-800 hover:bg-green-100">
+                          <CheckCircle2 className="mr-1 h-3 w-3" /> Approved
+                        </Badge>
+                      ) : (
+                        <Badge className="bg-red-100 text-red-800 hover:bg-red-100">
+                          <XCircle className="mr-1 h-3 w-3" /> Rejected
+                        </Badge>
+                      )}
+                    </td>
+                    <td className="max-w-[260px] py-2 pr-3 text-gray-700">
+                      {d.reason ?? "—"}
+                    </td>
+                    <td className="whitespace-nowrap py-2 pr-3">
+                      {d.decidedAt
+                        ? format(new Date(d.decidedAt), "dd MMM yyyy, HH:mm")
+                        : "—"}
+                      {d.backfilled ? (
+                        <span className="ml-1 text-xs text-gray-400">
+                          (approx.)
+                        </span>
+                      ) : null}
+                    </td>
+                    <td className="py-2 text-gray-600">
+                      {d.decidedBy ?? (d.backfilled ? "earlier" : "—")}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </CardContent>
+      <LearnerCustomerDetails
+        learnerId={profileLearnerId}
+        onClose={() => setProfileLearnerId(null)}
+      />
+    </Card>
+  );
+}
+
 export function FunnelBookingRequests() {
   const queryClient = useQueryClient();
   const { toast } = useToast();
@@ -485,6 +727,8 @@ export function FunnelBookingRequests() {
   const actorName = currentUser?.name ?? null;
   const [confirming, setConfirming] = useState<{
     bookingId: string;
+    enrollmentId?: string | null;
+    isDownPayment: boolean;
     action: "approve" | "reject";
     learnerName: string | null;
     licenceMissing: boolean;
@@ -497,16 +741,18 @@ export function FunnelBookingRequests() {
   const actionMutation = useMutation({
     mutationFn: async ({
       bookingId,
+      enrollmentId,
       action,
       reason,
     }: {
       bookingId: string;
+      enrollmentId?: string | null;
       action: "approve" | "reject";
       reason?: string;
     }) => {
       const { data: result, error } = await supabase.functions.invoke(
         "review-booking",
-        { body: { action, bookingId, reason } },
+        { body: { action, bookingId, enrollmentId, reason } },
       );
       if (error) throw error;
       return result as {
@@ -517,29 +763,42 @@ export function FunnelBookingRequests() {
       };
     },
     onSuccess: async (result, variables) => {
+      // A down-payment card has no lessons: its decision is recorded on the
+      // learner's enrollment, and Ops schedules the classes in New Schedules.
+      const isDownPayment = !!variables.enrollmentId;
       if (variables.action === "reject") {
         // A reject does NOT cancel: the lessons stay tentative (slot held) and
         // the learner is emailed to resubmit their LL/DL documents.
         toast({
           title: "Resubmission requested",
           description: result?.emailSent
-            ? "The lessons stay Tentative (slot not released). The learner has been emailed to resubmit their LL/DL documents."
-            : "The lessons stay Tentative (slot not released). The learner could not be emailed — please contact them to resubmit their LL/DL documents.",
+            ? isDownPayment
+              ? "The learner has been emailed to resubmit their LL/DL documents. The card returns once they re-upload."
+              : "The lessons stay Tentative (slot not released). The learner has been emailed to resubmit their LL/DL documents."
+            : isDownPayment
+              ? "The learner could not be emailed — please contact them to resubmit their LL/DL documents."
+              : "The lessons stay Tentative (slot not released). The learner could not be emailed — please contact them to resubmit their LL/DL documents.",
         });
       } else {
         const flipped = result?.flipped ?? 0;
         toast({
           title: result?.alreadyApplied
             ? "Already approved"
-            : "Booking approved",
-          description:
-            flipped > 0
+            : isDownPayment
+              ? "Learner approved"
+              : "Booking approved",
+          description: isDownPayment
+            ? "The learner's documents are approved. They stay in New Schedules for Ops to schedule."
+            : flipped > 0
               ? `${flipped} lesson${flipped === 1 ? "" : "s"} updated.`
               : "Nothing to update.",
         });
       }
       await queryClient.invalidateQueries({
         queryKey: ["funnel-booking-requests"],
+      });
+      await queryClient.invalidateQueries({
+        queryKey: ["funnel-request-history"],
       });
     },
     onError: (err) => {
@@ -556,156 +815,169 @@ export function FunnelBookingRequests() {
   });
 
   return (
-    <Card className="border-amber-200 bg-white">
-      <CardHeader className="pb-2">
-        <CardTitle className="flex items-center justify-between gap-2 text-base">
-          <span className="flex items-center gap-2">
-            <span>Learner Requests from Funnel</span>
-            {data && data.length > 0 ? (
-              <Badge className="bg-amber-100 text-amber-800 hover:bg-amber-100">
-                {data.length}
-              </Badge>
-            ) : null}
-          </span>
-          <Button
-            variant="ghost"
-            size="sm"
-            disabled={isFetching}
-            onClick={() => refetch()}
-          >
-            <RotateCw
-              className={`mr-1 h-4 w-4 ${isFetching ? "animate-spin" : ""}`}
-            />
-            Refresh
-          </Button>
-        </CardTitle>
-      </CardHeader>
-      <CardContent>
-        {isLoading ? (
-          <div className="flex items-center gap-2 py-8 text-sm text-gray-500">
-            <Loader2 className="h-5 w-5 animate-spin" /> Loading requests…
-          </div>
-        ) : isError ? (
-          <p className="py-6 text-sm text-red-600">
-            Could not load funnel requests. Check that review-booking is
-            deployed and try again.
-          </p>
-        ) : !data || data.length === 0 ? (
-          <p className="py-6 text-sm text-gray-500">
-            No funnel bookings awaiting approval right now.
-          </p>
-        ) : (
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 xl:grid-cols-3">
-            {data.map((request) => (
-              <RequestCard
-                key={request.bookingId}
-                request={request}
-                actorName={actorName}
-                onAction={(bookingId, action, licenceMissing) =>
-                  setConfirming({
-                    bookingId,
-                    action,
-                    learnerName: request.learner?.name ?? null,
-                    licenceMissing,
+    <div className="space-y-4">
+      <Card className="border-amber-200 bg-white">
+        <CardHeader className="pb-2">
+          <CardTitle className="flex items-center justify-between gap-2 text-base">
+            <span className="flex items-center gap-2">
+              <span>Learner Requests from Funnel</span>
+              {data && data.length > 0 ? (
+                <Badge className="bg-amber-100 text-amber-800 hover:bg-amber-100">
+                  {data.length}
+                </Badge>
+              ) : null}
+            </span>
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={isFetching}
+              onClick={() => refetch()}
+            >
+              <RotateCw
+                className={`mr-1 h-4 w-4 ${isFetching ? "animate-spin" : ""}`}
+              />
+              Refresh
+            </Button>
+          </CardTitle>
+        </CardHeader>
+        <CardContent>
+          {isLoading ? (
+            <div className="flex items-center gap-2 py-8 text-sm text-gray-500">
+              <Loader2 className="h-5 w-5 animate-spin" /> Loading requests…
+            </div>
+          ) : isError ? (
+            <p className="py-6 text-sm text-red-600">
+              Could not load funnel requests. Check that review-booking is
+              deployed and try again.
+            </p>
+          ) : !data || data.length === 0 ? (
+            <p className="py-6 text-sm text-gray-500">
+              No funnel bookings awaiting approval right now.
+            </p>
+          ) : (
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 xl:grid-cols-3">
+              {data.map((request) => (
+                <RequestCard
+                  key={request.enrollmentId ?? request.bookingId}
+                  request={request}
+                  actorName={actorName}
+                  onAction={(picked, action, licenceMissing) =>
+                    setConfirming({
+                      bookingId: picked.bookingId,
+                      enrollmentId: picked.enrollmentId ?? null,
+                      isDownPayment: picked.kind === "down_payment",
+                      action,
+                      learnerName: picked.learner?.name ?? null,
+                      licenceMissing,
+                    })
+                  }
+                />
+              ))}
+            </div>
+          )}
+        </CardContent>
+
+        <Dialog
+          open={confirming !== null}
+          onOpenChange={(open) => {
+            if (!open) {
+              setConfirming(null);
+              setConfirmReason("");
+            }
+          }}
+        >
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>
+                {confirming?.action === "approve"
+                  ? confirming?.isDownPayment
+                    ? "Approve this learner?"
+                    : "Approve these lessons?"
+                  : "Request LL/DL resubmission?"}
+              </DialogTitle>
+              <DialogDescription>
+                {confirming?.learnerName
+                  ? `Learner: ${confirming.learnerName}. `
+                  : ""}
+                {confirming?.action === "approve"
+                  ? confirming?.isDownPayment
+                    ? "The learner's documents are checked and approved. They stay in New Schedules so Ops can schedule their classes."
+                    : "The tentative lessons will be moved to Booked and go live on the roster."
+                  : confirming?.isDownPayment
+                    ? "The learner is emailed to resubmit their LL/DL documents. The learner's card leaves this queue until they re-upload. The payment is untouched."
+                    : "The lessons stay Tentative (the slot is not released) and the learner is emailed to resubmit their LL/DL documents. The booking and payment are untouched."}
+              </DialogDescription>
+              {confirming?.action === "approve" && confirming.licenceMissing ? (
+                <p className="mt-2 rounded-md border border-red-300 bg-red-50 p-2 text-sm text-red-700">
+                  The learner has not uploaded their licence yet.
+                  {confirming?.isDownPayment
+                    ? " Their documents cannot be approved without it — ask them to upload it, or reject this card."
+                    : " Lessons cannot go live without it — ask the learner to upload their licence, or reject this booking."}
+                </p>
+              ) : null}
+              {confirming?.action === "reject" ? (
+                <div className="mt-2 space-y-1">
+                  <label
+                    htmlFor="funnel-reject-reason"
+                    className="text-sm font-medium text-gray-700"
+                  >
+                    What should the learner resubmit?{" "}
+                    <span className="text-red-600">*</span>
+                  </label>
+                  <Input
+                    id="funnel-reject-reason"
+                    className="h-9 text-sm"
+                    placeholder="e.g. LL/DL photo is unclear — please resubmit (emailed to the learner)"
+                    value={confirmReason}
+                    onChange={(e) => setConfirmReason(e.target.value)}
+                  />
+                </div>
+              ) : null}
+            </DialogHeader>
+            <div className="flex justify-end gap-2">
+              <Button
+                variant="outline"
+                onClick={() => {
+                  setConfirming(null);
+                  setConfirmReason("");
+                }}
+              >
+                Cancel
+              </Button>
+              <Button
+                variant={
+                  confirming?.action === "approve" ? "default" : "destructive"
+                }
+                disabled={
+                  actionMutation.isPending ||
+                  (confirming?.action === "approve" &&
+                    confirming.licenceMissing) ||
+                  (confirming?.action === "reject" && !confirmReason.trim())
+                }
+                onClick={() =>
+                  confirming &&
+                  actionMutation.mutate({
+                    bookingId: confirming.bookingId,
+                    enrollmentId: confirming.enrollmentId,
+                    action: confirming.action,
+                    reason:
+                      confirming.action === "reject"
+                        ? confirmReason.trim()
+                        : undefined,
                   })
                 }
-              />
-            ))}
-          </div>
-        )}
-      </CardContent>
-
-      <Dialog
-        open={confirming !== null}
-        onOpenChange={(open) => {
-          if (!open) {
-            setConfirming(null);
-            setConfirmReason("");
-          }
-        }}
-      >
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>
-              {confirming?.action === "approve"
-                ? "Approve these lessons?"
-                : "Request LL/DL resubmission?"}
-            </DialogTitle>
-            <DialogDescription>
-              {confirming?.learnerName
-                ? `Learner: ${confirming.learnerName}. `
-                : ""}
-              {confirming?.action === "approve"
-                ? "The tentative lessons will be moved to Booked and go live on the roster."
-                : "The lessons stay Tentative (the slot is not released) and the learner is emailed to resubmit their LL/DL documents. The booking and payment are untouched."}
-            </DialogDescription>
-            {confirming?.action === "approve" && confirming.licenceMissing ? (
-              <p className="mt-2 rounded-md border border-red-300 bg-red-50 p-2 text-sm text-red-700">
-                The learner has not uploaded their licence yet. Lessons cannot
-                go live without it — ask the learner to upload their licence, or
-                reject this booking.
-              </p>
-            ) : null}
-            {confirming?.action === "reject" ? (
-              <div className="mt-2 space-y-1">
-                <label
-                  htmlFor="funnel-reject-reason"
-                  className="text-sm font-medium text-gray-700"
-                >
-                  What should the learner resubmit?{" "}
-                  <span className="text-red-600">*</span>
-                </label>
-                <Input
-                  id="funnel-reject-reason"
-                  className="h-9 text-sm"
-                  placeholder="e.g. LL/DL photo is unclear — please resubmit (emailed to the learner)"
-                  value={confirmReason}
-                  onChange={(e) => setConfirmReason(e.target.value)}
-                />
-              </div>
-            ) : null}
-          </DialogHeader>
-          <div className="flex justify-end gap-2">
-            <Button
-              variant="outline"
-              onClick={() => {
-                setConfirming(null);
-                setConfirmReason("");
-              }}
-            >
-              Cancel
-            </Button>
-            <Button
-              variant={
-                confirming?.action === "approve" ? "default" : "destructive"
-              }
-              disabled={
-                actionMutation.isPending ||
-                (confirming?.action === "approve" &&
-                  confirming.licenceMissing) ||
-                (confirming?.action === "reject" && !confirmReason.trim())
-              }
-              onClick={() =>
-                confirming &&
-                actionMutation.mutate({
-                  bookingId: confirming.bookingId,
-                  action: confirming.action,
-                  reason:
-                    confirming.action === "reject"
-                      ? confirmReason.trim()
-                      : undefined,
-                })
-              }
-            >
-              {actionMutation.isPending
-                ? "Working…"
-                : confirming?.action === "approve"
-                  ? "Approve"
-                  : "Reject"}
-            </Button>
-          </div>
-        </DialogContent>
-      </Dialog>
-    </Card>
+              >
+                {actionMutation.isPending
+                  ? "Working…"
+                  : confirming?.action === "approve"
+                    ? "Approve"
+                    : "Reject"}
+              </Button>
+            </div>
+          </DialogContent>
+        </Dialog>
+      </Card>
+      <FunnelRequestHistory />
+    </div>
   );
 }

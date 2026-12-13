@@ -50,8 +50,8 @@ serve(async (req) => {
   }
 
   const supabase = createClient(
-    Deno.env.get("MY_SUPABASE_URL") ?? "",
-    Deno.env.get("MY_SUPABASE_SERVICE_ROLE_KEY") ?? "",
+    Deno.env.get("MY_SUPABASE_URL") || Deno.env.get("SUPABASE_URL") || "",
+    Deno.env.get("MY_SUPABASE_SERVICE_ROLE_KEY") || Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "",
   );
 
   // Rollback state, filled in as the steps below succeed.
@@ -117,7 +117,7 @@ serve(async (req) => {
     const { data: enrollment, error: enrollmentError } = await supabase
       .from("enrollment")
       .select(
-        "id, learner_id, payment_id, payment_status, case_type, installment_mode, amount, installment1_amount, installment2_amount, progress, Learner:learner_id (id, name, phone, email)",
+        "id, learner_id, payment_id, payment_status, payment_plan, amount_paid, case_type, installment_mode, amount, installment1_amount, installment2_amount, progress, Learner:learner_id (id, name, phone, email)",
       )
       .eq("id", body.enrollmentId)
       .single();
@@ -154,6 +154,8 @@ serve(async (req) => {
     const plan = planManualPayment(
       {
         paymentStatus: enrollment.payment_status,
+        payment_plan: enrollment.payment_plan,
+        amount_paid: enrollment.amount_paid,
         caseType: enrollment.case_type,
         progressType: enrollment.progress?.type ?? null,
         totalHours: enrollment.progress?.total_hours ?? null,

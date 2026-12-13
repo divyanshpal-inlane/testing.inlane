@@ -831,14 +831,29 @@ export type LearnerIssueFilter =
   | "schedule"
   | "learner";
 
+export type IssueReceipt = {
+  id: string;
+  amount: number;
+  amount_paid: number;
+  course_total: number | null;
+  balance: number | null;
+  status: string;
+  paid_at: string;
+  payment_id: string;
+  order_id: string | null;
+  course_name: string | null;
+  location: string | null;
+};
+
 type LearnerWithIssueData = Database["public"]["Tables"]["Learner"]["Row"] & {
   enrollment: (Database["public"]["Tables"]["enrollment"]["Row"] & {
     Courses: Database["public"]["Tables"]["Courses"]["Row"] | null;
   })[];
   payment: Database["public"]["Tables"]["payment"]["Row"][];
+  // Receipt-only customers are presentation records, never IDs for table writes.
+  receipt_only?: boolean;
+  receipts?: IssueReceipt[];
 };
-
-const LEARNER_ISSUE_SELECT = "*, enrollment (*, Courses(*)), payment (*)";
 
 // Phones are stored in several formats (8922897499, 918922897499,
 // +918922897499), so a search typed as "+91 89228 97499" found nothing for a
@@ -853,17 +868,35 @@ export function normalizeLearnerPhoneSearch(searchQuery: string): string {
   return digits.length >= 4 ? digits : searchQuery;
 }
 
-// Quote PostgREST values and escape regex syntax to preserve literal substring
-// search, including commas, parentheses, quotes and wildcard characters.
-function learnerIssueSearchFilter(searchQuery: string) {
-  const quote = (value: string) =>
-    JSON.stringify(value.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&"));
-  const pattern = quote(searchQuery);
-  const phonePattern = quote(normalizeLearnerPhoneSearch(searchQuery));
-  return `name.imatch.${pattern},phone.match.${phonePattern},area.imatch.${pattern}`;
+// One server-paginated customer list: registered learners and paid website
+// customers. An unambiguous phone match shares one row without creating accounts.
+async function loadIssueCustomers(
+  args: {
+    p_search?: string;
+    p_page?: number;
+    p_issue_filter?: string;
+    p_customer_id?: string;
+  },
+  signal: AbortSignal,
+): Promise<{ learners: LearnerWithIssueData[]; totalCount: number }> {
+  const { data, error } = await supabase
+    .rpc("get_learner_issue_customers", args)
+    .abortSignal(signal);
+  if (error) {
+    if (error.code === "PGRST202")
+      throw new Error(
+        "Apply the unified Learner Issue Fixer customer migration, then refresh.",
+      );
+    if (error.code === "42501")
+      throw new Error("Learner Issue Fixer permission is required.");
+    throw error;
+  }
+  return data as unknown as {
+    learners: LearnerWithIssueData[];
+    totalCount: number;
+  };
 }
 
-// Filter in the database before requesting exactly one page of learners.
 export function useLearnersWithIssues({
   page = 1,
   searchQuery = "",
@@ -873,101 +906,33 @@ export function useLearnersWithIssues({
   searchQuery?: string;
   issueFilter?: LearnerIssueFilter;
 } = {}) {
-  const buildQuery = (head = false) => {
-    if (issueFilter !== "all") {
-      return supabase
-        .rpc(
-          "get_learners_with_issues",
-          {
-            search_term: normalizeLearnerPhoneSearch(searchQuery),
-            issue_filter: issueFilter,
-          },
-          { count: "exact", head },
-        )
-        .select(LEARNER_ISSUE_SELECT);
-    }
-
-    // Ordinary listing/search uses the existing table immediately, without
-    // depending on deployment of the issue-filter RPC.
-    let query = supabase
-      .from("Learner")
-      .select(LEARNER_ISSUE_SELECT, { count: "exact", head });
-    if (searchQuery) query = query.or(learnerIssueSearchFilter(searchQuery));
-    return query;
-  };
-
   return useQuery({
     queryKey: ["learners-with-issues", "page", page, searchQuery, issueFilter],
-    queryFn: async ({ signal }) => {
-      const from = (page - 1) * LEARNER_ISSUE_PAGE_SIZE;
-      const { data, count, error } = await buildQuery()
-        .order("created_at", { ascending: false })
-        .order("id", { ascending: false })
-        .order("created_at", {
-          referencedTable: "enrollment",
-          ascending: false,
-        })
-        .order("id", { referencedTable: "enrollment", ascending: false })
-        .order("created_at", { referencedTable: "payment", ascending: false })
-        .order("id", { referencedTable: "payment", ascending: false })
-        .range(from, from + LEARNER_ISSUE_PAGE_SIZE - 1)
-        .abortSignal(signal)
-        .returns<LearnerWithIssueData[]>();
-
-      // PostgREST reports an out-of-range offset after a fix/deletion shrinks
-      // the results. Fetch only the count so the page can move back in bounds.
-      if (error?.code === "PGRST103" && from > 0) {
-        const { count: remainingCount, error: countError } =
-          await buildQuery(true).abortSignal(signal);
-        if (countError) throw countError;
-        return { learners: [], totalCount: remainingCount ?? 0 };
-      }
-      if (error?.code === "PGRST202") {
-        throw new Error(
-          "Issue filters require the learner issue fixer database migration " +
-            "(20260917000000_learner_issue_fixer_pagination.sql). " +
-            "Apply it in Supabase, or select All Learners to view learners.",
-        );
-      }
-      if (error) throw error;
-      return { learners: data || [], totalCount: count ?? 0 };
-    },
-    // Missing schema/permissions will not be fixed by retrying the same request.
-    retry: (failureCount, error) => {
-      const code = (error as { code?: string }).code;
-      return !(error instanceof Error) && code !== "42501" && failureCount < 2;
-    },
-    // Keep background refresh with the query and stop polling after errors so
-    // failed requests remain visible until the user retries or changes filters.
+    queryFn: ({ signal }) =>
+      loadIssueCustomers(
+        {
+          p_search: normalizeLearnerPhoneSearch(searchQuery),
+          p_page: page,
+          p_issue_filter: issueFilter,
+        },
+        signal,
+      ),
+    retry: false,
     refetchInterval: (query) =>
       query.state.status === "success" ? 5000 : false,
   });
 }
 
-// Keep the editor available even when its learner is outside the current page.
-// The shared query-key prefix preserves all existing issue-fixer invalidations.
 export function useLearnerWithIssuesAdmin(learnerId: string | null) {
   return useQuery({
     queryKey: ["learners-with-issues", "learner", learnerId],
     queryFn: async ({ signal }) => {
       if (!learnerId) return null;
-      const { data, error } = await supabase
-        .from("Learner")
-        .select(LEARNER_ISSUE_SELECT)
-        .eq("id", learnerId)
-        .order("created_at", {
-          referencedTable: "enrollment",
-          ascending: false,
-        })
-        .order("id", { referencedTable: "enrollment", ascending: false })
-        .order("created_at", { referencedTable: "payment", ascending: false })
-        .order("id", { referencedTable: "payment", ascending: false })
-        .abortSignal(signal)
-        .returns<LearnerWithIssueData[]>()
-        .maybeSingle();
-
-      if (error) throw error;
-      return data;
+      const result = await loadIssueCustomers(
+        { p_customer_id: learnerId },
+        signal,
+      );
+      return result.learners[0] ?? null;
     },
     enabled: !!learnerId,
     refetchInterval: (query) =>
@@ -1331,6 +1296,115 @@ export function useCreateEnrollmentPlanAudit() {
       queryClient.invalidateQueries({
         queryKey: ["enrollment-plan-audit", variables.enrollment_id],
       });
+    },
+  });
+}
+
+// ============================================================================
+// Onboarding-flow correction (Learner Issue Fixer): Classes Only <-> RTO + Classes
+// Written by the change_enrollment_flow() database function (staff only, atomic,
+// append-only history in enrollment_flow_changes). Neither is in the generated
+// database.types.ts yet, so the client is cast for these calls only.
+// ============================================================================
+
+export interface EnrollmentFlowState {
+  case_type: string | null;
+  two_wheeler_requirement: string | null;
+  four_wheeler_requirement: string | null;
+  rto_address_change_required: boolean | null;
+}
+
+export interface EnrollmentFlowChangeRow {
+  id: string;
+  enrollment_id: string;
+  learner_id: string | null;
+  from_case_type: string;
+  to_case_type: string;
+  before_state: EnrollmentFlowState;
+  after_state: EnrollmentFlowState;
+  reason: string | null;
+  changed_by_name: string | null;
+  changed_by_phone: string | null;
+  created_at: string;
+}
+
+export interface ChangeEnrollmentFlowArgs {
+  enrollmentId: string;
+  /** The flow the screen last saw; the database refuses a stale change. */
+  expectedCaseType: string;
+  newCaseType: "classes_only" | "lessons_with_rto";
+  twoWheelerRequirement?: string | null;
+  fourWheelerRequirement?: string | null;
+  rtoAddressChange?: boolean | null;
+  reason?: string | null;
+  changedByName?: string | null;
+}
+
+export interface ChangeEnrollmentFlowResult {
+  changed: boolean;
+  already_applied: boolean;
+  case_type: string;
+  history_id?: string;
+}
+
+// History for every enrollment of one learner, newest first.
+export function useEnrollmentFlowHistory(learnerId?: string) {
+  return useQuery({
+    queryKey: ["enrollment-flow-history", learnerId],
+    queryFn: async () => {
+      if (!learnerId) return [] as EnrollmentFlowChangeRow[];
+      const { data, error } = await (supabase as any)
+        .from("enrollment_flow_changes")
+        .select("*")
+        .eq("learner_id", learnerId)
+        .order("created_at", { ascending: false });
+      if (error) throw error;
+      return (data || []) as EnrollmentFlowChangeRow[];
+    },
+    enabled: !!learnerId,
+  });
+}
+
+// Does this learner already have an LL application? (Used only for a warning.)
+export function useLearnerHasLLApplication(learnerId?: string) {
+  return useQuery({
+    queryKey: ["learner-has-ll-application", learnerId],
+    queryFn: async () => {
+      if (!learnerId) return false;
+      const { count, error } = await (supabase as any)
+        .from("ll_applications")
+        .select("id", { count: "exact", head: true })
+        .eq("learner_id", learnerId);
+      if (error) return false;
+      return (count ?? 0) > 0;
+    },
+    enabled: !!learnerId,
+  });
+}
+
+export function useChangeEnrollmentFlow() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (args: ChangeEnrollmentFlowArgs) => {
+      const { data, error } = await (supabase as any).rpc(
+        "change_enrollment_flow",
+        {
+          p_enrollment_id: args.enrollmentId,
+          p_expected_case_type: args.expectedCaseType,
+          p_new_case_type: args.newCaseType,
+          p_two_wheeler_requirement: args.twoWheelerRequirement ?? null,
+          p_four_wheeler_requirement: args.fourWheelerRequirement ?? null,
+          p_rto_address_change: args.rtoAddressChange ?? null,
+          p_reason: args.reason ?? null,
+          p_changed_by_name: args.changedByName ?? null,
+        },
+      );
+      if (error) throw error;
+      return data as ChangeEnrollmentFlowResult;
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["learners-with-issues"] });
+      queryClient.invalidateQueries({ queryKey: ["enrollment-flow-history"] });
     },
   });
 }

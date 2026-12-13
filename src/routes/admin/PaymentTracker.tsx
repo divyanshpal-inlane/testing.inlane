@@ -1,4 +1,8 @@
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import {
+  keepPreviousData,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { formatDistanceToNow } from "date-fns";
 import {
   AlertTriangle,
@@ -15,7 +19,6 @@ import {
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
-import { LeadStageBadge } from "@/components/admin/CratioLeadStageTag";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -29,10 +32,16 @@ import {
 } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useToast } from "@/components/ui/use-toast";
-import { useCratioLeadStages } from "@/hooks/useCratioLeadStages";
+import { useCanSeeCustomerPhone } from "@/hooks/useCanSeeCustomerPhone";
 import { supabase } from "@/lib/supabaseClient";
+import { maskPhoneNumber } from "@/utils/phoneMasking";
 
 interface EnrollmentRow {
+  reported_paid?: number;
+  reported_balance?: number | null;
+  reported_total_lessons?: number | null;
+  reported_unlocked?: number;
+  urgency_applicable?: boolean;
   id: string;
   completed_count: number;
   amount: number;
@@ -53,6 +62,7 @@ interface EnrollmentRow {
     id: string;
     name: string;
     phone: string;
+    masked_phone?: string | null;
   } | null;
   Courses: {
     id: string;
@@ -107,6 +117,12 @@ export default function PaymentTracker() {
   const [urgencyFilter, setUrgencyFilter] = useState<string>("all");
   const { toast } = useToast();
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  // Customer phones follow the same permission as Learner Management /
+  // Instructor Management's customer bookings.
+  const canSeeCustomerPhone = useCanSeeCustomerPhone();
+  const displayPhone = (phone: string | null | undefined) =>
+    !phone ? "" : canSeeCustomerPhone ? phone : maskPhoneNumber(phone);
 
   const {
     data,
@@ -139,6 +155,7 @@ export default function PaymentTracker() {
     },
     placeholderData: keepPreviousData,
     staleTime: 0,
+    refetchInterval: 30_000,
   });
 
   const counts = data?.counts ?? {
@@ -161,15 +178,6 @@ export default function PaymentTracker() {
   const urgentCount = data?.urgentCount ?? 0;
   const displayedTotal = counts.half_paid + counts.full_paid + counts.pending;
 
-  // Cratio "Lead Stage" tag per row, one paced batch call per page (at most
-  // PAGE_SIZE=10 rows for the active tab at a time).
-  const leadStages = useCratioLeadStages(
-    enrollments.map((e) => ({
-      key: e.id,
-      phone: e.Learner?.phone,
-    })),
-  );
-
   useEffect(() => {
     if (data && !isPlaceholderData && page > totalPages) setPage(totalPages);
   }, [data, isPlaceholderData, page, totalPages]);
@@ -184,8 +192,47 @@ export default function PaymentTracker() {
     });
   }, [error, toast]);
 
+  // Live refresh: payment completion updates the `payment` row first and the
+  // `enrollment` row immediately after, so listen to both and invalidate once
+  // per burst. This makes a completed payment appear without a manual reload.
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleRefresh = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        void queryClient.invalidateQueries({ queryKey: ["payment-tracker"] });
+      }, 400);
+    };
+
+    const channel = supabase
+      .channel("payment-tracker-live")
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "payment" },
+        scheduleRefresh,
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "enrollment" },
+        scheduleRefresh,
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "funnel_dp_payments" },
+        scheduleRefresh,
+      )
+      .subscribe();
+
+    return () => {
+      if (timer) clearTimeout(timer);
+      supabase.removeChannel(channel);
+    };
+  }, [queryClient]);
+
   // Helpers
   const getTotalLessons = (e: EnrollmentRow): number => {
+    if (e.reported_total_lessons !== undefined)
+      return e.reported_total_lessons ?? 0;
     return (
       e.Courses?.total_lessons ||
       e.Courses?.duration ||
@@ -195,6 +242,7 @@ export default function PaymentTracker() {
   };
 
   const getUnlockedCount = (e: EnrollmentRow): number => {
+    if (e.reported_unlocked !== undefined) return e.reported_unlocked;
     if (e.unlocked_lessons && e.unlocked_lessons.length > 0) {
       return e.unlocked_lessons.length;
     }
@@ -245,6 +293,7 @@ export default function PaymentTracker() {
   };
 
   const getAmountPaid = (e: EnrollmentRow): number => {
+    if (e.reported_paid !== undefined) return e.reported_paid;
     if (e.payment_status === "full_paid") {
       return e.amount || e.payment?.amount || 0;
     }
@@ -252,6 +301,7 @@ export default function PaymentTracker() {
   };
 
   const getBalanceDue = (e: EnrollmentRow): number => {
+    if (e.reported_balance != null) return e.reported_balance;
     if (e.installment2_amount) return e.installment2_amount;
     const paid = e.installment1_amount || e.payment?.amount || 0;
     return Math.max(0, (e.amount || 0) - paid);
@@ -561,32 +611,37 @@ export default function PaymentTracker() {
                               className="border-b hover:bg-muted/50"
                             >
                               <td className="px-2 py-2">
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <span className="font-medium">
-                                    {enrollment.Learner?.name || "Unknown"}
-                                  </span>
-                                  <LeadStageBadge
-                                    stage={leadStages[enrollment.id]?.stage}
-                                  />
+                                <div className="font-medium">
+                                  {enrollment.Learner?.name || "Unknown"}
                                 </div>
                                 <div className="text-xs text-gray-500">
-                                  {enrollment.Learner?.phone || ""}
+                                  {enrollment.Learner?.masked_phone &&
+                                  !enrollment.Learner.phone
+                                    ? enrollment.Learner.masked_phone
+                                    : displayPhone(enrollment.Learner?.phone)}
                                 </div>
+                                {enrollment.status === "pending" && (
+                                  <Badge variant="outline" className="mt-1">
+                                    Scheduling approval pending
+                                  </Badge>
+                                )}
                               </td>
                               <td className="px-2 py-2 text-sm">
                                 {getCourseName(enrollment)}
                                 <div className="text-xs text-gray-400">
-                                  {total}hr total
+                                  {total ? `${total}hr total` : "—"}
                                 </div>
                               </td>
                               <td className="px-2 py-2 text-right text-sm font-medium text-green-600">
                                 ₹{getAmountPaid(enrollment).toLocaleString()}
                               </td>
                               <td className="px-2 py-2 text-right text-sm font-medium text-red-600">
-                                ₹{getBalanceDue(enrollment).toLocaleString()}
+                                {enrollment.reported_balance === null
+                                  ? "—"
+                                  : `₹${getBalanceDue(enrollment).toLocaleString()}`}
                               </td>
                               <td className="px-2 py-2 text-center text-sm">
-                                {unlocked}/{total}
+                                {unlocked}/{total || "—"}
                               </td>
                               <td className="px-2 py-2 text-center text-sm font-medium">
                                 {completed}
@@ -604,9 +659,13 @@ export default function PaymentTracker() {
                                 </div>
                               </td>
                               <td className="px-2 py-2 text-center">
-                                <Badge variant={urgency.variant}>
-                                  {urgency.label}
-                                </Badge>
+                                {enrollment.urgency_applicable === false ? (
+                                  "—"
+                                ) : (
+                                  <Badge variant={urgency.variant}>
+                                    {urgency.label}
+                                  </Badge>
+                                )}
                               </td>
                             </tr>
                           );
@@ -675,17 +734,20 @@ export default function PaymentTracker() {
                               className="border-b hover:bg-muted/50"
                             >
                               <td className="px-2 py-2">
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <span className="font-medium">
-                                    {enrollment.Learner?.name || "Unknown"}
-                                  </span>
-                                  <LeadStageBadge
-                                    stage={leadStages[enrollment.id]?.stage}
-                                  />
+                                <div className="font-medium">
+                                  {enrollment.Learner?.name || "Unknown"}
                                 </div>
                                 <div className="text-xs text-gray-500">
-                                  {enrollment.Learner?.phone || ""}
+                                  {enrollment.Learner?.masked_phone &&
+                                  !enrollment.Learner.phone
+                                    ? enrollment.Learner.masked_phone
+                                    : displayPhone(enrollment.Learner?.phone)}
                                 </div>
+                                {enrollment.status === "pending" && (
+                                  <Badge variant="outline" className="mt-1">
+                                    Scheduling approval pending
+                                  </Badge>
+                                )}
                               </td>
                               <td className="px-2 py-2 text-sm">
                                 {getCourseName(enrollment)}
@@ -779,16 +841,14 @@ export default function PaymentTracker() {
                               className="border-b hover:bg-muted/50"
                             >
                               <td className="px-2 py-2">
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <span className="font-medium">
-                                    {enrollment.Learner?.name || "Unknown"}
-                                  </span>
-                                  <LeadStageBadge
-                                    stage={leadStages[enrollment.id]?.stage}
-                                  />
+                                <div className="font-medium">
+                                  {enrollment.Learner?.name || "Unknown"}
                                 </div>
                                 <div className="text-xs text-gray-500">
-                                  {enrollment.Learner?.phone || ""}
+                                  {enrollment.Learner?.masked_phone &&
+                                  !enrollment.Learner.phone
+                                    ? enrollment.Learner.masked_phone
+                                    : displayPhone(enrollment.Learner?.phone)}
                                 </div>
                               </td>
                               <td className="px-2 py-2 text-sm">
@@ -876,7 +936,7 @@ export default function PaymentTracker() {
                                   {row.learner_name}
                                 </div>
                                 <div className="text-xs text-gray-500">
-                                  {row.learner_phone}
+                                  {displayPhone(row.learner_phone)}
                                 </div>
                               </td>
                               <td className="px-2 py-2 text-center text-sm">

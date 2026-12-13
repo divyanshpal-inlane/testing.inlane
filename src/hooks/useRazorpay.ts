@@ -2,6 +2,7 @@ import { useCallback, useState } from "react";
 
 import { supabase } from "@/lib/supabaseClient";
 import { functionErrorReason } from "@/utils/functionError";
+import { normalizePhoneE164 } from "@/utils/phoneNormalization";
 
 declare global {
   interface Window {
@@ -77,6 +78,13 @@ interface VerifyPaymentParams {
   razorpay_payment_id: string;
   razorpay_signature: string;
   paymentId: string;
+}
+
+/** A Razorpay-ready mobile number: +91 followed by 10 digits when possible. */
+function normalizeContact(phone: string): string {
+  const digits = (phone || "").replace(/\D/g, "");
+  if (digits.length < 10) return (phone || "").trim();
+  return normalizePhoneE164(phone);
 }
 
 export function useRazorpay() {
@@ -197,7 +205,10 @@ export function useRazorpay() {
         prefill: {
           name: prefillData.name,
           email: prefillData.email,
-          contact: prefillData.phone,
+          // Razorpay drops a number it cannot parse (a stored leading space or
+          // a country code without "+") and then asks for the mobile again.
+          // Send a clean +91 number whenever one is available.
+          contact: normalizeContact(prefillData.phone),
         },
         theme: {
           color: "#3B82F6",

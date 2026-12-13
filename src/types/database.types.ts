@@ -254,6 +254,7 @@ export type Database = {
       };
       schedule_no_show: {
         Row: {
+          class_snapshot: Json | null;
           id: string;
           schedule_id: number;
           no_show_party: string;
@@ -271,6 +272,7 @@ export type Database = {
           id?: string;
           schedule_id: number;
           no_show_party: string;
+          class_snapshot?: Json | null;
           reported_by?: string;
           reporter_instructor_id?: string | null;
           note?: string | null;
@@ -285,6 +287,7 @@ export type Database = {
           id?: string;
           schedule_id?: number;
           no_show_party?: string;
+          class_snapshot?: Json | null;
           reported_by?: string;
           reporter_instructor_id?: string | null;
           note?: string | null;
@@ -500,6 +503,8 @@ export type Database = {
       };
       enrollment: {
         Row: {
+          payment_plan: string | null;
+          amount_paid: number | null;
           acquired_via_funnel: boolean;
           amount: number | null;
           case_type: string | null;
@@ -525,6 +530,8 @@ export type Database = {
           vehicle_type: string | null;
         };
         Insert: {
+          payment_plan?: string | null;
+          amount_paid?: number | null;
           acquired_via_funnel?: boolean;
           amount?: number | null;
           case_type?: string | null;
@@ -550,6 +557,8 @@ export type Database = {
           vehicle_type?: string | null;
         };
         Update: {
+          payment_plan?: string | null;
+          amount_paid?: number | null;
           acquired_via_funnel?: boolean;
           amount?: number | null;
           case_type?: string | null;
@@ -602,6 +611,9 @@ export type Database = {
         Row: {
           address: string | null;
           areas: string[];
+          languages: string[] | null;
+          max_daily_classes: number | null;
+          gender: string | null;
           car_fuel_type:
             | Database["public"]["Enums"]["car_fuel_type_new"]
             | null;
@@ -629,6 +641,9 @@ export type Database = {
         Insert: {
           address?: string | null;
           areas?: string[];
+          languages?: string[] | null;
+          max_daily_classes?: number | null;
+          gender?: string | null;
           car_fuel_type?:
             | Database["public"]["Enums"]["car_fuel_type_new"]
             | null;
@@ -656,6 +671,9 @@ export type Database = {
         Update: {
           address?: string | null;
           areas?: string[];
+          languages?: string[] | null;
+          max_daily_classes?: number | null;
+          gender?: string | null;
           car_fuel_type?:
             | Database["public"]["Enums"]["car_fuel_type_new"]
             | null;
@@ -748,6 +766,7 @@ export type Database = {
       };
       Learner: {
         Row: {
+          coverage_preferences: Json | null;
           aadhar_state: string | null;
           address_lat: number | null;
           address_lng: number | null;
@@ -812,6 +831,7 @@ export type Database = {
           unavailability: Json | null;
         };
         Insert: {
+          coverage_preferences?: Json | null;
           aadhar_state?: string | null;
           address_lat?: number | null;
           address_lng?: number | null;
@@ -871,6 +891,7 @@ export type Database = {
           unavailability?: Json | null;
         };
         Update: {
+          coverage_preferences?: Json | null;
           aadhar_state?: string | null;
           address_lat?: number | null;
           address_lng?: number | null;
@@ -1070,6 +1091,10 @@ export type Database = {
       };
       reschedule_requests: {
         Row: {
+          enrollment_id: string | null;
+          original_schedule_ids: number[] | null;
+          initiated_by: string | null;
+          initiator: string;
           amount: number;
           created_at: string | null;
           id: string;
@@ -1081,6 +1106,10 @@ export type Database = {
           updated_at: string | null;
         };
         Insert: {
+          enrollment_id?: string | null;
+          original_schedule_ids?: number[] | null;
+          initiated_by?: string | null;
+          initiator?: string;
           amount?: number;
           created_at?: string | null;
           id?: string;
@@ -1092,6 +1121,10 @@ export type Database = {
           updated_at?: string | null;
         };
         Update: {
+          enrollment_id?: string | null;
+          original_schedule_ids?: number[] | null;
+          initiated_by?: string | null;
+          initiator?: string;
           amount?: number;
           created_at?: string | null;
           id?: string;
@@ -1119,8 +1152,37 @@ export type Database = {
           },
         ];
       };
+      cancel_reasons: {
+        Row: {
+          id: string;
+          code: string;
+          display_name: string;
+          category: string;
+          active: boolean;
+          created_at: string;
+        };
+        Insert: {
+          id?: string;
+          code: string;
+          display_name: string;
+          category: string;
+          active?: boolean;
+          created_at?: string;
+        };
+        Update: {
+          code?: string;
+          display_name?: string;
+          category?: string;
+          active?: boolean;
+        };
+        Relationships: [];
+      };
       Schedule: {
         Row: {
+          enrollment_id: string | null;
+          reassigned_by: string | null;
+          reassignment_reason_id: string | null;
+          reassigned_at: string | null;
           calendar_sequence: number | null;
           calendar_uid: string | null;
           course_id: string | null;
@@ -1142,6 +1204,10 @@ export type Database = {
           ended_at: string | null;
         };
         Insert: {
+          enrollment_id?: string | null;
+          reassigned_by?: string | null;
+          reassignment_reason_id?: string | null;
+          reassigned_at?: string | null;
           calendar_sequence?: number | null;
           calendar_uid?: string | null;
           course_id?: string | null;
@@ -1154,15 +1220,19 @@ export type Database = {
           learner_id?: string | null;
           lesson_id?: string | null;
           otp?: string | null;
-          otp_end: string | null;
+          otp_end?: string | null;
           start_time: string;
           status?: string | null;
           isTentative?: boolean | null;
-          leadName: string | null;
-          started_at: string | null;
-          ended_at: string | null;
+          leadName?: string | null;
+          started_at?: string | null;
+          ended_at?: string | null;
         };
         Update: {
+          enrollment_id?: string | null;
+          reassigned_by?: string | null;
+          reassignment_reason_id?: string | null;
+          reassigned_at?: string | null;
           calendar_sequence?: number | null;
           calendar_uid?: string | null;
           course_id?: string | null;
@@ -1175,13 +1245,13 @@ export type Database = {
           learner_id?: string | null;
           lesson_id?: string | null;
           otp?: string | null;
-          otp_end: string | null;
+          otp_end?: string | null;
           start_time?: string;
           status?: string | null;
           isTentative?: boolean | null;
-          leadName: string | null;
-          started_at: string | null;
-          ended_at: string | null;
+          leadName?: string | null;
+          started_at?: string | null;
+          ended_at?: string | null;
         };
         Relationships: [
           {
@@ -1270,6 +1340,75 @@ export type Database = {
           id?: string;
           name?: string;
           updated_at?: string | null;
+        };
+        Relationships: [];
+      };
+      instructor_service_zone_history: {
+        Row: {
+          action: string;
+          actor_id: string | null;
+          actor_name: string;
+          actor_role: string;
+          changed_at: string;
+          coordinates: Json | null;
+          entity_type: string;
+          id: string;
+          instructor_id: string | null;
+          is_rough: boolean | null;
+          note: string | null;
+          previous_coordinates: Json | null;
+          previous_is_rough: boolean | null;
+          previous_vertex_count: number | null;
+          service_area_id: string | null;
+          service_area_kind: string | null;
+          service_area_name: string | null;
+          source: string;
+          vertex_count: number | null;
+          zone_id: string | null;
+        };
+        Insert: {
+          action: string;
+          actor_id?: string | null;
+          actor_name?: string;
+          actor_role?: string;
+          changed_at?: string;
+          coordinates?: Json | null;
+          entity_type?: string;
+          id?: string;
+          instructor_id?: string | null;
+          is_rough?: boolean | null;
+          note?: string | null;
+          previous_coordinates?: Json | null;
+          previous_is_rough?: boolean | null;
+          previous_vertex_count?: number | null;
+          service_area_id?: string | null;
+          service_area_kind?: string | null;
+          service_area_name?: string | null;
+          source?: string;
+          vertex_count?: number | null;
+          zone_id?: string | null;
+        };
+        Update: {
+          action?: string;
+          actor_id?: string | null;
+          actor_name?: string;
+          actor_role?: string;
+          changed_at?: string;
+          coordinates?: Json | null;
+          entity_type?: string;
+          id?: string;
+          instructor_id?: string | null;
+          is_rough?: boolean | null;
+          note?: string | null;
+          previous_coordinates?: Json | null;
+          previous_is_rough?: boolean | null;
+          previous_vertex_count?: number | null;
+          service_area_id?: string | null;
+          service_area_kind?: string | null;
+          service_area_name?: string | null;
+          source?: string;
+          vertex_count?: number | null;
+          zone_id?: string | null;
         };
         Relationships: [];
       };
@@ -1401,7 +1540,8 @@ export type Database = {
           p_due?: string | null;
         };
         Returns: Json;
-      };      get_funnel_purchases_overview: {
+      };
+      get_funnel_purchases_overview: {
         Args: Record<PropertyKey, never>;
         Returns: Json;
       };
@@ -1409,6 +1549,49 @@ export type Database = {
         Args: Record<PropertyKey, never>;
         Returns: Json;
       };
+      ops_apply_schedule_changes: {
+        Args: {
+          p_changes: Json;
+          p_reason_code: string;
+          p_responsible_party?: string;
+          p_note?: string;
+          p_automatic?: boolean;
+        };
+        Returns: Json;
+      };
+      ops_record_manual_completion: {
+        Args: {
+          p_change: Json;
+          p_reason_code: string;
+          p_responsible_party?: string;
+          p_note?: string;
+        };
+        Returns: Json;
+      };
+      ops_fulfill_schedule_request: {
+        Args: {
+          p_request_id: string;
+          p_course_id: string | null;
+          p_slots: Json;
+          p_reason_code?: string;
+          p_responsible_party?: string;
+          p_note?: string;
+        };
+        Returns: Json;
+      };
+      get_ops_replacement_context: {
+        Args: { p_schedule_id: number };
+        Returns: Json;
+      };
+      get_leave_affected_classes: {
+        Args: { p_leave_id: string };
+        Returns: Json;
+      };
+      get_phase0_scheduling_health: {
+        Args: Record<PropertyKey, never>;
+        Returns: Json;
+      };
+      close_out_stale_classes: { Args: { p_as_of?: string }; Returns: Json };
       get_payment_tracker_page: {
         Args: {
           p_tab: string;
@@ -1416,6 +1599,15 @@ export type Database = {
           p_search: string;
           p_course: string;
           p_urgency: string;
+        };
+        Returns: Json;
+      };
+      get_learner_issue_customers: {
+        Args: {
+          p_search?: string;
+          p_page?: number;
+          p_issue_filter?: string;
+          p_customer_id?: string;
         };
         Returns: Json;
       };

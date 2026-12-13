@@ -8,7 +8,6 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 
-import { CratioLeadStageTag } from "@/components/admin/CratioLeadStageTag";
 import { AdditionalServiceDialog } from "@/components/admin/learner/AdditionalServiceDialog";
 import {
   listLearnerServices,
@@ -327,9 +326,6 @@ export function SlotLearnerActions({
           <p className="slot-panel-learner-status ok">
             {created ? "✓ Learner created" : "✓ Learner already created"}
             {learner.name ? ` (${learner.name})` : ""}
-          </p>
-          <p className="slot-panel-learner-note">
-            <CratioLeadStageTag phone={customer.phone} email={customer.email} />
           </p>
 
           {!enrollment && (

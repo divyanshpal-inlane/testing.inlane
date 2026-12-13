@@ -17,20 +17,20 @@ confirmed class.
 
 ## Where things live
 
-| Piece                                       | Path                                                                      |
-| ------------------------------------------- | ------------------------------------------------------------------------- |
-| Page, grid, popovers, help modal            | `src/routes/admin/SalesDashboard.tsx`                                     |
-| Data/state hook                             | `src/hooks/useSalesData.ts`                                               |
-| Availability engine (pure TS)               | `src/lib/sales-dashboard/availability.ts`                                 |
-| Slot-conflict classifier                    | `src/lib/sales-dashboard/conflict.ts`                                     |
-| Booking form (modal or side-panel variant)  | `src/components/admin/sales-dashboard/TentativeBookingModal.tsx`          |
-| Location search (lazy) / address search     | `LocationSearch.tsx`, `AddressAutocomplete.tsx` (same folder)             |
-| Zone reads, company-instructor guard        | `zones-db.ts`, `company-instructors.ts`                                   |
-| Config, retry/cache, validation, hours      | `config.ts`, `resilience.ts`, `validation.ts`, `workingHours.ts`          |
-| Bulk slot generation                        | `bulkSlots.ts` (`single` / `daily` / `hourly`)                            |
-| Styles and color tokens                     | `src/components/admin/sales-dashboard/sales-dashboard.css`                |
-| Standalone demo (update with grid changes)  | `mock.html`                                                               |
-| Prod DB migration record                    | `SALES_DASHBOARD_DB_MIGRATION.md`                                         |
+| Piece                                      | Path                                                             |
+| ------------------------------------------ | ---------------------------------------------------------------- |
+| Page, grid, popovers, help modal           | `src/routes/admin/SalesDashboard.tsx`                            |
+| Data/state hook                            | `src/hooks/useSalesData.ts`                                      |
+| Availability engine (pure TS)              | `src/lib/sales-dashboard/availability.ts`                        |
+| Slot-conflict classifier                   | `src/lib/sales-dashboard/conflict.ts`                            |
+| Booking form (modal or side-panel variant) | `src/components/admin/sales-dashboard/TentativeBookingModal.tsx` |
+| Location search (lazy) / address search    | `LocationSearch.tsx`, `AddressAutocomplete.tsx` (same folder)    |
+| Zone reads, company-instructor guard       | `zones-db.ts`, `company-instructors.ts`                          |
+| Config, retry/cache, validation, hours     | `config.ts`, `resilience.ts`, `validation.ts`, `workingHours.ts` |
+| Bulk slot generation                       | `bulkSlots.ts` (`single` / `daily` / `hourly`)                   |
+| Styles and color tokens                    | `src/components/admin/sales-dashboard/sales-dashboard.css`       |
+| Standalone demo (update with grid changes) | `mock.html`                                                      |
+| Prod DB migration record                   | `SALES_DASHBOARD_DB_MIGRATION.md`                                |
 
 ## Data layer
 
@@ -62,15 +62,15 @@ widen the hours to change the display.
 
 ## Grid colors (authoritative)
 
-| Cell                  | Meaning                                                                            | Class                   |
-| --------------------- | ---------------------------------------------------------------------------------- | ----------------------- |
-| White                 | **Free** and bookable. White means free and nothing else.                          | `.cell-free`            |
-| Hatched               | Free but not bookable as a full hour (adjacent slot taken)                         | `.cell-half`            |
-| Yellow                | Tentative hold (unpaid / half / full paid look the same)                           | `.cell-tentative`       |
-| Purple                | Booked, completed, or a real learner booking mid-payment (`pending_payment`)       | `.cell-booked`          |
-| Blue                  | Already added to the in-progress multi-class batch                                 | `.cell-pending`         |
-| Grey hatched          | Free, but overlaps a class already in the batch; not selectable                    | `.cell-pending-blocked` |
-| Grey                  | Everything else non-free: unavailable, paused, travel-gap buffer, outside hours    | `.cell-band`            |
+| Cell         | Meaning                                                                         | Class                   |
+| ------------ | ------------------------------------------------------------------------------- | ----------------------- |
+| White        | **Free** and bookable. White means free and nothing else.                       | `.cell-free`            |
+| Hatched      | Free but not bookable as a full hour (adjacent slot taken)                      | `.cell-half`            |
+| Yellow       | Tentative hold (unpaid / half / full paid look the same)                        | `.cell-tentative`       |
+| Purple       | Booked, completed, or a real learner booking mid-payment (`pending_payment`)    | `.cell-booked`          |
+| Blue         | Already added to the in-progress multi-class batch                              | `.cell-pending`         |
+| Grey hatched | Free, but overlaps a class already in the batch; not selectable                 | `.cell-pending-blocked` |
+| Grey         | Everything else non-free: unavailable, paused, travel-gap buffer, outside hours | `.cell-band`            |
 
 The weekly timetable uses the same idea through `ttHalfFill()`: free is
 transparent, every non-free half-hour is `#c0c0c1`.
@@ -187,7 +187,7 @@ white there.
 - Write tests against `instructor_service_zones` must intercept the request;
   the anon key cannot undo its own writes.
 - Verification order: `pnpm run lint` -> `pnpm run type-check` -> `pnpm run
-  build`. `type-check` currently fails in unrelated files (`schedule.tsx`,
+build`. `type-check` currently fails in unrelated files (`schedule.tsx`,
   `startLesson.tsx`, `types/schedule.ts`).
 - Known security issue (pre-existing): the real `VITE_SUPABASE_SERVICE_ROLE_KEY`
   is read via `import.meta.env` in `auth-context.tsx`, so it is bundled into

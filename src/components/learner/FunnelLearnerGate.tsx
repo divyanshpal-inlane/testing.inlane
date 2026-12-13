@@ -1,10 +1,12 @@
 import type { ReactNode } from "react";
-import { Navigate } from "react-router-dom";
+import { Navigate, useLocation } from "react-router-dom";
 
 import {
+  FUNNEL_LICENCE_ROUTE,
   nextFunnelOnboardingRoute,
   useCurrentFunnelLearnerStatus,
 } from "@/lib/funnelLearnerFlow";
+import { FUNNEL_REJECTED_ROUTE } from "@/lib/funnelRejection";
 import { useLearner } from "@/queries/learner";
 
 /**
@@ -69,6 +71,7 @@ export function FunnelExcludedRoute({ children }: { children: ReactNode }) {
  * through them.
  */
 export function FunnelOnboardingGate({ children }: { children: ReactNode }) {
+  const { pathname } = useLocation();
   const { data: learner, isLoading } = useLearner();
   const status = useCurrentFunnelLearnerStatus(learner?.id ?? null);
 
@@ -82,8 +85,20 @@ export function FunnelOnboardingGate({ children }: { children: ReactNode }) {
   if (!status.isFunnelLearner) {
     return <Navigate to="/home" replace />;
   }
-  if (!nextFunnelOnboardingRoute(status)) {
+  const target = nextFunnelOnboardingRoute(status);
+  if (!target) {
     return <Navigate to="/home" replace />;
+  }
+  // A rejected request stays on its own page and nowhere else; with no rejection that page is not available.
+  // The licence step is also allowed: it is how a rejected learner uploads their licence again (that upload clears the
+  // rejection and puts the request back in front of Ops).
+  const onRejectedPage = pathname === FUNNEL_REJECTED_ROUTE;
+  const onLicenceStep = pathname === FUNNEL_LICENCE_ROUTE;
+  if (status.requestRejected && !onRejectedPage && !onLicenceStep) {
+    return <Navigate to={FUNNEL_REJECTED_ROUTE} replace />;
+  }
+  if (!status.requestRejected && onRejectedPage) {
+    return <Navigate to={target} replace />;
   }
 
   return <>{children}</>;

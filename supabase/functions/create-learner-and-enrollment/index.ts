@@ -52,11 +52,13 @@ export async function createLearnerAndEnrollment(input: unknown) {
     rtoAddressChangeRequired,
   } = data;
 
-  // Check if learner with this phone already exists
+  // Website, Sales and signup store the same Indian phone in three formats.
+  // Reject an existing customer regardless of the stored country-code format.
   const { data: existingLearner, error: checkError } = await supabase
     .from("Learner")
     .select("id")
-    .eq("phone", phone)
+    .in("phone", [phone, `91${phone}`, `+91${phone}`])
+    .limit(1)
     .maybeSingle();
 
   if (checkError) {

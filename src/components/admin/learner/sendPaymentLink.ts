@@ -32,7 +32,7 @@ export async function sendPaymentLink(
 ): Promise<void> {
   try {
     const typeParam = linkCourseType === "demo" ? "&type=demo" : "";
-    const paymentLink = `https://inlane-web-app.vercel.app/payment?phone=${learner.phone}${typeParam}`;
+    const paymentLink = `https://inlane-web-app.vercel.app/payment?phone=${encodeURIComponent(learner.phone || "")}${typeParam}&enrollment=${enrollmentId}`;
 
     // Define the request body for email trigger.
     const bodyData = {

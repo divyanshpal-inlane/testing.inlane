@@ -6,14 +6,14 @@ saved first, then `support@inlane.in` is e-mailed. Support works tickets on
 
 ## Pieces
 
-| Piece | Location |
-| --- | --- |
-| Table, RLS, helper | `supabase/migrations/20261025000000_create_sales_issue_tickets.sql` (**manual apply**) |
+| Piece                                  | Location                                                                                  |
+| -------------------------------------- | ----------------------------------------------------------------------------------------- |
+| Table, RLS, helper                     | `supabase/migrations/20261025000000_create_sales_issue_tickets.sql` (**manual apply**)    |
 | Server logic (create / retry / status) | edge function `supabase/functions/sales-issue-tickets` + `_shared/sales-issue-tickets.ts` |
-| Report form | `/admin/report-sales-issue` → `src/routes/admin/ReportSalesIssue.tsx` |
-| Ticket dashboard | `/admin/sales-issue-tickets` → `src/routes/admin/SalesIssueTickets.tsx` |
-| Queries / filters | `src/queries/salesIssueTickets.ts`, `src/lib/sales-issue-tickets/` |
-| Tests | `node --test tests/sales-issue-tickets.test.mjs` |
+| Report form                            | `/admin/report-sales-issue` → `src/routes/admin/ReportSalesIssue.tsx`                     |
+| Ticket dashboard                       | `/admin/sales-issue-tickets` → `src/routes/admin/SalesIssueTickets.tsx`                   |
+| Queries / filters                      | `src/queries/salesIssueTickets.ts`, `src/lib/sales-issue-tickets/`                        |
+| Tests                                  | `node --test tests/sales-issue-tickets.test.mjs`                                          |
 
 ## Permissions (Admin Management / User Management)
 
@@ -54,14 +54,14 @@ saved first, then `support@inlane.in` is e-mailed. Support works tickets on
 
 ## Date presets (viewer's local calendar days; "today" is day 1)
 
-| Preset | Range |
-| --- | --- |
-| Today / Last 1 Day | today |
-| Last 15 Days | today + preceding 14 days |
-| Last 30 Days | today + preceding 29 days |
-| Last 1 Month | same calendar date one month ago → today (31 Mar → 28 Feb) |
-| Custom | start..end, both days inclusive; start must be ≤ end |
-| All Dates | no bound |
+| Preset             | Range                                                      |
+| ------------------ | ---------------------------------------------------------- |
+| Today / Last 1 Day | today                                                      |
+| Last 15 Days       | today + preceding 14 days                                  |
+| Last 30 Days       | today + preceding 29 days                                  |
+| Last 1 Month       | same calendar date one month ago → today (31 Mar → 28 Feb) |
+| Custom             | start..end, both days inclusive; start must be ≤ end       |
+| All Dates          | no bound                                                   |
 
 Filters (date, status, ticket-ID/phone search) run in the database query with `count: exact`
 pagination (20 per page), newest first.

@@ -127,7 +127,7 @@ export default function InstructorAnalytics({
       : 0;
   const penalties =
     schedules?.filter((s) => {
-      const lessonEnd = new Date(`${s.date}T${s.end_time}`);
+      const lessonEnd = new Date(`${s.date}T${s.end_time}+05:30`);
       const isPast = lessonEnd < new Date();
       if (!isPast) return false;
       if (s.status === "completed" && (!s.started_at || !s.ended_at))
@@ -164,9 +164,17 @@ export default function InstructorAnalytics({
           ? manualCompleted
           : statusFilter === "penalty"
             ? penalties
-            : schedules;
+            : statusFilter === "missed"
+              ? schedules?.filter((s) => s.status === "missed")
+              : schedules;
 
   const getStatusBadge = (schedule: any) => {
+    if (schedule.status === "missed")
+      return (
+        <Badge className="bg-orange-100 text-orange-800">
+          Missed · review (no automatic penalty)
+        </Badge>
+      );
     if (
       schedule.status === "completed" &&
       schedule.started_at &&
@@ -242,6 +250,7 @@ export default function InstructorAnalytics({
                 <SelectItem value="otp">OTP Verified</SelectItem>
                 <SelectItem value="manual">Manual</SelectItem>
                 <SelectItem value="penalty">Penalties</SelectItem>
+                <SelectItem value="missed">Missed (review)</SelectItem>
               </SelectContent>
             </Select>
           </div>

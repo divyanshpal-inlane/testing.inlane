@@ -12,6 +12,7 @@ import { useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { useToast } from "@/components/ui/use-toast";
+import { readBookingPreferences } from "@/lib/sales-dashboard/bookingPreferences";
 import {
   type OrderSlot,
   summarizeBooked,
@@ -21,6 +22,7 @@ import {
   paymentStatusOf,
 } from "@/lib/sales-dashboard/serviceBooking";
 
+import { stagedPaymentPlan } from "../../../../supabase/functions/_shared/staged-payment";
 import {
   buildEnrollmentLink,
   copyServiceLink,
@@ -103,7 +105,10 @@ function OrderPayLink({
       : order.case_type === "rto_only"
         ? "other"
         : "course";
-  const second = order.payment_status === "half_paid";
+  const staged = stagedPaymentPlan(order);
+  const second = staged
+    ? staged.installmentType === "second_half"
+    : order.payment_status === "half_paid";
   const refresh = () => {
     void queryClient.invalidateQueries({ queryKey: linksKey(learner.id) });
     void queryClient.invalidateQueries({ queryKey: paymentsKey(learner.id) });
@@ -204,7 +209,11 @@ function OrderPayLink({
         Record manual payment
       </Button>
       <span className="w-full text-[10px] text-muted-foreground sm:w-auto">
-        {second ? "2nd instalment due" : "Due"}
+        {staged?.firstDue
+          ? "Due to reach 50%"
+          : second
+            ? "2nd instalment due"
+            : "Due"}
       </span>
       <ManualPaymentDialog
         open={manualOpen}
@@ -370,6 +379,10 @@ export function LearnerHistory({
                                   phone: learner.phone ?? "",
                                   email: learner.email ?? undefined,
                                   enrollmentId: e.id,
+                                  pickupLocation: e.Learner?.pick_up_location,
+                                  preferredSchedule: readBookingPreferences(
+                                    e.progress?.learner_preferences,
+                                  ),
                                   serviceLabel: serviceLabel(e),
                                   classes: hours ?? null,
                                   paymentStatus: paymentStatusOf(
@@ -417,6 +430,8 @@ export function LearnerHistory({
                       slots={orderSlots.data.get(e.id) ?? []}
                       instructorNames={instructorNames.data}
                       today={today}
+                      preferences={e.progress?.learner_preferences}
+                      pickupLocation={e.Learner?.pick_up_location}
                     />
                   )}
                 </li>

@@ -50,6 +50,7 @@ Deno.serve(async (req) => {
         .select(`instructor_id`)
         .eq("date", nextDayString)
         .neq("status", "paused")
+        .neq("status", "tentative") // held for Ops approval (website purchases): not a live class yet
         .order("instructor_id");
 
     if (instructorsError) {
@@ -102,6 +103,7 @@ Deno.serve(async (req) => {
         .eq("instructor_id", instructor_id)
         .eq("date", nextDayString)
         .neq("status", "paused")
+        .neq("status", "tentative") // held for Ops approval (website purchases): not a live class yet
         .order("start_time");
 
       if (schedulesError) {
@@ -128,6 +130,7 @@ Deno.serve(async (req) => {
           .select("id, date, start_time, learner_id, course_id")
           .in("learner_id", learnerIds)
           .neq("status", "paused")
+          .neq("status", "tentative") // held for Ops approval (website purchases): not a live class yet
           .order("date", { ascending: true })
           .order("start_time", { ascending: true });
 

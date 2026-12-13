@@ -1,6 +1,7 @@
 import { CalendarDays, ChevronDown } from "lucide-react";
 import { useState } from "react";
 
+import { readBookingPreferences } from "@/lib/sales-dashboard/bookingPreferences";
 import {
   localDateOf,
   type OrderSlot,
@@ -8,6 +9,8 @@ import {
   type SlotTone,
 } from "@/lib/sales-dashboard/orderSlots";
 import { cn } from "@/lib/utils";
+
+import { SavedBookingPreferences } from "./SavedBookingPreferences";
 
 const TONE_CLASS: Record<SlotTone, string> = {
   tentative: "bg-amber-100 text-amber-800",
@@ -46,14 +49,20 @@ export function OrderSchedule({
   slots,
   instructorNames,
   today,
+  preferences,
+  pickupLocation,
 }: {
   slots: readonly OrderSlot[];
   /** instructor id -> name; a missing name just leaves the instructor out. */
   instructorNames: ReadonlyMap<string, string> | undefined;
   /** Local YYYY-MM-DD. */
   today: string;
+  preferences?: unknown;
+  pickupLocation?: string | null;
 }) {
   const [open, setOpen] = useState(false);
+  const awaitingAllocation =
+    slots.length === 0 && !!readBookingPreferences(preferences);
   return (
     <div className="mt-2 border-t pt-1">
       <button
@@ -64,17 +73,25 @@ export function OrderSchedule({
       >
         <span className="flex items-center gap-1.5">
           <CalendarDays size={13} />
-          Schedule · {slots.length} class{slots.length === 1 ? "" : "es"}
+          {awaitingAllocation
+            ? "Schedule · Awaiting slot allocation"
+            : `Schedule · ${slots.length} class${slots.length === 1 ? "" : "es"}`}
         </span>
         <ChevronDown
           size={14}
           className={cn("transition-transform", open && "rotate-180")}
         />
       </button>
+      <SavedBookingPreferences
+        preferences={preferences}
+        pickupLocation={pickupLocation}
+      />
       {open &&
         (slots.length === 0 ? (
           <p className="py-1 text-muted-foreground">
-            No classes are booked for this course yet.
+            {awaitingAllocation
+              ? "Choose an instructor and use Book classes to assign lesson slots for these preferences."
+              : "No classes are booked for this course yet."}
           </p>
         ) : (
           <ul

@@ -2,6 +2,8 @@ import { createClient, User } from "@supabase/supabase-js";
 import { createContext, useContext, useEffect, useRef, useState } from "react";
 import { Navigate, useLocation } from "react-router-dom";
 
+import { ensureSignupLearner } from "@/lib/learnerSignup";
+import { notifySessionExpired } from "@/lib/sessionExpiry";
 // ── Single shared Supabase client ─────────────────────────────────────────
 // All modules (queries, hooks, auth) must use this SAME instance so that
 // when we inject a Go-auth session into localStorage the token is immediately
@@ -75,11 +77,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const passwordResetProviderRef = useRef<"go" | "supabase" | null>(null);
   const passwordResetTokenRef = useRef<string | null>(null);
 
+  // Distinguishes a genuine, unexpected session expiry from the user
+  // deliberately clicking "Log out" -- both fire the same SIGNED_OUT event,
+  // but only the former should show the "Session expired" toast below. Set by
+  // logout() just before it calls supabase.auth.signOut().
+  const intentionalSignOutRef = useRef(false);
+  // Tracks whether this tab has ever actually been logged in, so the toast
+  // never fires for the "no session yet" case on first load (e.g. a visitor
+  // landing on a protected URL while signed out, which is not an expiry).
+  const hadUserRef = useRef(false);
+
   useEffect(() => {
     // Check active sessions and sets the user
     supabase.auth.getSession().then(({ data: { session } }) => {
       setUser(session?.user ?? null);
       setLoading(false);
+      if (session?.user) hadUserRef.current = true;
       // Trigger shadow auth for all users when Go auth is enabled
       if (session?.user) {
         triggerShadowAuth(session.user, session);
@@ -102,8 +115,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
+      // A real, unexpected sign-out: there was a logged-in user, nobody
+      // called logout() to get here, and now there's no session. This is
+      // the "token expired / was revoked" case that used to redirect to the
+      // login page with zero explanation (see ProtectedLearnerRoute etc.).
+      if (
+        _event === "SIGNED_OUT" &&
+        !session &&
+        hadUserRef.current &&
+        !intentionalSignOutRef.current
+      ) {
+        notifySessionExpired();
+      }
+      intentionalSignOutRef.current = false;
+
       setUser(session?.user ?? null);
       setLoading(false);
+      if (session?.user) hadUserRef.current = true;
       // Trigger shadow auth for all users when signed in
       if (_event === "SIGNED_IN" && session?.user) {
         triggerShadowAuth(session.user, session);
@@ -450,31 +478,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     // Go service returns tokens immediately so learner is auto-logged in
     // ──────────────────────────────────────────────────────────────────────────
     if (role === "learner") {
-      // ── Create Learner record FIRST ────────────────────────────────────────
-      // The Supabase BEFORE INSERT trigger on auth.users (update_signed_up_flag)
-      // requires the Learner record to ALREADY EXIST with the same phone.
-      // We create it before signUp and rely on ON CONFLICT to handle duplicates.
-      const { error: learnerError } = await (supabase as any)
-        .from("Learner")
-        .upsert(
-          {
-            phone: formattedPhone,
-            name: name || null,
-            onboarding_completed: false,
-          },
-          { onConflict: "phone", ignoreDuplicates: true },
-        );
-      if (learnerError) {
-        console.warn(
-          "[AUTH] Failed to pre-create Learner record (non-fatal):",
-          learnerError.message,
-        );
-      } else {
-        console.log(
-          "[AUTH] ✅ Learner record pre-created with phone:",
-          formattedPhone,
-        );
-      }
+      // A website/Sales purchase may already have a learner stored as 10
+      // digits. Exact-phone upsert alone creates an empty +91 duplicate.
+      // Finish this check before either signup call; lookup failures must not
+      // be treated as proof that no account exists.
+      await ensureSignupLearner(supabase, formattedPhone, name);
 
       const supabaseSignupPromise = supabase.auth.signUp({
         phone: formattedPhone,
@@ -732,6 +740,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const logout = async () => {
+    // Marks the coming SIGNED_OUT as deliberate, so the onAuthStateChange
+    // listener above does not mistake it for an expired/revoked session and
+    // show the "Session expired" toast. onAuthStateChange always resets this
+    // back to false when it actually sees a SIGNED_OUT event -- but if
+    // signOut() below has no active session to end, no event fires at all,
+    // so this timeout is a safety net that stops the flag from staying
+    // stuck "true" and silencing a later, real expiry.
+    intentionalSignOutRef.current = true;
+    setTimeout(() => {
+      intentionalSignOutRef.current = false;
+    }, 3000);
+
     // Clear all stored tokens (Go + Supabase fallback)
     localStorage.removeItem("go_access_token");
     localStorage.removeItem("go_refresh_token");

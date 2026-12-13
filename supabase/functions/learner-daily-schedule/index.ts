@@ -69,6 +69,7 @@ Deno.serve(async (req) => {
         .select(`learner_id`)
         .eq("date", nextDayString)
         .neq("status", "paused")
+        .neq("status", "tentative") // held for Ops approval (website purchases): not a live class yet
         .order("learner_id");
 
     if (learnersError) {
@@ -118,6 +119,7 @@ Deno.serve(async (req) => {
           .eq("learner_id", learner_id)
           .eq("date", nextDayString)
           .neq("status", "paused")
+          .neq("status", "tentative") // held for Ops approval (website purchases): not a live class yet
           .order("start_time"),
         supabaseClient
           .from("Learner")

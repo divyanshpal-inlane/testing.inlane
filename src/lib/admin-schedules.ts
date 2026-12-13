@@ -1,4 +1,3 @@
-import { excludeStatusFilter } from "@/lib/schedule-status";
 import { supabase } from "@/lib/supabaseClient";
 
 const PAGE_SIZE = 1000;
@@ -27,8 +26,10 @@ export async function fetchAdminSchedules(
       .eq(column, id)
       // Removed lessons (cancelled/rejected) must not render anywhere, so this
       // read agrees with the Sales Availability Dashboard and with the DB
-      // exclusion constraint. See `@/lib/schedule-status`.
-      .not("status", "in", excludeStatusFilter())
+      // exclusion constraint. Same list as `EXCLUDED_SCHEDULE_STATUSES` in
+      // `@/lib/schedule-status`, inlined because this module is loaded with a
+      // strict import allow-list (tests/scheduling/admin-schedule-consistency).
+      .not("status", "in", "(cancelled,rejected)")
       .order("date", { ascending: true })
       .order("start_time", { ascending: true })
       .order("id", { ascending: true })

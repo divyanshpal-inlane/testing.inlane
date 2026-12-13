@@ -1,3 +1,4 @@
+import { stagedPaymentPlan } from "./staged-payment.ts";
 // Pure planning for a payment taken outside the payment link (cash / UPI /
 // bank transfer), shared by the `record-manual-payment` edge function and its
 // unit test (no Deno or network imports here on purpose).
@@ -9,6 +10,8 @@
 export const DEFAULT_TOPUP_PRICE_PER_CLASS = 599;
 
 export interface ManualPaymentOrder {
+  payment_plan?: string | null;
+  amount_paid?: number | null;
   paymentStatus: string | null;
   caseType?: string | null;
   progressType?: string | null;
@@ -43,6 +46,16 @@ export function planManualPayment(
     return { ok: false, error: "Enter the amount received." };
   }
 
+  const staged = stagedPaymentPlan(order);
+  if (staged) {
+    if (staged.nextAmount <= 0 || Math.abs(round2(received) - staged.nextAmount) > 0.009) {
+      return { ok: false, error: `The amount due on this order is ₹${staged.nextAmount}. Enter exactly that.` };
+    }
+    return { ok: true, due: staged.nextAmount, paymentType: "course",
+      installmentType: staged.installmentType,
+      resultingStatus: staged.installmentType === "first_half" ? "half_paid" : "full_paid" };
+  }
+
   const licence = order.caseType === "rto_only";
   const topup = !licence && order.progressType === "topup";
   const demo = !licence && !topup && order.progressType === "demo";
@@ -70,7 +83,13 @@ export function planManualPayment(
     };
   }
 
-  const paymentType = licence ? "course" : topup ? "topup" : demo ? "demo" : "course";
+  const paymentType = licence
+    ? "course"
+    : topup
+      ? "topup"
+      : demo
+        ? "demo"
+        : "course";
 
   let installmentType: "full" | "first_half" | "second_half" = "full";
   if (paymentType === "course" && !licence) {
@@ -90,6 +109,7 @@ export function planManualPayment(
     due,
     paymentType,
     installmentType,
-    resultingStatus: installmentType === "first_half" ? "half_paid" : "full_paid",
+    resultingStatus:
+      installmentType === "first_half" ? "half_paid" : "full_paid",
   };
 }

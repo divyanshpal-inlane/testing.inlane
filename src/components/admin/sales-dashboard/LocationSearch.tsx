@@ -121,7 +121,7 @@ function LocationSearch({
     onAddRef.current = onAddInstructor;
     dashboardIdsRef.current = dashboardInstructorIds;
   });
-  // Off: the map shows only the matched (Area + Nearby) polygons. On: every
+  // Off: the map shows only the matched (area) polygons. On: every
   // instructor polygon is drawn too, in neutral grey.
   const [showAllZones, setShowAllZones] = useState(false);
   // Grey = areas we do not serve. Read from `service_area_zones` (the same rows

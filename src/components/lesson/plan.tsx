@@ -74,7 +74,11 @@ export default function Plan() {
           </p>
           <div className="space-y-3">
             <Button
-              onClick={() => navigate(`/payment?phone=${learner.phone}`)}
+              onClick={() =>
+                navigate(
+                  `/payment?phone=${encodeURIComponent(learner.phone || "")}`,
+                )
+              }
               className="w-full"
             >
               Complete Payment

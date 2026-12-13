@@ -29,7 +29,11 @@ export function ReminderFullPayment({ learner }: ReminderFullPaymentProps) {
         </p>
         <div className="flex justify-center">
           <Button
-            onClick={() => navigate(`/payment?phone=${learner?.phone}`)}
+            onClick={() =>
+              navigate(
+                `/payment?phone=${encodeURIComponent(learner?.phone || "")}`,
+              )
+            }
             className="hover:bg-primary-dark w-fit bg-primary"
           >
             Pay Remaining Amount
