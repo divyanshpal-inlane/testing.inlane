@@ -49,6 +49,7 @@ export default function LLApplicationForm({
   onDone,
   onBack,
   acquiredViaFunnel = false,
+  applicationId,
 }: {
   onDone?: () => void;
   /** Optional back action, rendered as an arrow next to the title. Omitted
@@ -60,10 +61,11 @@ export default function LLApplicationForm({
   /** Traceability only (see useSubmitLLApplication) — omitted by every
    * existing caller, so normal behaviour is unchanged. */
   acquiredViaFunnel?: boolean;
+  applicationId?: string;
 }) {
   const { toast } = useToast();
   const { data: learner } = useLearner();
-  const { data: mine, isLoading } = useMyLLApplication(learner?.id);
+  const { data: mine, isLoading } = useMyLLApplication(learner?.id, applicationId);
   const submitMutation = useSubmitLLApplication();
   const [submitted, setSubmitted] = useState(false);
   const [confirmations, setConfirmations] = useState<Record<string, boolean>>({});
@@ -234,6 +236,7 @@ export default function LLApplicationForm({
         formData: answers,
         uploads,
         acquiredViaFunnel,
+        applicationId,
         customerConfirmationVersion: "ll-doc-confirmation-v1",
       },
       {

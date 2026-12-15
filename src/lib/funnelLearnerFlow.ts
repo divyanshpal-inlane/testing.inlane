@@ -27,6 +27,8 @@ import {
 import { supabase } from "@/lib/supabaseClient";
 import { getAllPhoneFormats } from "@/utils/phoneNormalization";
 
+import { hasSubmittedRtoApplication, isPaidFunnelRtoCourse, matchingRtoApplication } from "@/lib/funnelRtoOnboarding";
+
 export const FUNNEL_LICENCE_ROUTE = "/funnel-onboarding/licence";
 
 export interface FunnelLearnerStatus {
@@ -50,6 +52,9 @@ export interface FunnelLearnerStatus {
    * original has_a_DL rule applies. See lib/funnelLicenceStep.ts. */
   licenceStatus: FunnelLicenceStatus | null;
   loading: boolean;
+  unavailable: boolean;
+  rtoFirst: boolean;
+  rtoApplicationId: string | null;
 }
 
 const NOT_FUNNEL: FunnelLearnerStatus = {
@@ -64,13 +69,16 @@ const NOT_FUNNEL: FunnelLearnerStatus = {
   hasADL: null,
   licenceStatus: null,
   loading: false,
+  unavailable: false,
+  rtoFirst: false,
+  rtoApplicationId: null,
 };
 
 export function useFunnelLearnerStatus(
   learnerId: string | null | undefined,
   phone: string | null | undefined,
 ): FunnelLearnerStatus {
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, isError } = useQuery({
     queryKey: ["funnel-learner-flow", learnerId],
     enabled: !!learnerId,
     queryFn: async () => {
@@ -86,16 +94,20 @@ export function useFunnelLearnerStatus(
       const { data: enrollments, error: enrollError } = await (supabase as any)
         .from("enrollment")
         .select(
-          "acquired_via_funnel, licence_resubmission_requested_at, licence_resubmission_reason, funnel_licence_status",
+          "acquired_via_funnel, licence_resubmission_requested_at, licence_resubmission_reason, funnel_licence_status, case_type, payment_status, four_wheeler_requirement",
         )
         .eq("learner_id", learnerId as string)
         .eq("acquired_via_funnel", true)
+        .in("status", ["active", "pending"])
         .order("created_at", { ascending: false })
-        .limit(1);
+        .limit(20);
       if (enrollError) throw enrollError;
 
       const isFunnelLearner = (enrollments ?? []).length > 0;
-      const latest = enrollments?.[0] ?? null;
+      // An abandoned checkout may leave a newer pending enrollment; do not
+      // let it hide the service the learner actually paid for.
+      const latest = enrollments?.find((e: { payment_status?: string }) =>
+        e.payment_status === "full_paid" || e.payment_status === "half_paid") ?? enrollments?.[0] ?? null;
       const licenceStatus = parseFunnelLicenceStatus(
         latest?.funnel_licence_status,
       );
@@ -104,8 +116,20 @@ export function useFunnelLearnerStatus(
         latest?.licence_resubmission_reason,
       );
 
+      const rtoFirst = isPaidFunnelRtoCourse(latest);
+      let rtoApplicationId: string | null = null;
       let licenceUploaded = false;
-      if (needsLicenceApplication(learner?.has_a_DL, licenceStatus)) {
+      if (rtoFirst) {
+        const { data: apps, error: appError } = await (supabase as any)
+          .from("ll_applications")
+          .select("id,status,services,form_submitted_at")
+          .eq("learner_id", learnerId)
+          .order("created_at", { ascending: false });
+        if (appError) throw appError;
+        const app = matchingRtoApplication(apps ?? []);
+        rtoApplicationId = app?.id ?? null;
+        licenceUploaded = hasSubmittedRtoApplication(app);
+      } else if (isFunnelLearner && needsLicenceApplication(learner?.has_a_DL, licenceStatus)) {
         // No DL and no LL yet at booking time: "done" means they have
         // actually filled the RTO/LL application in-app, not merely that a
         // row exists — a course+RTO-addon purchase already opens one at
@@ -129,7 +153,7 @@ export function useFunnelLearnerStatus(
           .maybeSingle();
         if (appError) throw appError;
         licenceUploaded = !!app;
-      } else if (phone) {
+      } else if (isFunnelLearner && phone) {
         for (const format of getAllPhoneFormats(phone)) {
           const { data: files, error: listError } = await supabase.storage
             .from("LL")
@@ -153,13 +177,15 @@ export function useFunnelLearnerStatus(
         rejectionReason: rejection.reason,
         hasADL: learner?.has_a_DL ?? null,
         licenceStatus,
+        rtoFirst,
+        rtoApplicationId,
       };
     },
   });
 
   if (!learnerId) return { ...NOT_FUNNEL, loading: isLoading };
-  if (!data) return { ...NOT_FUNNEL, loading: isLoading };
-  return { ...data, loading: isLoading };
+  if (!data) return { ...NOT_FUNNEL, loading: isLoading, unavailable: isError };
+  return { ...data, loading: isLoading, unavailable: false };
 }
 
 /** Convenience wrapper reading the signed-in learner's id/phone via auth context. */
@@ -183,6 +209,7 @@ export function nextFunnelOnboardingRoute(
   if (!status.isFunnelLearner) return null;
   // A rejected funnel request goes to its own page, before anything else (Sales-origin learners never get here).
   if (status.requestRejected) return FUNNEL_REJECTED_ROUTE;
+  if (status.rtoFirst) return status.resubmissionRequested || !status.licenceUploaded ? FUNNEL_LICENCE_ROUTE : null;
   if (!status.carCommerceDone) return "/funnel-onboarding/car-commerce";
   if (!status.signatureDone) return "/funnel-onboarding/signature";
   if (status.resubmissionRequested || !status.licenceUploaded) {

@@ -2064,6 +2064,8 @@ function ApplicationDetail({
                   return (
                     <button
                       key={s.key}
+                      type="button"
+                      aria-pressed={active}
                       onClick={() =>
                         setDraft((p) => ({
                           ...p,

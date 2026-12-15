@@ -27,25 +27,26 @@ function StepHeader({
   onBack,
   title,
   subtitle,
+  standalone = false,
 }: {
-  onBack: () => void;
+  onBack?: () => void;
   title: string;
   subtitle: string;
+  standalone?: boolean;
 }) {
   return (
     <div className="flex flex-col rounded-b-[40px] bg-primary">
       <div className="flex items-center justify-between p-4">
-        <Button
+        {onBack && <Button
           variant="ghost"
           size="icon"
           className="text-primary-foreground"
           onClick={onBack}
+          aria-label="Go back"
         >
           <ArrowLeft className="h-6 w-6" />
-        </Button>
-        <span className="text-lg font-semibold text-primary-foreground">
-          3/3
-        </span>
+        </Button>}
+        {!standalone && <span className="text-lg font-semibold text-primary-foreground">3/3</span>}
       </div>
       <div className="relative z-10 rounded-b-[40px] bg-primary p-6 text-primary-foreground">
         <h1 className="mb-1 text-xl font-semibold">{title}</h1>
@@ -80,10 +81,12 @@ function StepHeader({
  */
 function FunnelRtoOnboarding({
   learnerId,
+  applicationId,
   onBack,
 }: {
   learnerId: string;
-  onBack: () => void;
+  applicationId?: string;
+  onBack?: () => void;
 }) {
   const updateLearner = useLearnerUpdate();
   const queryClient = useQueryClient();
@@ -118,6 +121,7 @@ function FunnelRtoOnboarding({
       <div className="flex h-full w-full flex-col rounded-md">
         <StepHeader
           onBack={() => setContinueToForm(false)}
+          standalone={Boolean(applicationId)}
           title="Let's get your Learner's Licence"
           subtitle="A quick form — our RTO team takes it from here"
         />
@@ -126,6 +130,7 @@ function FunnelRtoOnboarding({
             onDone={() => void handleFormDone()}
             onBack={() => setContinueToForm(false)}
             acquiredViaFunnel
+            applicationId={applicationId}
           />
         </div>
       </div>
@@ -136,6 +141,7 @@ function FunnelRtoOnboarding({
     <div className="flex h-full w-full flex-col rounded-md">
       <StepHeader
         onBack={onBack}
+        standalone={Boolean(applicationId)}
         title="Let's get your Learner's Licence"
         subtitle="A quick form — our RTO team takes it from here"
       />
@@ -239,6 +245,12 @@ export default function FunnelLicenceUpload() {
   };
 
   if (!learner) return <Navigate to="/login" replace />;
+  if (status.rtoFirst) {
+    if (!status.rtoApplicationId) {
+      return <section className="mx-auto max-w-md p-6" role="status">We’re preparing your RTO application. Reload shortly to continue, or contact Lane if it still isn’t available.</section>;
+    }
+    return <FunnelRtoOnboarding learnerId={learner.id} applicationId={status.rtoApplicationId} />;
+  }
   if (!learner.driving_motivation) {
     return <Navigate to="/funnel-onboarding/car-commerce" replace />;
   }

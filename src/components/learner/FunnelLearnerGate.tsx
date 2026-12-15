@@ -9,6 +9,18 @@ import {
 import { FUNNEL_REJECTED_ROUTE } from "@/lib/funnelRejection";
 import { useLearner } from "@/queries/learner";
 
+function OnboardingUnavailable() {
+  return (
+    <section className="mx-auto max-w-md p-6 text-center" role="alert">
+      <h1 className="text-lg font-semibold">We couldn’t load your onboarding</h1>
+      <p className="mt-2 text-sm">Reload to continue with the right setup for your booking.</p>
+      <button type="button" className="mt-4 rounded-md border px-4 py-2" onClick={() => window.location.reload()}>
+        Reload
+      </button>
+    </section>
+  );
+}
+
 /**
  * Sends a funnel-origin learner who has not finished the funnel's own 3-step
  * mini-flow (car commerce -> signature -> licence upload) there, instead of
@@ -19,7 +31,7 @@ import { useLearner } from "@/queries/learner";
  * byte-identical to origin/main) so the normal learner webapp needs no
  * changes at all; this is purely additive.
  */
-export function FunnelLearnerGate({ children }: { children: ReactNode }) {
+export function FunnelLearnerGate({ children, forScheduling = false }: { children: ReactNode; forScheduling?: boolean }) {
   const { data: learner, isLoading } = useLearner();
   const status = useCurrentFunnelLearnerStatus(learner?.id ?? null);
 
@@ -31,9 +43,13 @@ export function FunnelLearnerGate({ children }: { children: ReactNode }) {
     );
   }
 
+  if (status.unavailable) return <OnboardingUnavailable />;
   const target = nextFunnelOnboardingRoute(status);
   if (target) {
     return <Navigate to={target} replace />;
+  }
+  if (forScheduling && status.rtoFirst && learner?.LL_received !== true) {
+    return <Navigate to="/home" replace />;
   }
 
   return <>{children}</>;
@@ -56,6 +72,7 @@ export function FunnelExcludedRoute({ children }: { children: ReactNode }) {
       </div>
     );
   }
+  if (status.unavailable) return <OnboardingUnavailable />;
   if (status.isFunnelLearner) {
     const target = nextFunnelOnboardingRoute(status) ?? "/home";
     return <Navigate to={target} replace />;
@@ -82,6 +99,7 @@ export function FunnelOnboardingGate({ children }: { children: ReactNode }) {
       </div>
     );
   }
+  if (status.unavailable) return <OnboardingUnavailable />;
   if (!status.isFunnelLearner) {
     return <Navigate to="/home" replace />;
   }
@@ -97,6 +115,7 @@ export function FunnelOnboardingGate({ children }: { children: ReactNode }) {
   if (status.requestRejected && !onRejectedPage && !onLicenceStep) {
     return <Navigate to={FUNNEL_REJECTED_ROUTE} replace />;
   }
+  if (status.rtoFirst && !onRejectedPage && !onLicenceStep) return <Navigate to={target} replace />;
   if (!status.requestRejected && onRejectedPage) {
     return <Navigate to={target} replace />;
   }

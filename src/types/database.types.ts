@@ -1592,6 +1592,16 @@ export type Database = {
         Returns: Json;
       };
       close_out_stale_classes: { Args: { p_as_of?: string }; Returns: Json };
+      get_schedule_learners_paginated: {
+        Args: {
+          page_offset?: number;
+          page_size?: number;
+          search_term?: string | null;
+          instructor_filter?: string | null;
+          tab_filter?: string;
+        };
+        Returns: Json;
+      };
       get_payment_tracker_page: {
         Args: {
           p_tab: string;

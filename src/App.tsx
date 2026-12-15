@@ -241,7 +241,7 @@ export default function App() {
                   path="createSchedule"
                   element={
                     <ProtectedLearnerRoute>
-                      <FunnelLearnerGate>
+                      <FunnelLearnerGate forScheduling>
                         <Outlet />
                       </FunnelLearnerGate>
                     </ProtectedLearnerRoute>

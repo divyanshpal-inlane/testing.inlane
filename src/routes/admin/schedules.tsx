@@ -930,7 +930,7 @@ export default function AdminSchedules() {
     queryFn: async ({ pageParam = 0 }) => {
       const PAGE_SIZE = 20;
       const { data, error } = await supabase.rpc(
-        "get_active_learners_paginated",
+        "get_schedule_learners_paginated",
         {
           page_offset: pageParam * PAGE_SIZE,
           page_size: PAGE_SIZE,

@@ -30,16 +30,14 @@ export interface MyLLApplication {
 }
 
 /** The learner's active LL application + uploaded documents (customer side). */
-export function useMyLLApplication(learnerId: string | null | undefined) {
+export function useMyLLApplication(learnerId: string | null | undefined, applicationId?: string) {
   return useQuery({
-    queryKey: ["my-ll-application", learnerId],
+    queryKey: ["my-ll-application", learnerId, ...(applicationId ? [applicationId] : [])],
     queryFn: async (): Promise<MyLLApplication> => {
-      const { data: rows, error } = await sb
-        .from("ll_applications")
-        .select("*")
-        .eq("learner_id", learnerId)
-        .not("status", "in", `(${CUSTOMER_HIDDEN_STATUSES.join(",")})`)
-        .order("updated_at", { ascending: false });
+      const query = sb.from("ll_applications").select("*").eq("learner_id", learnerId)
+        .not("status", "in", `(${CUSTOMER_HIDDEN_STATUSES.join(",")})`);
+      if (applicationId) query.eq("id", applicationId);
+      const { data: rows, error } = await query.order("updated_at", { ascending: false });
       if (error) throw error;
       const application =
         (rows ?? []).find(
@@ -310,6 +308,7 @@ export function useSubmitLLApplication() {
       formData,
       uploads,
       acquiredViaFunnel = false,
+      applicationId: assignedApplicationId,
       customerConfirmationVersion,
     }: {
       learnerId: string;
@@ -321,16 +320,16 @@ export function useSubmitLLApplication() {
        * onboarding (no LL/DL yet at booking time), not via an Ops-sent link.
        * Omitted by every existing caller, so normal behaviour is unchanged. */
       acquiredViaFunnel?: boolean;
+      applicationId?: string;
       customerConfirmationVersion: string;
     }) => {
       // 1. Find (or create) the learner's active application.
-      const { data: existing, error: findError } = await sb
-        .from("ll_applications")
-        .select("id, status")
-        .eq("learner_id", learnerId)
-        .not("status", "in", `(${CLOSED_STATUSES.join(",")})`)
-        .maybeSingle();
+      const applicationQuery = sb.from("ll_applications").select("id, status")
+        .eq("learner_id", learnerId).not("status", "in", `(${CLOSED_STATUSES.join(",")})`);
+      if (assignedApplicationId) applicationQuery.eq("id", assignedApplicationId);
+      const { data: existing, error: findError } = await applicationQuery.maybeSingle();
       if (findError) throw findError;
+      if (assignedApplicationId && !existing) throw new Error("Your RTO application is no longer available. Reload before retrying.");
 
       let applicationId: string = existing?.id;
       let currentStatus: string = existing?.status ?? "docs_submitted";
